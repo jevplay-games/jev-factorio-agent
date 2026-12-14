@@ -42,8 +42,8 @@ dashboard-test = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/jevplays-games/jev-factorio-agent"
-Repository = "https://github.com/jevplays-games/jev-factorio-agent"
+Homepage = "https://github.com/jevplay-games/jev-factorio-agent"
+Repository = "https://github.com/jevplay-games/jev-factorio-agent"
 Company = "https://www.complete.tech"
 
 [project.scripts]

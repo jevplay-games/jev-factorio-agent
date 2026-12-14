@@ -965,7 +965,7 @@ def test_code_claim_requires_independent_git_and_check_validation(supervisor, tm
         "tests_passed": True, "checks_passed": True, "exact_head_reviewed": True,
         "merged": True, "remotes_synced": True, "commit": "a" * 40,
         "evidence": ["tests and review"],
-        "pr_url": "https://github.com/jevplays-games/jev-factorio-agent/pull/1",
+        "pr_url": "https://github.com/jevplay-games/jev-factorio-agent/pull/1",
     })
     monkeypatch.setattr(supervisor, "verify_code", lambda value: False)
     assert not supervisor.validate_repair(result, supervisor.checkpoint())
@@ -1043,15 +1043,32 @@ def test_code_verification_rejects_dirty_worktree(supervisor, monkeypatch):
 
 
 @pytest.mark.parametrize("value,accepted", [
-    ("https://github.com/jevplays-games/jev-factorio-agent.git", True),
-    ("git@github.com:jevplays-games/jev-factorio-agent.git", True),
+    ("https://github.com/jevplay-games/jev-factorio-agent.git", True),
+    ("git@github.com:jevplay-games/jev-factorio-agent.git", True),
     ("https://github.com/attacker/jev-factorio-agent", False),
-    ("https://user@github.com/jevplays-games/jev-factorio-agent", False),
-    ("https://github.com:443/jevplays-games/jev-factorio-agent", False),
-    ("https://github.com/jevplays-games/other-repo", False),
+    ("https://user@github.com/jevplay-games/jev-factorio-agent", False),
+    ("https://github.com:443/jevplay-games/jev-factorio-agent", False),
+    ("https://github.com/jevplay-games/other-repo", False),
 ])
 def test_origin_remote_is_credential_free_and_canonical(value, accepted):
-    assert Supervisor._github_repository_remote(value, owner="jevplays-games") is accepted
+    assert Supervisor._github_repository_remote(value, owner="jevplay-games") is accepted
+
+
+@pytest.mark.parametrize("value,accepted", [
+    ("https://github.com/jevplay-games/jev-factorio-agent.git", False),
+    ("https://github.com/jevplays-games/jev-factorio-agent.git", False),
+    ("git@github.com:jevplays-games/jev-factorio-agent.git", False),
+    ("https://github.com/other-owner/jev-factorio-agent.git", True),
+])
+def test_fork_remote_rejects_canonical_and_retired_owners(value, accepted):
+    assert Supervisor._github_repository_remote(value, owner=None) is accepted
+
+
+def test_canonical_pr_number_rejects_retired_owner_url():
+    assert Supervisor._canonical_pr_number(
+        "https://github.com/jevplay-games/jev-factorio-agent/pull/42") == "42"
+    assert Supervisor._canonical_pr_number(
+        "https://github.com/jevplays-games/jev-factorio-agent/pull/42") is None
 
 
 def test_code_verification_rejects_split_fetch_and_push_fork_owners(supervisor, monkeypatch):
@@ -1067,9 +1084,9 @@ def test_code_verification_rejects_split_fetch_and_push_fork_owners(supervisor, 
         if command == ["git", "remote"]:
             return 0, "origin\nfork"
         if command == ["git", "remote", "get-url", "--all", "origin"]:
-            return 0, "git@github.com:jevplays-games/jev-factorio-agent.git"
+            return 0, "git@github.com:jevplay-games/jev-factorio-agent.git"
         if command == ["git", "remote", "get-url", "--push", "--all", "origin"]:
-            return 0, "git@github.com:jevplays-games/jev-factorio-agent.git"
+            return 0, "git@github.com:jevplay-games/jev-factorio-agent.git"
         if command == ["git", "remote", "get-url", "--all", "fork"]:
             # "fork-owner" is a deliberate foreign-owner fork remote, not a real account.
             return 0, "git@github.com:fork-owner/jev-factorio-agent.git"
@@ -1082,16 +1099,16 @@ def test_code_verification_rejects_split_fetch_and_push_fork_owners(supervisor, 
         "commit": commit, "source_sha256": "1" * 64})
 
     assert not supervisor.verify_code({"commit": commit,
-        "pr_url": "https://github.com/jevplays-games/jev-factorio-agent/pull/1"})
+        "pr_url": "https://github.com/jevplay-games/jev-factorio-agent/pull/1"})
     assert not any(command[:2] == ["git", "ls-remote"] for command in calls)
 
 
 @pytest.mark.parametrize("value,number", [
-    ("https://github.com/jevplays-games/jev-factorio-agent/pull/42", "42"),
+    ("https://github.com/jevplay-games/jev-factorio-agent/pull/42", "42"),
     ("https://github.com/attacker/jev-factorio-agent/pull/42", None),
-    ("https://github.com/jevplays-games/other-repo/pull/42", None),
-    ("https://github.com/jevplays-games/jev-factorio-agent/pull/42?tab=files", None),
-    ("https://github.com.evil/jevplays-games/jev-factorio-agent/pull/42", None),
+    ("https://github.com/jevplay-games/other-repo/pull/42", None),
+    ("https://github.com/jevplay-games/jev-factorio-agent/pull/42?tab=files", None),
+    ("https://github.com.evil/jevplay-games/jev-factorio-agent/pull/42", None),
 ])
 def test_pull_request_url_is_bound_to_canonical_repository(value, number):
     assert Supervisor._canonical_pr_number(value) == number
@@ -1119,13 +1136,13 @@ def _graphql_review_page(pull, *, opinions=None, decision="APPROVED"):
 @pytest.mark.parametrize("status,head", [(" M source.py", "a" * 40), ("", "b" * 40)])
 def test_code_verification_rechecks_source_after_tests(supervisor, monkeypatch, status, head):
     commit = "a" * 40
-    pull = {"url": "https://github.com/jevplays-games/jev-factorio-agent/pull/1",
+    pull = {"url": "https://github.com/jevplay-games/jev-factorio-agent/pull/1",
             "baseRefName": "main", "state": "MERGED", "mergeCommit": {"oid": commit}, "headRefOid": "c" * 40,
             "statusCheckRollup": [{"conclusion": "SUCCESS"}]}
     calls = iter([
         (0, commit), (0, ""), (0, "origin\nfork"),
-        (0, "git@github.com:jevplays-games/jev-factorio-agent.git"),
-        (0, "git@github.com:jevplays-games/jev-factorio-agent.git"),
+        (0, "git@github.com:jevplay-games/jev-factorio-agent.git"),
+        (0, "git@github.com:jevplay-games/jev-factorio-agent.git"),
         # "fork-owner" is a deliberate foreign-owner fork remote, not a real account.
         (0, "git@github.com:fork-owner/jev-factorio-agent.git"),
         (0, "git@github.com:fork-owner/jev-factorio-agent.git"),
@@ -1138,7 +1155,7 @@ def test_code_verification_rechecks_source_after_tests(supervisor, monkeypatch, 
     monkeypatch.setattr(supervisor, "snapshot_revision", lambda **kwargs: {
         "commit": commit, "source_sha256": "1" * 64})
     assert not supervisor.verify_code({"commit": commit,
-        "pr_url": "https://github.com/jevplays-games/jev-factorio-agent/pull/1"})
+        "pr_url": "https://github.com/jevplay-games/jev-factorio-agent/pull/1"})
 
 
 def test_crash_after_pending_write_uses_latest_checkpoint(supervisor):
@@ -1181,7 +1198,7 @@ def test_non_object_checkpoint_is_repairable(supervisor, invalid):
 def test_code_verification_requires_origin_and_checks_configured_fork(
         supervisor, monkeypatch, remotes, fork_head, accepted):
     commit = 'a' * 40
-    pull = {'url': 'https://github.com/jevplays-games/jev-factorio-agent/pull/1',
+    pull = {'url': 'https://github.com/jevplay-games/jev-factorio-agent/pull/1',
             'baseRefName': 'main', 'state': 'MERGED', 'mergeCommit': {'oid': commit}, 'headRefOid': 'c' * 40,
             'statusCheckRollup': [{'conclusion': 'SUCCESS'}]}
     seen = []
@@ -1192,20 +1209,20 @@ def test_code_verification_requires_origin_and_checks_configured_fork(
         if command == ['git', 'remote']: return 0, remotes
         if command[:4] == ['git', 'remote', 'get-url', '--all']:
             assert command[4] in remotes.splitlines()
-            return 0, ('https://github.com/jevplays-games/jev-factorio-agent.git'
+            return 0, ('https://github.com/jevplay-games/jev-factorio-agent.git'
                        if command[4] == 'origin'
                        # "fork-owner" is a deliberate foreign-owner fork remote, not a real account.
                        else 'git@github.com:fork-owner/jev-factorio-agent.git')
         if command[:4] == ['git', 'remote', 'get-url', '--push']:
             assert command[4] == '--all' and command[5] in remotes.splitlines()
-            return 0, ('https://github.com/jevplays-games/jev-factorio-agent.git'
+            return 0, ('https://github.com/jevplay-games/jev-factorio-agent.git'
                        if command[5] == 'origin'
                        else 'git@github.com:fork-owner/jev-factorio-agent.git')
         if command[:2] == ['git', 'ls-remote']:
             assert command[2] in remotes.splitlines()
             return 0, (fork_head if command[2] == 'fork' else commit) + '\trefs/heads/main'
         if command[:3] == ['gh', 'pr', 'view']:
-            assert command[3:6] == ['1', '--repo', 'jevplays-games/jev-factorio-agent']
+            assert command[3:6] == ['1', '--repo', 'jevplay-games/jev-factorio-agent']
             return 0, json.dumps(pull)
         if command[:3] == ['gh', 'api', 'graphql']:
             return 0, _graphql_review_page(pull)
@@ -1215,7 +1232,7 @@ def test_code_verification_requires_origin_and_checks_configured_fork(
     monkeypatch.setattr(supervisor, "snapshot_revision", lambda **kwargs: {
         "commit": commit, "source_sha256": "1" * 64})
     assert supervisor.verify_code({'commit': commit,
-        'pr_url': 'https://github.com/jevplays-games/jev-factorio-agent/pull/1'}) is accepted
+        'pr_url': 'https://github.com/jevplay-games/jev-factorio-agent/pull/1'}) is accepted
     assert ([supervisor.config.python, '-m', 'pytest', 'tests/'] in seen) is accepted
 
 
@@ -1225,7 +1242,7 @@ def test_code_verification_requires_origin_and_checks_configured_fork(
 ])
 def test_explicit_prevalidation_replaces_only_full_suite(supervisor, monkeypatch, reference, cache_exit, accepted):
     commit = "a" * 40
-    pull = {"url": "https://github.com/jevplays-games/jev-factorio-agent/pull/1",
+    pull = {"url": "https://github.com/jevplay-games/jev-factorio-agent/pull/1",
             "baseRefName": "main", "state": "MERGED", "mergeCommit": {"oid": commit}, "headRefOid": "c" * 40,
             "statusCheckRollup": [{"conclusion": "SUCCESS"}]}
     seen = []
@@ -1235,12 +1252,12 @@ def test_explicit_prevalidation_replaces_only_full_suite(supervisor, monkeypatch
         if command == ["git", "status", "--porcelain"]: return 0, ""
         if command == ["git", "remote"]: return 0, "origin"
         if command == ["git", "remote", "get-url", "--all", "origin"]:
-            return 0, "https://github.com/jevplays-games/jev-factorio-agent.git"
+            return 0, "https://github.com/jevplay-games/jev-factorio-agent.git"
         if command == ["git", "remote", "get-url", "--push", "--all", "origin"]:
-            return 0, "https://github.com/jevplays-games/jev-factorio-agent.git"
+            return 0, "https://github.com/jevplay-games/jev-factorio-agent.git"
         if command[:2] == ["git", "ls-remote"]: return 0, commit + "\trefs/heads/main"
         if command[:3] == ["gh", "pr", "view"]:
-            assert command[3:6] == ["1", "--repo", "jevplays-games/jev-factorio-agent"]
+            assert command[3:6] == ["1", "--repo", "jevplay-games/jev-factorio-agent"]
             return 0, json.dumps(pull)
         if command[:3] == ["gh", "api", "graphql"]:
             return 0, _graphql_review_page(pull)
@@ -1253,7 +1270,7 @@ def test_explicit_prevalidation_replaces_only_full_suite(supervisor, monkeypatch
     monkeypatch.setattr(supervisor, "snapshot_revision", lambda **kwargs: {
         "commit": commit, "source_sha256": "1" * 64})
     assert supervisor.verify_code({"commit": commit,
-                                   "pr_url": "https://github.com/jevplays-games/jev-factorio-agent/pull/1",
+                                   "pr_url": "https://github.com/jevplay-games/jev-factorio-agent/pull/1",
                                    "prevalidation": reference}) is accepted
     assert any(c[:3] == ["gh", "pr", "view"] for c in seen)
     assert not any("pytest" in c for c in seen)

@@ -26,7 +26,7 @@ def test_cli_rejects_historical_negated_closing_forms(tmp_path):
                 "Does not close #103 or #245. "
                 "This does not resolve #96's remaining attribution work. "
                 "Don't fix fork-owner/jev-factorio-agent#95. "
-                "Do not close https://github.com/jevplays-games/jev-factorio-agent/issues/94."
+                "Do not close https://github.com/jevplay-games/jev-factorio-agent/issues/94."
             )
         }
     }
@@ -37,7 +37,7 @@ def test_cli_rejects_historical_negated_closing_forms(tmp_path):
     assert "Does not close #103" in result.stdout
     assert "does not resolve #96" in result.stdout
     assert "Don't fix fork-owner/jev-factorio-agent#95" in result.stdout
-    assert "Do not close https://github.com/jevplays-games/jev-factorio-agent/issues/94" in result.stdout
+    assert "Do not close https://github.com/jevplay-games/jev-factorio-agent/issues/94" in result.stdout
 
 
 def test_cli_accepts_null_or_missing_body(tmp_path):
@@ -59,7 +59,7 @@ def test_cli_accepts_neutral_refs_and_positive_closing_references(tmp_path):
             "body": (
                 "Refs #103 and fork-owner/jev-factorio-agent#245. "
                 "This does not complete the broader rollout. "
-                "Fixes https://github.com/jevplays-games/jev-factorio-agent/issues/251."
+                "Fixes https://github.com/jevplay-games/jev-factorio-agent/issues/251."
             )
         }
     }
