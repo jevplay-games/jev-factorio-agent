@@ -17,7 +17,7 @@ from jev_factorio.supervisor import Supervisor
 MERGE = "a" * 40
 HEAD = "c" * 40
 OLD_HEAD = "b" * 40
-PR_URL = "https://github.com/jevplays-games/jev-factorio-agent/pull/1"
+PR_URL = "https://github.com/jevplay-games/jev-factorio-agent/pull/1"
 
 
 def _review(state, revision=HEAD, author="reviewer"):
@@ -87,9 +87,9 @@ def _instance(tmp_path, monkeypatch, *, raw_reviews, opinion_pages=None,
         if command == ["git", "remote"]:
             return 0, "origin"
         if command == ["git", "remote", "get-url", "--all", "origin"]:
-            return 0, "https://github.com/jevplays-games/jev-factorio-agent.git"
+            return 0, "https://github.com/jevplay-games/jev-factorio-agent.git"
         if command == ["git", "remote", "get-url", "--push", "--all", "origin"]:
-            return 0, "https://github.com/jevplays-games/jev-factorio-agent.git"
+            return 0, "https://github.com/jevplay-games/jev-factorio-agent.git"
         if command == ["git", "ls-remote", "origin", "refs/heads/main"]:
             return 0, MERGE + "\trefs/heads/main"
         if command[:3] == ["gh", "pr", "view"]:
@@ -419,7 +419,7 @@ def test_duplicate_authors_across_current_opinions_fail_closed(tmp_path, monkeyp
 @pytest.mark.parametrize("field,value", [
     ("number", 2),
     ("number", True),
-    ("url", "https://github.com/jevplays-games/jev-factorio-agent/pull/2"),
+    ("url", "https://github.com/jevplay-games/jev-factorio-agent/pull/2"),
     ("baseRefName", "release"),
     ("state", "OPEN"),
     ("headRefOid", OLD_HEAD),

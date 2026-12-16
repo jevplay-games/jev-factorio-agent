@@ -21,8 +21,8 @@ from jev_factorio.supervisor import Supervisor, SupervisorConfig, atomic_json
 from test_supervisor import FakeClock, FakeProcess
 
 
-PR_URL = "https://github.com/jevplays-games/jev-factorio-agent/pull/41"
-OWNER_URL = "https://github.com/jevplays-games/jev-factorio-agent.git"
+PR_URL = "https://github.com/jevplay-games/jev-factorio-agent/pull/41"
+OWNER_URL = "https://github.com/jevplay-games/jev-factorio-agent.git"
 
 
 def _git(root: Path, *args: str, input_text: str | None = None) -> str:
