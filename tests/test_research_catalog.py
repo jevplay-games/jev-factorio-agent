@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -212,37 +213,39 @@ def test_state_and_trigger_values_are_bounded():
     assert parsed["state"] == {"tick": 3, "researched": ["a"], "current": None, "progress": None}
 
 
-def test_export_and_atomic_write(tmp_path):
-    raw = {"schema": rc.SCHEMA, "version": "1.1.110", "mods": {"base": "1.1.110"}, "technologies": {"a": {}}}
-    sent = []
-    result = rc.export(lambda command: sent.append(command) or json.dumps(raw))
-    assert sent[0].startswith("/sc ") and "research_catalog" not in sent[0][:4]
+def test_sidecar_export_replaces_catalog_and_keeps_last_valid_result_on_failure(tmp_path, capsys):
     path = tmp_path / rc.FILENAME
-    assert result == raw
-    rc.write(path, result)
+    previous = {"schema": rc.SCHEMA, "version": "1.1.110",
+                "mods": {"base": "1.1.110"}, "technologies": {"a": {}}}
+    rc.write(path, previous)
     assert rc.read(path)["version"] == "1.1.110"
-    # The sidecar keeps the raw export, so a read rebuilds the same tree.
-    rc.write(path, raw_catalog(DATA_20))
-    assert rc.Tree(rc.read(path)).packs == rc.Tree(catalog(DATA_20)).packs != []
-    assert not [p for p in tmp_path.iterdir() if p.name != rc.FILENAME]
-    with pytest.raises(RuntimeError):
-        rc.export(lambda command: "Cannot execute command. Error: nope")
 
+    updated = raw_catalog(DATA_20)
+    sent = []
 
-def test_sidecar_export_never_raises(tmp_path, capsys):
-    class Client:
-        def send_command(self, command):
-            raise ConnectionError("gone")
+    def send_command(command):
+        sent.append(command)
+        return json.dumps(updated)
 
-    class Instance:
-        rcon_client = Client()
+    client = SimpleNamespace(send_command=send_command)
+    backend = SimpleNamespace(_instance=SimpleNamespace(rcon_client=client))
+    assert rc.export_sidecar(backend, tmp_path) == path
+    assert sent == ["/sc " + SCRIPT]
+    assert json.loads(path.read_text()) == updated
+    assert rc.read(path)["version"] == "2.0.77"
+    saved = path.read_bytes()
 
-    class Backend:
-        _instance = Instance()
+    def disconnected(_command):
+        raise ConnectionError("simulated disconnect")
 
-    assert rc.export_sidecar(Backend(), tmp_path) is None
+    client.send_command = disconnected
+    assert rc.export_sidecar(backend, tmp_path) is None
     assert rc.export_sidecar(object(), tmp_path) is None
     assert "not exported" in capsys.readouterr().err
+    assert path.read_bytes() == saved
+    assert list(tmp_path.iterdir()) == [path]
+    with pytest.raises(RuntimeError, match="Research export failed"):
+        rc.export(lambda _command: "Cannot execute command. Error: nope")
 
 
 def test_cli_refuses_a_password_on_the_command_line(monkeypatch):
