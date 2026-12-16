@@ -30,7 +30,11 @@ from .research_log import (
 )
 
 
-_CANONICAL_REPOSITORY = "jevplays-games/jev-factorio-agent"
+_CANONICAL_OWNER = "jevplay-games"
+# Former slug of the canonical org. GitHub may redirect it to the canonical
+# repository, so it must never count as an independent fork owner.
+_RETIRED_CANONICAL_OWNERS = frozenset({"jevplays-games"})
+_CANONICAL_REPOSITORY = f"{_CANONICAL_OWNER}/jev-factorio-agent"
 _OWNERSHIP_FIELDS = (
     "two_stage_decision",
     "connector_ownership", "capital_investment", "transfer_recovery",
@@ -1731,7 +1735,7 @@ Only report repaired when every acceptance requirement is verified.
         remote_owner, _ = identity
         if owner is not None:
             return remote_owner == owner
-        return remote_owner != "jevplays-games"
+        return remote_owner != _CANONICAL_OWNER and remote_owner not in _RETIRED_CANONICAL_OWNERS
 
     @staticmethod
     def _canonical_pr_number(value: str) -> str | None:
@@ -1741,7 +1745,7 @@ Only report repaired when every acceptance requirement is verified.
             parsed = urlsplit(value)
         except ValueError:
             return None
-        match = re.fullmatch(r"/jevplays-games/jev-factorio-agent/pull/([1-9][0-9]*)/?", parsed.path)
+        match = re.fullmatch(rf"/{re.escape(_CANONICAL_REPOSITORY)}/pull/([1-9][0-9]*)/?", parsed.path)
         if (parsed.scheme != "https" or parsed.netloc != "github.com"
                 or parsed.username is not None or parsed.password is not None
                 or parsed.query or parsed.fragment or match is None):
@@ -2037,7 +2041,7 @@ Only report repaired when every acceptance requirement is verified.
         code, configured = self.capture(["git", "remote"])
         if code != 0 or "origin" not in configured.splitlines():
             return False
-        for remote, expected_owner in (("origin", "jevplays-games"), ("fork", None)):
+        for remote, expected_owner in (("origin", _CANONICAL_OWNER), ("fork", None)):
             if remote == "fork" and remote not in configured.splitlines():
                 continue
             resolved_owners = []
