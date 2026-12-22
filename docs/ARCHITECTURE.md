@@ -117,8 +117,8 @@ rejection as a typed native result: generic transfer errors remain ambiguous
 until exact evidence permits reconciliation. See [prepared transfer
 reconciliation](prepared-transfer-reconciliation.md) for the current recovery
 rules. Typed capacity classification and transfer-budget followups are tracked
-separately in [#478](https://github.com/jevplays-games/jev-factorio-agent/issues/478)
-and [#479](https://github.com/jevplays-games/jev-factorio-agent/issues/479);
+separately in [#478](https://github.com/jevplay-games/jev-factorio-agent/issues/478)
+and [#479](https://github.com/jevplay-games/jev-factorio-agent/issues/479);
 this description makes no native-acceptance claim. The endpoint is in
 [`factory.lua`](../src/jev_factorio/lua/factory.lua#L253-L303), its ordinary
 adapter call is in [`NativeFactory`](../src/jev_factorio/backends/native_factory.py#L387-L408),

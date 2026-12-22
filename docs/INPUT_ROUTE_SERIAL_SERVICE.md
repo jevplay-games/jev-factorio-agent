@@ -24,10 +24,10 @@ service; the remaining speculative actions lacked its current-demand evidence.
 
 This boundary was not covered by the earlier repairs:
 
-- [PR #512](https://github.com/jevplays-games/jev-factorio-agent/pull/512) exposed
+- [PR #512](https://github.com/jevplay-games/jev-factorio-agent/pull/512) exposed
   ordinary production beside a ready, unpaid input route. Its captured case had
   a directly available ore transfer and no intervening serial buffer service.
-- [PR #518](https://github.com/jevplays-games/jev-factorio-agent/pull/518) corrected
+- [PR #518](https://github.com/jevplay-games/jev-factorio-agent/pull/518) corrected
   the ordinary-work mode used to validate current raw demand. It could not
   validate an action that the planner had already discarded.
 
@@ -78,7 +78,7 @@ planner behavior, not a native receipt or a promise that JEV will approve.
    the failed acceptance interval and start a distinct interval for an
    intervened deployment; do not combine elapsed time across repairs.
 
-Keep [issue #495](https://github.com/jevplays-games/jev-factorio-agent/issues/495)
+Keep [issue #495](https://github.com/jevplay-games/jev-factorio-agent/issues/495)
 open until 24 hours of useful native operation without manual recovery are
 verified. Passing regression tests or a shorter successful interval is not that
 acceptance result.
