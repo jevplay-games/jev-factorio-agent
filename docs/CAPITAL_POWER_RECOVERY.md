@@ -70,7 +70,7 @@ successful model selection, production deployment or a multi-day soak.
 
 ## Production readback
 
-PR [#437](https://github.com/jevplays-games/jev-factorio-agent/pull/437) merged as
+PR [#437](https://github.com/jevplay-games/jev-factorio-agent/pull/437) merged as
 `d5ccc9abb025057938b57bb15c3445abc43f28ca` and was deployed as V23 through a
 reconciled boundary. Installation verification at 18:36 UTC confirmed the pinned
 source, single owner, preserved history and valid autosaves. At tick 11401189 the

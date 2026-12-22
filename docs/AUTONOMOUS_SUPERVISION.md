@@ -137,7 +137,7 @@ distinguish source findings and mock tests from native observation evidence.
   and `pr_url`. The watchdog independently verifies local HEAD, origin main, and
   a configured fork main match that SHA, the PR is merged at that SHA, an approval refers to the
   exact PR head, no current reviewer requests changes, and checks succeeded.
-  Origin fetch and push URLs are pinned to `jevplays-games/jev-factorio-agent`;
+  Origin fetch and push URLs are pinned to `jevplay-games/jev-factorio-agent`;
   a configured fork must use the same repository name. The PR URL and GitHub CLI
   lookup are pinned to that canonical repository, and its base branch must be
   `main`.
