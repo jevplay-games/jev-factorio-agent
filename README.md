@@ -1,36 +1,34 @@
-Temporary static renders with synthetic data, for review of pull request 551. This branch is deleted after review.
+Temporary static renders with synthetic data.
 
-<img src="crops/s1.svg" width="800">
+<img alt="before-studio-0" src="shots/before-studio-0.svg" width="640">
 
-<img src="crops/s2.svg" width="800">
+<img alt="before-studio-1" src="shots/before-studio-1.svg" width="640">
 
-<img src="crops/s2b.svg" width="800">
+<img alt="before-studio-2" src="shots/before-studio-2.svg" width="640">
 
-<img src="crops/s3.svg" width="960">
+<img alt="before-default-0" src="shots/before-default-0.svg" width="720">
 
-<img src="crops/s4.svg" width="960">
+<img alt="before-default-1" src="shots/before-default-1.svg" width="720">
 
-<img src="crops/d1.svg" width="980">
+<img alt="before-phone" src="shots/before-phone.svg" width="390">
 
-<img src="crops/d1b.svg" width="980">
+<img alt="after-studio-0" src="shots/after-studio-0.svg" width="640">
 
-<img src="crops/d2.svg" width="480">
+<img alt="after-studio-1" src="shots/after-studio-1.svg" width="640">
 
-<img src="crops/d2b.svg" width="480">
+<img alt="after-studio-2" src="shots/after-studio-2.svg" width="640">
 
-<img src="crops/d3.svg" width="900">
+<img alt="after-default-0" src="shots/after-default-0.svg" width="720">
 
-<img src="crops/d4.svg" width="480">
+<img alt="after-default-1" src="shots/after-default-1.svg" width="720">
 
-<img src="crops/p1.svg" width="390">
+<img alt="after-phone" src="shots/after-phone.svg" width="390">
 
-<img src="crops/p0.svg" width="390">
+<img alt="after-stale-1" src="shots/after-stale-1.svg" width="720">
 
-<img src="crops/p2.svg" width="390">
+<img alt="after-stale-0" src="shots/after-stale-0.svg" width="720">
 
-<img src="crops/p3.svg" width="390">
+<img alt="after-awaiting-0" src="shots/after-awaiting-0.svg" width="720">
 
-<img src="crops/p4.svg" width="390">
-
-<img src="crops/o1.svg" width="800">
+<img alt="after-awaiting-1" src="shots/after-awaiting-1.svg" width="720">
 
