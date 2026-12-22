@@ -238,11 +238,13 @@ def test_factory_theme_is_accessible_without_external_artwork(live):
     page.goto(url)
     seed(writer)
     playwright.expect(page).to_have_title("Jev · Factorio Mission Control")
-    playwright.expect(page.locator(".brand-gear")).to_be_visible()
-    assert page.locator(".brand-gear").get_attribute("aria-hidden") == "true"
-    assert page.locator(".panel").first.evaluate("(element) => getComputedStyle(element).borderRadius") == "4px"
-    assert "factory-steel.png" in page.locator(".topbar").evaluate("(element) => getComputedStyle(element).backgroundImage")
-    assert "factory-steel.png" not in page.locator(".thinking").evaluate("(element) => getComputedStyle(element).backgroundImage")
+    playwright.expect(page.locator(".brand-robot")).to_be_visible()
+    assert page.locator(".brand-robot").get_attribute("aria-hidden") == "true"
+    playwright.expect(page.locator(".brand")).to_contain_text("JEVPLAY.GAMES/FACTORIO-AGENT")
+    playwright.expect(page.locator("body")).to_have_css("background-color", "rgb(243, 134, 161)")
+    assert page.locator(".panel").first.evaluate("(element) => getComputedStyle(element).borderRadius") == "0px"
+    for selector in ("body", ".topbar", ".thinking"):
+        assert page.locator(selector).evaluate("(element) => getComputedStyle(element).backgroundImage") == "none"
     contrast = page.evaluate("""() => {
         const style = getComputedStyle(document.documentElement);
         const luminance = (hex) => {

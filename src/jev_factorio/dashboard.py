@@ -1277,6 +1277,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                      "/mission.js": ("mission.js", "text/javascript"),
                      "/mission.css": ("mission.css", "text/css"),
                      "/explain.js": ("explain.js", "text/javascript"),
+                     "/icon.svg": ("icon.svg", "image/svg+xml"),
+                     "/inter-var.woff2": ("inter-var.woff2", "font/woff2"),
+                     "/vt323.woff2": ("vt323.woff2", "font/woff2"),
+                     # Retired theme texture, still served for a page opened before the restyle.
                      "/factory-steel.png": ("factory-steel.png", "image/png")}
             if path not in names:
                 self._headers(404, "text/plain", 0)

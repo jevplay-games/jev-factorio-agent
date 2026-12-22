@@ -60,7 +60,7 @@ Opening/updating the viewer does not require a game/controller restart. A runnin
 controller will only emit the richer sidecar projection on its next separately
 authorized invocation; it does not hot-reload a merge.
 
-The industrial theme, screen/camera capture, freeze/export controls, narrow layout,
+The jevplay.games theme, screen/camera capture, freeze/export controls, narrow layout,
 keyboard inspectors and reduced-motion behavior are retained. The 1920x1080 OBS
 studio cutout remains x=277, y=111, width=1342 with a 16:9 aspect ratio. The right
 column scrolls; no new panel overlaps or resizes the video cutout. Broadcast mode

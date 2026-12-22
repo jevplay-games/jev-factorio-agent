@@ -127,3 +127,111 @@ def test_layout_and_state_render_within_the_viewport(live, layout, state):
         page.screenshot(path=str(Path(folder) / f"{layout}-{state}.png"), omit_background=True,
                         full_page=layout not in ("studio", "overlay") and state != "inspector")
     assert not errors
+
+
+# Every visible text run against the nearest opaque background behind it (WCAG 2.x AA).
+LOW_CONTRAST = """() => {
+    const rgba = (value) => { const n = value.match(/[\\d.]+/g).map(Number); return n.length < 4 ? [...n, 1] : n; };
+    const light = ([r, g, b]) => [r, g, b].map((v) => v / 255)
+        .map((v) => v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)
+        .reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
+    const failures = [];
+    const root = document.querySelector("dialog[open]") || document.body;
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) {
+        const node = walker.currentNode, element = node.parentElement;
+        if (!node.textContent.trim() || !element.getClientRects().length || !element.checkVisibility({visibilityProperty: true})
+            || element.closest(".visually-hidden, script, style, button:disabled, option")) continue;
+        const style = getComputedStyle(element);
+        let behind = element, back = null;
+        for (; behind && !back; behind = behind.parentElement) {
+            const color = rgba(getComputedStyle(behind).backgroundColor);
+            if (color[3] === 1) back = color;
+        }
+        const label = `${element.className || element.id || element.tagName}: ${node.textContent.trim().slice(0, 40)}`;
+        if (!back) { failures.push(`no background behind ${label}`); continue; }
+        const a = light(rgba(style.color)), b = light(back), size = parseFloat(style.fontSize);
+        const ratio = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+        const large = size >= 24 || size >= 18.66 && Number(style.fontWeight) >= 700;
+        if (ratio < (large ? 3 : 4.5)) failures.push(`${ratio.toFixed(2)} ${label}`);
+    }
+    return failures;
+}"""
+
+
+@pytest.mark.parametrize("layout,state", CASES)
+def test_text_contrast_meets_aa_in_every_state(live, layout, state):
+    page, writer, url, errors = live
+    path, width, height = LAYOUTS[layout]
+    page.set_viewport_size({"width": width, "height": height})
+    page.goto(url + path)
+    enter(state, page, writer)
+    assert page.evaluate(LOW_CONTRAST) == []
+    assert not errors
+
+
+@pytest.mark.parametrize("layout,width", [("default", 1440), ("phone", 390)])
+def test_keyboard_reaches_every_control_with_a_visible_ring(live, layout, width):
+    page, writer, url, errors = live
+    page.set_viewport_size({"width": width, "height": 900})
+    page.goto(url)
+    populate(page, writer)
+    expected = page.evaluate("""() => [...document.querySelectorAll('button:not(:disabled), select, a[href], summary')]
+        .filter((node) => node.checkVisibility({visibilityProperty: true}) && !node.closest('dialog')).length""")
+    reached, page_focus = set(), "document.activeElement"
+    for _ in range(expected + 20):
+        page.keyboard.press("Tab")
+        stop = page.evaluate(f"""() => {{
+            const node = {page_focus};
+            if (!node || node === document.body) return null;
+            const style = getComputedStyle(node);
+            const rgb = (value) => value.match(/[\\d.]+/g).slice(0, 3).join();
+            let behind = node.parentElement;
+            while (behind && /, 0\\)$/.test(getComputedStyle(behind).backgroundColor)) behind = behind.parentElement;
+            node.dataset.stop ||= String(document.querySelectorAll('[data-stop]').length + 1);
+            return {{stop: node.dataset.stop, control: node.matches('button, select, a, summary'), name: node.id || node.className || node.textContent,
+                    ring: style.outlineStyle === 'solid' && parseFloat(style.outlineWidth) >= 2,
+                    distinct: rgb(style.outlineColor) !== rgb(getComputedStyle(behind || document.body).backgroundColor)}};
+        }}""")
+        if stop is None:
+            break
+        assert stop["ring"] and stop["distinct"], stop
+        if stop["control"]:
+            reached.add(stop["stop"])
+    assert len(reached) == expected
+    assert not errors
+
+
+def test_stale_and_unknown_evidence_never_keeps_a_ready_colour(live):
+    page, writer, url, errors = live
+    page.goto(url)
+    colour = "node => getComputedStyle(node).backgroundColor"
+    page.wait_for_function("() => latest !== null")
+    playwright.expect(page.locator("#launch-headline")).to_have_text("Launch evidence unavailable")
+    observed = "rgb(21, 90, 128)"
+    assert page.locator(".mission-gate .mission-status").first.evaluate(colour) != observed
+    populate(page, writer)
+    gate = page.locator(".mission-gate.observed .mission-status").first
+    playwright.expect(gate).to_have_css("background-color", observed)
+    playwright.expect(page.locator("#connection-led")).to_have_css("background-color", observed)
+    page.evaluate(STALE)
+    assert observed not in page.locator(".mission-gate .mission-status").evaluate_all(
+        "nodes => nodes.map((node) => getComputedStyle(node).backgroundColor)")
+    assert page.locator("#connection-led").evaluate(colour) != observed
+    assert not errors
+
+
+def test_brand_fonts_load_locally_and_motion_stops_on_request(live):
+    page, writer, url, errors = live
+    requests = []
+    page.on("request", lambda request: requests.append(request.url))
+    page.goto(url)
+    populate(page, writer)
+    page.evaluate("document.fonts.ready")
+    assert page.evaluate("[...document.fonts].map((font) => `${font.family} ${font.status}`).sort()") == ["Inter loaded", "VT323 loaded"]
+    assert all(request.startswith((url, "blob:")) for request in requests)
+    moving = "() => document.getAnimations().filter((animation) => animation.playState === 'running').length"
+    assert page.evaluate(moving) == 0
+    page.emulate_media(reduced_motion="no-preference")
+    page.wait_for_function(moving)
+    assert not errors
