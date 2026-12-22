@@ -2,13 +2,14 @@
 <html lang="en">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="color-scheme" content="dark"><meta name="theme-color" content="#272722"><title>Jev · Factorio Mission Control</title>
+<meta name="color-scheme" content="light"><meta name="theme-color" content="#F386A1"><meta name="description" content="Read-only mission control for the jevplay.games Factorio agent."><title>Jev · Factorio Mission Control</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/styles.css"><link rel="stylesheet" href="/mission.css">
 <script src="/explain.js" defer></script><script src="/mission.js" defer></script><script src="/app.js" defer></script>
 </head>
 <body>
 <header class="topbar">
-  <a class="brand" href="/" aria-label="Jev Mission Control home"><svg class="brand-gear" viewBox="0 0 32 32" aria-hidden="true" focusable="false"><path d="M13 2h6l1 4 3 1 4-2 3 5-3 3v5l3 3-3 5-4-2-3 2-1 4h-6l-1-4-3-2-4 2-3-5 3-3v-5l-3-3 3-5 4 2 3-1z"/><circle cx="16" cy="16" r="6"/></svg><span class="brand-mark">j<span>e</span>v</span><span class="brand-caption">MISSION CONTROL<small>FACTORIO / FACTORY OPERATIONS</small></span></a>
+  <a class="brand" href="/" aria-label="Jev Mission Control home"><svg class="brand-robot" viewBox="0 0 86 66" shape-rendering="crispEdges" aria-hidden="true" focusable="false"><path fill="#1E1E1E" d="M40 2h8v6h-3v5h24v6h6v29h-7v12H53v5H33v-5H18V48h-7V19h6v-6h24V8h-1zM3 32h7v18H3zm73 0h7v18h-7z"/><path fill="#F386A1" d="M21 17h44v30H21zM24 51h38v7H24z"/><path fill="#DEDEDE" d="M25 22h36v20H25z"/><path fill="#1E1E1E" d="M30 25h6v7h-6zm20 0h6v7h-6zM36 35h14v4H36zM28 59h8v7h-8zm23 0h8v7h-8z"/></svg><span class="brand-caption">Jev Mission Control<small>JEVPLAY.GAMES/FACTORIO-AGENT</small></span></a>
   <div class="research-strip" id="research-strip" hidden>
     <div class="research-now"><span class="eyebrow">RESEARCHING</span><strong id="research-current">—</strong><span class="research-bar" id="research-bar-track"><i id="research-bar"></i></span><small id="research-progress"></small></div>
     <ol class="research-tiers" id="research-tiers" aria-label="Technologies researched per science pack on the path to the goal"></ol>
@@ -27,8 +28,8 @@
 <div id="evidence-ticker" class="evidence-ticker" hidden tabindex="0" aria-label="Evidence coverage: completed decisions only; in-flight timing and unseen candidates unavailable. Focus or hover to pause."><span>RECORDED EVIDENCE · Completed decisions only · In-flight model timing and unseen candidates unavailable · Workflow marks show recorded boundaries, not current activity.</span></div>
 <main class="workspace">
   <aside class="panel thinking">
-    <div class="panel-heading"><span class="eyebrow">01 / DECISION INTELLIGENCE</span><span class="mini-dot"></span></div>
-    <h1>Factory intelligence.</h1><p class="muted intro">Observed inputs. Bounded choices.<br>Verified effects. Nothing invented.</p>
+    <div class="panel-heading"><span class="eyebrow">01 / DECISION INTELLIGENCE</span><span class="window-controls" aria-hidden="true">_ x</span></div>
+    <h1>Factory intelligence.</h1><p class="muted intro">Observed inputs. Bounded choices. <br>Verified effects. Nothing invented.</p>
     <div class="model-status"><div class="signal" id="signal"><i></i><i></i><i></i><i></i><i></i></div><div><strong id="thinking-status">Waiting for an agent</strong><small id="model-detail">No model request observed</small></div></div>
     <div class="section-title"><h2>Current objective</h2><span class="tag" id="goals-count">GOAL TREE</span></div>
     <div class="goal-tree" id="goals"></div>
@@ -44,7 +45,7 @@
       <div class="preview-heading"><div><span class="led" id="video-led"></span><strong>Live factory window</strong><span class="mono" id="video-status">NO SOURCE</span></div><button class="text-button" id="fullscreen" aria-label="Fullscreen game preview">⛶ Fullscreen</button></div>
       <div class="game-stage" id="game-stage">
         <video id="game-video" autoplay muted playsinline aria-label="User-selected game or OBS video feed"></video>
-        <div class="capture-placeholder" id="capture-placeholder"><div class="capture-frame"><span>⌁</span></div><span class="eyebrow">YOUR FACTORY. FRONT AND CENTER.</span><h2>Bring the game into view.</h2><p>Capture the Factorio window or select your OBS Virtual Camera.<br>Video stays in this browser. No upload. No game control.</p><button class="primary" id="capture-main">＋ Choose game window</button><small>Choose the game itself—not this dashboard—to avoid a hall of mirrors.</small></div>
+        <div class="capture-placeholder" id="capture-placeholder"><div class="capture-card"><div class="capture-frame"><svg viewBox="0 0 86 66" shape-rendering="crispEdges" aria-hidden="true" focusable="false"><path fill="#1E1E1E" d="M40 2h8v6h-3v5h24v6h6v29h-7v12H53v5H33v-5H18V48h-7V19h6v-6h24V8h-1zM3 32h7v18H3zm73 0h7v18h-7z"/><path fill="#F386A1" d="M21 17h44v30H21zM24 51h38v7H24z"/><path fill="#DEDEDE" d="M25 22h36v20H25z"/><path fill="#1E1E1E" d="M30 25h6v7h-6zm20 0h6v7h-6zM36 35h14v4H36zM28 59h8v7h-8zm23 0h8v7h-8z"/></svg></div><span class="eyebrow">YOUR FACTORY. FRONT AND CENTER.</span><h2>Bring the game into view.</h2><p>Capture the Factorio window or select your OBS Virtual Camera.<br>Video stays in this browser. No upload. No game control.</p><button class="primary" id="capture-main">＋ Choose game window</button><small>Choose the game itself—not this dashboard—to avoid a hall of mirrors.</small></div></div>
         <div class="game-overlay"><div><span class="eyebrow">ACTIVE GOAL</span><strong id="overlay-goal">Awaiting observation</strong></div><span class="overlay-pill" id="overlay-status">NO TELEMETRY</span></div>
         <div class="video-bottom"><span id="video-resolution">Capture permission required</span><span>LOCAL PREVIEW / INDEPENDENT OF TELEMETRY</span></div>
       </div>
@@ -53,7 +54,7 @@
     </section>
 
     <section class="panel candidates-panel">
-      <div class="panel-heading"><div><span class="eyebrow">02 / BOUNDED PLAN SELECTION</span><h2>Candidate work orders.</h2></div><span class="tag" id="candidate-count">0 CANDIDATES</span></div>
+      <div class="panel-heading"><span class="eyebrow">02 / BOUNDED PLAN SELECTION</span><span class="tag" id="candidate-count">0 CANDIDATES</span></div><h2>Candidate work orders.</h2>
       <div class="table-scroll" id="candidate-table"><table><thead><tr><th scope="col">Candidate plan</th><th scope="col">Benefit / 2</th><th scope="col">Disruption / 2</th><th scope="col">Needs obs.</th><th scope="col">Choice p.</th><th scope="col">Conf. B / D</th><th scope="col">Utility</th><th scope="col">Decision</th></tr></thead><tbody id="candidates"><tr><td colspan="8" class="empty">Candidate evidence appears with the next model request.</td></tr></tbody></table></div>
       <div id="recorded-actions" class="recorded-actions" hidden></div>
       <div class="selection-summary"><span class="selection-icon">↳</span><div><span class="eyebrow">COMMITTED PLAN</span><strong id="selected-plan">No plan committed</strong><small id="selection-source">A model response does not itself authorize an action.</small></div><button id="inspect-plan" class="text-button">Inspect plan ↗</button></div>
@@ -78,9 +79,9 @@
     <section class="panel repair"><div class="section-title"><h2>Supervisor & repair</h2><span id="repair-state" class="tag">UNCONNECTED</span></div><p id="repair-detail" class="muted">Connect an existing supervisor state file to see repair status. This viewer cannot initiate repairs.</p></section>
   </aside>
 
-  <section class="panel event-panel"><div class="event-header"><div><span class="eyebrow">04 / LIVE EVENT STREAM</span><h2>Every observed boundary.</h2></div><div><label class="visually-hidden" for="event-filter">Filter events by stage</label><select id="event-filter"><option value="all">All stages</option><option value="2">Controller</option><option value="3">Goals</option><option value="4">Planner</option><option value="5">Jev</option><option value="6">Execution</option><option value="7">Verification</option></select><span class="mono" id="event-count">0 events</span></div></div><div id="event-log" class="event-log" role="log" aria-label="Recent observed events" aria-live="off"><p class="empty">Waiting for the first complete telemetry event. No simulated activity is displayed.</p></div></section>
+  <section class="panel event-panel"><div class="panel-heading"><span class="eyebrow">04 / LIVE EVENT STREAM</span><span class="mono" id="event-count">0 events</span></div><div class="event-header"><h2>Every observed boundary.</h2><div><label class="visually-hidden" for="event-filter">Filter events by stage</label><select id="event-filter"><option value="all">All stages</option><option value="2">Controller</option><option value="3">Goals</option><option value="4">Planner</option><option value="5">Jev</option><option value="6">Execution</option><option value="7">Verification</option></select></div></div><div id="event-log" class="event-log" role="log" aria-label="Recent observed events" aria-live="off"><p class="empty">Waiting for the first complete telemetry event. No simulated activity is displayed.</p></div></section>
 </main>
-<footer><span><i class="footer-mark"></i>JEV / FACTORIO OBSERVATORY</span><span id="run-id">No invocation ID</span><span>READ-ONLY · LOCAL-FIRST · EVIDENCE-DRIVEN</span></footer>
+<footer><span><i class="footer-mark"></i>JEVPLAY.GAMES/FACTORIO-AGENT</span><span id="run-id">No invocation ID</span><span>READ-ONLY · LOCAL-FIRST · EVIDENCE-DRIVEN</span></footer>
 <dialog id="inspector"><div class="inspector-heading"><div><span class="eyebrow">CAPTURED EVIDENCE / BOUNDED DISPLAY</span><h2 id="inspector-title">Evidence</h2></div><button id="close-inspector" aria-label="Close evidence inspector">✕</button></div><p class="muted" id="inspector-description"></p><pre id="inspector-content"></pre></dialog>
 </body>
 </html>

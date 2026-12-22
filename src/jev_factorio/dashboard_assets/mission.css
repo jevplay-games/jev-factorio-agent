@@ -1,35 +1,37 @@
-.mission-panel{padding:14px;flex-shrink:0;min-width:0}
-.mission-panel h2{font-size:17px;margin:9px 0}
-.mission-panel .panel-heading{align-items:flex-start}
-.mission-panel .panel-heading .eyebrow{letter-spacing:.8px;font-size:9px}
-.mission-freshness{display:block;font:9px var(--mono);letter-spacing:.4px;color:var(--amber);margin:8px 0}
+.mission-panel{padding:0 14px 14px;flex-shrink:0;min-width:0}
+.mission-panel>.panel-heading{margin:0 -14px}
+.mission-panel>.panel-heading .eyebrow{letter-spacing:0}
+.mission-panel h2{font-size:17px;line-height:1.25;margin:12px 0 6px}
+.mission-freshness{display:table;font:13px var(--mono);letter-spacing:.03em;margin:8px 0;padding:1px 6px;background:var(--paper);border:1px solid var(--ink)}
+/* Frozen, stale, disconnected and gapped feeds: amber label, and no status fill on any gate. */
+.mission-historical .mission-freshness{background:var(--amber)}
 .mission-gates{list-style:none;margin:12px 0;padding:0}
-.mission-gate{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 8px;padding:9px 0;border-bottom:1px solid var(--line)}
-.mission-gate strong{font-size:11px;font-weight:550}
-.mission-status{font:9px var(--mono);color:var(--muted)}
-.mission-gate small{grid-column:1/-1;font-size:10px;line-height:1.5;overflow-wrap:anywhere}
-.mission-gate.observed .mission-status{color:var(--cyan)}
-.mission-gate.blocked .mission-status{color:var(--amber)}
-.mission-gate.submitted .mission-status{color:var(--violet)}
-.mission-historical .mission-status{color:var(--muted)}
-.mission-panel details{margin-top:12px;border-top:1px solid var(--line);padding-top:10px}
-.mission-panel summary{cursor:pointer;font-size:11px;color:var(--amber);padding:3px 0}
-.mission-panel summary:focus-visible{outline:2px solid var(--cyan);outline-offset:3px}
+.mission-gate{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 8px;padding:8px 0;border-bottom:1px solid var(--line-soft)}
+.mission-gate strong{font-size:12px;font-weight:600}
+.mission-status{align-self:start;font:12px var(--mono);letter-spacing:.03em;padding:0 5px;border:1px dashed var(--ink);background:var(--paper);color:var(--ink)}
+.mission-gate small{grid-column:1/-1;font-size:11px;line-height:1.5;overflow-wrap:anywhere}
+.mission-gate.observed .mission-status{border-style:solid;background:var(--chart-human);color:var(--paper)}
+.mission-gate.blocked .mission-status{border-style:solid;background:var(--danger);color:var(--paper)}
+.mission-gate.pending .mission-status{border-style:solid;background:var(--amber)}
+.mission-gate.submitted .mission-status{border-style:solid;background:var(--pink)}
+.mission-historical .mission-gate .mission-status{border-style:dashed;background:transparent;color:var(--muted)}
+.mission-panel details{margin-top:12px;border-top:1px solid var(--ink);padding-top:10px}
+.mission-panel summary{cursor:pointer;font-size:12px;font-weight:600;padding:3px 0}
 .mission-panel dl{margin:8px 0}
-.mission-panel dl>div{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.3fr);gap:8px;padding:5px 0;font-size:10px;line-height:1.5;border-bottom:1px solid var(--line)}
+.mission-panel dl>div{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.3fr);gap:8px;padding:5px 0;font-size:11px;line-height:1.5;border-bottom:1px solid var(--line-soft)}
 .mission-panel dt{color:var(--muted)}
-.mission-panel dd{margin:0;text-align:right;overflow-wrap:anywhere;font-family:var(--mono)}
+.mission-panel dd{margin:0;text-align:right;overflow-wrap:anywhere;font:13px var(--mono)}
 .mission-automation{list-style:none;margin:8px 0;padding:0;max-height:200px;overflow:auto}
-.mission-automation-row{padding:6px 0;border-bottom:1px solid var(--line);font-size:10px;overflow-wrap:anywhere;line-height:1.5}
+.mission-automation-row{padding:6px 0;border-bottom:1px solid var(--line-soft);font-size:11px;overflow-wrap:anywhere;line-height:1.5}
 .mission-automation-row strong,.mission-automation-row span{display:block}
-.mission-panel .mission-boundary{font-size:10px;line-height:1.6;color:var(--muted);margin-top:10px}
+.mission-panel .mission-boundary{font-size:11px;line-height:1.5;color:var(--muted);margin-top:10px}
+.mission-summary{display:block;font-size:12px;margin-top:6px}
 body.broadcast .mission-panel{display:none}
-@media(min-width:1500px){
-body.studio:not(.broadcast) .right-column>.panel{flex-shrink:0}
-}
-.mission-summary{display:block;font-size:11px;color:#ddd7c1;margin-top:6px}
+@media(max-width:760px){.mission-panel summary{min-height:44px;padding-block:12px}}
 /* Stream layout: one-line readiness so the control circuit and verification stay on screen. */
-body.studio:not(.broadcast) .mission-panel{padding:10px 12px}
-body.studio:not(.broadcast) .mission-panel h2{font-size:14px;margin:6px 0 2px}
+body.studio:not(.broadcast) .mission-panel{padding:0 12px 9px}
+body.studio:not(.broadcast) .mission-panel>.panel-heading{margin:0 -12px}
+body.studio:not(.broadcast) .mission-panel h2{font-size:14px;margin:7px 0 2px}
 body.studio:not(.broadcast) .mission-panel :is(#launch-sample,.mission-gates,details,.mission-boundary){display:none}
-body.studio:not(.broadcast) .mission-freshness{margin:4px 0 0}
+body.studio:not(.broadcast) .mission-summary{margin-top:2px}
+body.studio:not(.broadcast) .mission-freshness{margin:5px 0 0}

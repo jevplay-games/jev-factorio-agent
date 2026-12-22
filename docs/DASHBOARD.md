@@ -1,4 +1,4 @@
-# JEV Mission Control
+# Jev Mission Control
 
 A working, local web interface for the eight stages in
 [`00-complete-workflow.mmd`](workflows/mmd/00-complete-workflow.mmd), with a large
@@ -176,21 +176,37 @@ controller invocation. Returning to a browser-cached page reconnects telemetry
 only. Leaving the page releases all capture tracks; the video preview stays
 stopped until the user starts capture again and grants any required permissions.
 
-### Factory-inspired presentation
+### jevplay.games presentation
 
-The dashboard uses an industrial charcoal-and-amber palette, beveled steel
-panels, hazard markings, inventory-style slots, and an original inline gear
-icon. A locally served generated steel texture is subdued by a 92%-opaque
-dark tint on the page background and header; data panels stay opaque and
-untextured. See [asset provenance and prompt](DASHBOARD_ART.md).
-Green remains an evidence-based status indicator, not decoration.
-There are no external fonts, game-art downloads, or decorative activity
-animations. The same capture controls, evidence inspectors, keyboard focus,
-reduced-motion behavior, and responsive layouts remain available.
+The dashboard uses the jevplay.games identity shared with the
+[hub](https://github.com/jevplay-games/jev-arcade-hub): a pink ground, grey pixel
+windows with ink title bars and hard ink shadows, Inter for text and VT323 for
+labels and numbers, and the Jev robot. The colour tokens at the top of `styles.css`
+come from the hub's `public/brand/brand.css`. This page keeps its own copy of the
+few it uses, because it has no `.jv-*` shell and must keep its evidence layout.
 
-The 1920×1080 studio gameplay cutout retains its existing position and size.
-Theme assets can be updated and the OBS browser source refreshed without
-restarting the game, controller, supervisor, audio/video sender, or broadcast.
+Colour marks a status as a fill or strip, and a word or symbol always says the same:
+
+| Fill | Meaning |
+| --- | --- |
+| Dark blue | Observed, confirmed by the game, or a live feed |
+| Amber | Pending, stale, frozen or a warning |
+| Dark magenta | Blocked or failed |
+| Pink | Current goal, committed plan, submitted launch or latest recorded step |
+| Dashed outline, no fill | Unknown, not reached, or historical evidence |
+
+A frozen, stale, disconnected or gapped feed removes the fill from every launch gate.
+
+Fonts, the icon and the inline robot are served from this origin; there are no
+external fonts or game-art downloads. See [asset provenance](DASHBOARD_ART.md).
+The capture controls, evidence inspectors, keyboard focus, reduced-motion behavior
+and responsive layouts are unchanged.
+
+The 1920×1080 studio gameplay cutout keeps its position and size, and both OBS
+layouts keep a transparent page. The font and icon routes are in `dashboard.py`, so
+deploying this theme needs a restart of the dashboard process as well as a refresh
+of the OBS browser source. The game, controller, supervisor, audio/video sender and
+broadcast do not need a restart.
 
 ## Observer and transport contract
 
@@ -250,7 +266,7 @@ LAN or public network. A dedicated authenticated deployment is separate work.
 ```sh
 python -m pip install -e '.[test,dashboard-test]'
 python -m playwright install chromium
-python -m pytest tests/test_dashboard.py tests/test_dashboard_integration.py tests/test_dashboard_browser.py -q
+python -m pytest tests/test_dashboard.py tests/test_dashboard_integration.py tests/test_dashboard_browser.py tests/test_dashboard_previews_browser.py -q
 ```
 
 The existing Python matrix exercises the real controller integration tests;
@@ -259,7 +275,10 @@ actual HTTP/SSE Chromium tests. Tests inject clearly synthetic media only to
 verify capture plumbing; they are not native Factorio or actual OBS device
 validation. `CHROMIUM_PATH` may select an already installed supported Chromium.
 `DASHBOARD_SCREENSHOT` optionally saves the browser test's labelled synthetic
-preview. No generated image assets are required by the application.
+preview. `tests/test_dashboard_previews_browser.py` renders every layout and
+evidence state with synthetic data and checks text contrast and keyboard focus. Set
+`DASHBOARD_PREVIEW_DIR` to save those renders; the browser job publishes them as the
+`dashboard-previews-<commit>` artifact for seven days. No generated image assets are required by the application.
 ## Recorded-evidence presentation
 
 Legacy feeds show recorded boundaries, not live workflow activity. Recent rows

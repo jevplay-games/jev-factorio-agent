@@ -149,7 +149,7 @@ function packChip(tier, state) {
   chip.dataset.pack = pack;
   chip.title = `${text(tier.title, pack)}: ${text(tier.done)} of ${text(tier.total)} researched on the path`;
   const dot = el("span", "pack-dot");
-  dot.style.setProperty("--pack", PACK_COLOURS[pack] || "#8b8674");
+  dot.style.setProperty("--pack", PACK_COLOURS[pack] || "#8D8D8D");
   if (/^[a-z0-9][a-z0-9-]{0,63}$/.test(pack)) {
     const icon = document.createElement("img");
     icon.alt = "";
