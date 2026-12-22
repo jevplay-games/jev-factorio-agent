@@ -83,7 +83,8 @@ small{display:block;font-size:12px;color:var(--muted)}
 .game-panel{box-shadow:var(--drop)}
 .panel-heading,.preview-heading,.inspector-heading,.verification .section-title,.repair .section-title{--focus:var(--pink);display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:30px;padding:3px 10px;background:var(--ink);color:var(--paper)}
 .panel-heading .eyebrow,.preview-heading .mono,.inspector-heading .eyebrow,.panel-heading .mono{color:var(--paper)}
-.panel-heading .eyebrow{min-width:0}
+.panel-heading .eyebrow{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.panel-heading .mono{white-space:nowrap}
 .window-controls{flex:none;font:13px var(--mono);letter-spacing:.2em;color:var(--pink)}
 .panel-heading .tag,.section-title .tag{flex:none}
 .panel-heading .tag,.repair .section-title .tag{background:transparent;color:var(--pink);border-color:var(--pink)}
@@ -237,7 +238,7 @@ td button:active:not(:disabled){box-shadow:none}
 .verification-mark{display:grid;place-items:center;min-width:22px;height:22px;font-size:15px;line-height:1;color:var(--pink)}
 .verification-mark.good{background:var(--chart-human);color:var(--paper);border:1px solid var(--paper)}
 .verification-footer{display:flex;justify-content:space-between;align-items:center;gap:8px;border-top:1px solid var(--ink);padding-top:10px;margin-top:12px;font:13px var(--mono)}
-.verification-footer #pending-polls{margin-right:auto}
+.verification-footer #pending-polls{margin-right:auto;font-size:12px}
 .pending-check{display:none;gap:3px;align-items:center;margin-right:2px}
 .pending-check.active{display:inline-flex}
 .pending-check i{width:7px;height:7px;background:var(--amber);border:1px solid var(--ink);animation:pending-dot 1.2s steps(3,end) infinite}
@@ -309,6 +310,7 @@ body.studio:not(.broadcast).legacy-feed .model-section,body.studio:not(.broadcas
 
 .mission-panel{padding:0 14px 14px;flex-shrink:0;min-width:0}
 .mission-panel>.panel-heading{margin:0 -14px}
+.mission-panel>.panel-heading .eyebrow{letter-spacing:0}
 .mission-panel h2{font-size:17px;line-height:1.25;margin:12px 0 6px}
 .mission-freshness{display:table;font:13px var(--mono);letter-spacing:.03em;margin:8px 0;padding:1px 6px;background:var(--paper);border:1px solid var(--ink)}
 
