@@ -252,8 +252,9 @@ def test_factory_theme_is_accessible_without_external_artwork(live):
                 .map((value) => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4);
             return values[0] * 0.2126 + values[1] * 0.7152 + values[2] * 0.0722;
         };
-        return (luminance(style.getPropertyValue("--muted")) + 0.05) /
-               (luminance(style.getPropertyValue("--panel")) + 0.05);
+        const [low, high] = ["--muted", "--panel"].map((name) => luminance(style.getPropertyValue(name)))
+            .sort((a, b) => a - b);
+        return (high + 0.05) / (low + 0.05);
     }""")
     assert contrast >= 4.5
     page.locator("#freeze").focus()
