@@ -1,5 +1,6 @@
 .mission-panel{padding:0 14px 14px;flex-shrink:0;min-width:0}
 .mission-panel>.panel-heading{margin:0 -14px}
+.mission-panel>.panel-heading .eyebrow{letter-spacing:0}
 .mission-panel h2{font-size:17px;line-height:1.25;margin:12px 0 6px}
 .mission-freshness{display:table;font:13px var(--mono);letter-spacing:.03em;margin:8px 0;padding:1px 6px;background:var(--paper);border:1px solid var(--ink)}
 /* Frozen, stale, disconnected and gapped feeds: amber label, and no status fill on any gate. */

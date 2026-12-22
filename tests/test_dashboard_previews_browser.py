@@ -104,31 +104,6 @@ def enter(state, page, writer):
         playwright.expect(page.locator("#connection")).to_have_text("Reconnecting")
 
 
-CASES = [("default", state) for state in ("awaiting", "populated", "stale", "error", "frozen", "inspector", "legacy")]
-CASES += [("studio", state) for state in ("awaiting", "populated", "legacy", "stale", "error")]
-CASES += [("overlay", state) for state in ("awaiting", "populated")]
-CASES += [("tablet", "populated"), ("phone", "awaiting"), ("phone", "populated"), ("phone", "inspector"), ("phone", "legacy")]
-
-
-@pytest.mark.parametrize("layout,state", CASES)
-def test_layout_and_state_render_within_the_viewport(live, layout, state):
-    page, writer, url, errors = live
-    path, width, height = LAYOUTS[layout]
-    page.set_viewport_size({"width": width, "height": height})
-    page.goto(url + path)
-    enter(state, page, writer)
-    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-    if layout in ("studio", "overlay"):
-        assert page.evaluate("getComputedStyle(document.body).backgroundColor") == "rgba(0, 0, 0, 0)"
-    folder = os.environ.get("DASHBOARD_PREVIEW_DIR")
-    if folder:
-        Path(folder).mkdir(parents=True, exist_ok=True)
-        page.evaluate("document.fonts.ready")
-        page.screenshot(path=str(Path(folder) / f"{layout}-{state}.png"), omit_background=True,
-                        full_page=layout not in ("studio", "overlay") and state != "inspector")
-    assert not errors
-
-
 # Every visible text run against the nearest opaque background behind it (WCAG 2.x AA).
 LOW_CONTRAST = """() => {
     const rgba = (value) => { const n = value.match(/[\\d.]+/g).map(Number); return n.length < 4 ? [...n, 1] : n; };
@@ -159,13 +134,42 @@ LOW_CONTRAST = """() => {
 }"""
 
 
+# Text or controls cut off by a window edge. Scrolling regions and ellipsised labels are deliberate.
+CLIPPED = """() => [...document.querySelectorAll('.panel, .game-stage, .topbar, .panel-heading, .capture-card')]
+    .filter((box) => box.checkVisibility({visibilityProperty: true}))
+    .flatMap((box) => {
+        const edge = box.getBoundingClientRect();
+        return [...box.querySelectorAll('h1, h2, p, button, select, strong, .tag, .eyebrow, .mono')].filter((node) => {
+            if (!node.checkVisibility({visibilityProperty: true}) || node.closest('.table-scroll, .inventory, .visually-hidden, .research-strip')) return false;
+            const at = node.getBoundingClientRect();
+            return at.width && (at.left < edge.left - 1 || at.right > edge.right + 1);
+        }).map((node) => `${box.className}: ${node.id || node.className || node.textContent.trim().slice(0, 40)}`);
+    })"""
+
+
+CASES = [("default", state) for state in ("awaiting", "populated", "stale", "error", "frozen", "inspector", "legacy")]
+CASES += [("studio", state) for state in ("awaiting", "populated", "legacy", "stale", "error")]
+CASES += [("overlay", state) for state in ("awaiting", "populated")]
+CASES += [("tablet", "populated"), ("phone", "awaiting"), ("phone", "populated"), ("phone", "inspector"), ("phone", "legacy")]
+
+
 @pytest.mark.parametrize("layout,state", CASES)
-def test_text_contrast_meets_aa_in_every_state(live, layout, state):
+def test_layout_and_state_fit_the_viewport_with_readable_text(live, layout, state):
     page, writer, url, errors = live
     path, width, height = LAYOUTS[layout]
     page.set_viewport_size({"width": width, "height": height})
     page.goto(url + path)
     enter(state, page, writer)
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    if layout in ("studio", "overlay"):
+        assert page.evaluate("getComputedStyle(document.body).backgroundColor") == "rgba(0, 0, 0, 0)"
+    folder = os.environ.get("DASHBOARD_PREVIEW_DIR")
+    if folder:
+        Path(folder).mkdir(parents=True, exist_ok=True)
+        page.evaluate("document.fonts.ready")
+        page.screenshot(path=str(Path(folder) / f"{layout}-{state}.png"), omit_background=True,
+                        full_page=layout not in ("studio", "overlay") and state != "inspector")
+    assert page.evaluate(CLIPPED) == []
     assert page.evaluate(LOW_CONTRAST) == []
     assert not errors
 
