@@ -24,6 +24,8 @@ Temporary static renders with synthetic data, for review of pull request 551. Th
 
 <img src="crops/p1.svg" width="390">
 
+<img src="crops/p0.svg" width="390">
+
 <img src="crops/p2.svg" width="390">
 
 <img src="crops/p3.svg" width="390">
