@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="640" height="1080" viewBox="1280 0 640 1080"><style>:root{color-scheme:dark;--bg:#191a17;--panel:#292a25;--line:#514f43;--text:#f1ebdc;--muted:#b8b5a4;--cyan:#b4d477;--violet:#efbd67;--amber:#efbd67;--accent:#e9a84b;--danger:#f58e78;--mono:ui-monospace,SFMono-Regular,Consolas,monospace;font:14px/1.5 "Segoe UI",ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,sans-serif}
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="1160" viewBox="0 0 720 1160"><rect width="100%" height="100%" fill="#00ff00"/><svg x="40" y="40" width="640" height="1080" viewBox="1280 0 640 1080"><style>:root{color-scheme:dark;--bg:#191a17;--panel:#292a25;--line:#514f43;--text:#f1ebdc;--muted:#b8b5a4;--cyan:#b4d477;--violet:#efbd67;--amber:#efbd67;--accent:#e9a84b;--danger:#f58e78;--mono:ui-monospace,SFMono-Regular,Consolas,monospace;font:14px/1.5 "Segoe UI",ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,sans-serif}
 
 *{box-sizing:border-box}
 body{margin:0;background:radial-gradient(ellipse at 46% -10%,#ac77332b,transparent 60%),linear-gradient(#191a17eb,#191a17eb),url("/factory-steel.png"),var(--bg);color:var(--text)}
@@ -458,4 +458,4 @@ body.studio:not(.broadcast) .mission-freshness{margin:4px 0 0}
 <dialog id="inspector"><div class="inspector-heading"><div><span class="eyebrow">CAPTURED EVIDENCE / BOUNDED DISPLAY</span><h2 id="inspector-title">Evidence</h2></div><button id="close-inspector" aria-label="Close evidence inspector">✕</button></div><p class="muted" id="inspector-description"></p><pre id="inspector-content"></pre></dialog>
 
 
-</body></foreignObject></svg>
+</body></foreignObject></svg></svg>
