@@ -15,9 +15,13 @@ from .materials import quantities
 def _quantities(values: dict[str, float]) -> dict[str, float]:
     """Translate unrepresentable numbers into the normal validation error."""
     try:
-        return quantities(values)
+        converted = quantities(values)
     except OverflowError as exc:
         raise ValueError('Unrepresentable material quantity') from exc
+    # Even finite floats can round an integer across a batch boundary.
+    if converted != values:
+        raise ValueError('Unrepresentable material quantity')
+    return converted
 
 
 @dataclass(frozen=True)

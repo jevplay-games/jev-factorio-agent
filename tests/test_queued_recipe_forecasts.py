@@ -52,6 +52,27 @@ def test_in_flight_plus_queued_output_overflow_rejected_by_both_paths():
         uncommitted_input(target, data, 'iron-ore', require_supported=True)
 
 
+@pytest.mark.parametrize('entry_point', ['ledger', 'input'])
+@pytest.mark.parametrize('required,stock,output', [
+    (2**53 + 1, 2**53, 1),  # Rounding the requirement down would fund a missing batch.
+    (2**53 + 4, 2**53 + 3, 1),  # Stock can also round up.
+    (1, 1, 2**53 + 1),
+])
+def test_lossy_integer_quantities_rejected(entry_point, required, stock, output):
+    data = catalog()
+    recipe = data.recipes['iron-plate']
+    recipe['ingredients'][0]['amount'] = required
+    recipe['products'][0]['amount'] = output
+    state = snapshot(inventory={})
+    target = machine(recipe='iron-plate', input={'iron-ore': stock}, crafting=False)
+    state.factory['entities']['furnace'] = target
+    with pytest.raises(ValueError, match='Unrepresentable material quantity'):
+        if entry_point == 'ledger':
+            SupplyLedger.capture(state, data)
+        else:
+            uncommitted_input(target, data, 'iron-ore')
+
+
 def test_unrepresentable_inventory_rejected_by_both_paths():
     data = catalog()
     state = snapshot(inventory={})
