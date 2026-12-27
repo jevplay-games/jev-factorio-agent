@@ -107,6 +107,11 @@ def _validate_sample(sample: dict) -> None:
             value = row.get(field)
             if type(value) is not int or value < 0:
                 raise ValueError(f"Invalid root {field}")
+        if row["cross_filesystem_skips"] > row["entries"]:
+            raise ValueError("Filesystem skips cannot exceed entries")
+        if (row["cross_filesystem_skips"] == row["entries"]
+                and (row["allocated_bytes"] or row["logical_bytes"])):
+            raise ValueError("No unskipped entries could contribute bytes")
         if row["complete"] and row["errors"]:
             raise ValueError("A scan with errors cannot be complete")
     if sample["complete"] != all(row["complete"] for row in roots.values()):

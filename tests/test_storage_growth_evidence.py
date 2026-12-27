@@ -118,3 +118,41 @@ def test_rate_overflow_is_rejected(samples):
     after["roots"]["controller"]["allocated_bytes"] = 10**400
     with pytest.raises(ValueError):
         growth(before, after)
+
+
+@pytest.mark.parametrize("side", [0, 1])
+@pytest.mark.parametrize("entries,skips,allocated,logical", [
+    (0, 1, 0, 0), (1, 2, 0, 0),
+    (0, 0, 4096, 0), (0, 0, 0, 1),
+    (2, 2, 4096, 0), (2, 2, 0, 1),
+])
+def test_impossible_entry_and_byte_counts_rejected(tmp_path, side, entries, skips, allocated, logical):
+    root = tmp_path / "empty"
+    root.mkdir()
+    before = snapshot({"root": root})
+    after = deepcopy(before)
+    after["at"] = before["at"] + 10
+    pair = [before, after]
+    pair[side]["roots"]["root"].update(
+        entries=entries, cross_filesystem_skips=skips,
+        allocated_bytes=allocated, logical_bytes=logical,
+    )
+    with pytest.raises(ValueError):
+        growth(*pair)
+
+
+def test_empty_roots_remain_comparable(tmp_path):
+    before = snapshot({"root": tmp_path})
+    after = deepcopy(before)
+    after["at"] = before["at"] + 10
+    assert growth(before, after)["roots"]["root"] == {
+        "comparable": True, "allocated_delta": 0, "bytes_per_second": 0,
+    }
+
+
+def test_all_skipped_entries_without_bytes_are_valid(tmp_path):
+    before = snapshot({"root": tmp_path})
+    after = deepcopy(before)
+    after["at"] = before["at"] + 10
+    after["roots"]["root"].update(entries=2, cross_filesystem_skips=2)
+    assert growth(before, after)["roots"]["root"]["allocated_delta"] == 0
