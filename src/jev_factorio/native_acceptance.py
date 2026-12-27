@@ -100,6 +100,7 @@ def analyze(directory: Path) -> dict:
     goal_confirmed_at_tick = None
     first_goal = goal_observed(trial['goal'], first, {'completed_goals': initial.get('completed_goals', {})})
     reject(first_goal, 'goal_already_complete_at_baseline')
+    controller_completed = False
     for row in rows:
         reject(row.get('world_kind') != 'fle', 'synthetic_or_unknown_world')
         reject(row.get('run_id') != trial['trial_id'], 'trial_run_identity_mismatch')
@@ -124,7 +125,13 @@ def analyze(directory: Path) -> dict:
         requested = row.get('requested_model')
         reject((requested if requested is not None else 'none') != trial['expected_model'], 'requested_model_mismatch')
         reject(row.get('acceptance_configuration') != trial['configuration'], 'configuration_mismatch_or_missing')
-        reject(row.get('status') in {'blocked', 'uncertain'}, 'failure_during_trial')
+        status = row.get('status')
+        reject(controller_completed, 'record_after_controller_completion')
+        reject(status in ('blocked', 'uncertain'), 'failure_during_trial')
+        reject(not isinstance(status, str) or status not in ('running', 'completed'),
+               'invalid_controller_status')
+        if status == 'completed':
+            controller_completed = True
         budgets = row.get('failure_budgets')
         if not isinstance(budgets, dict):
             issues.append('failure_budget_coverage_missing')
@@ -190,6 +197,7 @@ def analyze(directory: Path) -> dict:
                             use_witnesses.append({'source': role, **use})
                 except (ValueError, KeyError, TypeError):
                     issues.append('invalid_successor_evidence')
+    reject(rows[-1].get('status') != final.get('status'), 'final_controller_status_mismatch')
     reject(any(final.get('failures', {}).get(k, -1) < value for k, value in failures.items()), 'final_failure_history_regressed')
     issues.extend(final_successor_issues(initial, final, rows[-1], observed_successor_sources))
     issues.extend(successor_history_issues(rows))
