@@ -188,7 +188,7 @@ def profile_backend(backend):
     manager = getattr(instance, 'lua_script_manager', None)
     shared_manager_client = manager is not None and getattr(manager, 'rcon_client', None) is original
     profiled = ProfiledRcon(original, profile)
-    previous_profile = backend._observation_profile
+    previous_profile = getattr(backend, '_observation_profile', None)
     instance_installed = manager_installed = profile_installed = False
     primary_error = None
     try:

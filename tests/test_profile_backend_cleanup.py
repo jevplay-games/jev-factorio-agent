@@ -63,6 +63,14 @@ def healthy_observation(backend, instance, manager, client, previous):
     assert profile.calls['other']['count'] == 2
 
 
+def test_first_observation_without_an_existing_profile():
+    client = Client()
+    manager = Holder(client)
+    instance = SimpleNamespace(rcon_client=client, lua_script_manager=manager)
+    backend = SimpleNamespace(_instance=instance)
+    healthy_observation(backend, instance, manager, client, None)
+
+
 def test_manager_install_failure_restores_instance_and_next_observation():
     backend, instance, manager, client, previous = setup()
     error = RuntimeError('install')
