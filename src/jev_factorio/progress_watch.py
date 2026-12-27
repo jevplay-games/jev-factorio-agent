@@ -13,7 +13,9 @@ import json
 import math
 import os
 from pathlib import Path
+import queue
 import subprocess
+import threading
 import time
 
 
@@ -458,6 +460,51 @@ def append_event(path, data, max_bytes=1024 * 1024, backups=3):
         stream.flush(); os.fsync(stream.fileno())
 
 
+def probe_output(probe, timeout):
+    """Read at most one byte past the limit, including on Windows pipes."""
+    limit = 65536
+    deadline = time.monotonic() + timeout
+    process = subprocess.Popen(probe, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    results = queue.SimpleQueue()
+
+    def read_output():
+        try:
+            with process.stdout as stream:
+                data = bytearray()
+                while len(data) <= limit:
+                    chunk = os.read(stream.fileno(), min(8192, limit + 1 - len(data)))
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+                results.put(bytes(data))
+        except BaseException as exc:
+            results.put(exc)
+
+    reader = threading.Thread(target=read_output, daemon=True)
+    try:
+        try:
+            reader.start()
+        except BaseException:
+            process.stdout.close()
+            raise
+        try:
+            output = results.get(timeout=max(0, deadline - time.monotonic()))
+        except queue.Empty:
+            raise subprocess.TimeoutExpired(probe, timeout) from None
+        if isinstance(output, BaseException):
+            raise output
+        if len(output) > limit:
+            raise ValueError('probe output exceeds bound')
+        process.wait(timeout=max(0, deadline - time.monotonic()))
+        if process.returncode:
+            raise subprocess.CalledProcessError(process.returncode, probe)
+        return output
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+
+
 def run_once(probe, display, state_dir, session_id, *, timeout=10,
              heartbeat_seconds=30, stall_seconds=120):
     root = Path(state_dir)
@@ -465,10 +512,7 @@ def run_once(probe, display, state_dir, session_id, *, timeout=10,
     except (OSError, ValueError): previous = {}
     error = None
     try:
-        result = subprocess.run(probe, capture_output=True, timeout=timeout, check=True)
-        if len(result.stdout) > 65536:
-            raise ValueError('probe output exceeds bound')
-        sample = json.loads(result.stdout)
+        sample = json.loads(probe_output(probe, timeout))
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         sample = None; error = type(exc).__name__
     state = classify(sample, previous, time.time(), session_id,
@@ -478,7 +522,8 @@ def run_once(probe, display, state_dir, session_id, *, timeout=10,
     state['display_error'] = None
     if display:
         try:
-            subprocess.run(display, input=json.dumps(state).encode(), capture_output=True,
+            subprocess.run(display, input=json.dumps(state).encode(),
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                            timeout=timeout, check=True)
         except (OSError, subprocess.SubprocessError) as exc:
             state['display_error'] = type(exc).__name__
