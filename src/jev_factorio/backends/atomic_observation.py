@@ -302,6 +302,10 @@ def observe_atomic(native: Any, snapshot: GameSnapshot) -> GameSnapshot:
         raise ValueError('Atomic bootstrap drill missing')
     elif bootstrap['output_connected'] or collected:
         raise ValueError('Atomic bootstrap output without producer')
+    elif 'burner-mining-drill' in placed:
+        raise ValueError('Atomic bootstrap listed drill missing')
+    if collected and not bootstrap['output_connected']:
+        raise ValueError('Atomic bootstrap stock without connected output')
     if bootstrap['output_connected'] and 'wooden-chest' not in placed:
         raise ValueError('Atomic bootstrap chest missing')
     resources, nearby, targets = {}, {}, {}
@@ -369,6 +373,13 @@ def observe_atomic(native: Any, snapshot: GameSnapshot) -> GameSnapshot:
     if bootstrap_output is not None:
         from ..bootstrap_output import binding
         from .native_bootstrap_output import read_witness
+        if (drill is None or not bootstrap['output_connected']
+                or bootstrap_output.get('drill_unit') != drill.unit_number
+                or _position(bootstrap_output.get('drill_position'))
+                   != (drill.position.x, drill.position.y)
+                or _position(bootstrap_output.get('drop_position'))
+                   != (drill.drop_position.x, drill.drop_position.y)):
+            raise ValueError('Bootstrap output does not match observed drill')
         witness = (read_witness(attachment)
                    if bootstrap_output['origin'] == 'legacy_authorized_current_asset' else None)
         probe = SimpleNamespace(world_kind='fle', session_id=session, tick=tick,
