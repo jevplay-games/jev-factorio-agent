@@ -134,7 +134,10 @@ def _canonical(value: Any) -> bytes:
         finally:
             active.remove(marker)
 
-    visit(value, 0)
+    try:
+        visit(value, 0)
+    except UnicodeError as error:
+        raise AsyncDecisionArchiveError("Async decision archive is not canonical JSON") from error
     try:
         encoded = json.dumps(value, sort_keys=True, separators=(",", ":"),
                              ensure_ascii=False, allow_nan=False).encode("utf-8")
@@ -304,10 +307,11 @@ def _validate_record(value: Any) -> dict:
             or any(type(plan.get("id")) is not str or not plan["id"]
                    for plan in selector["candidate_plans"])):
         raise AsyncDecisionArchiveError("Async decision offered candidates are not bound")
-    payload_digest = hashlib.sha256(_canonical(provider["payload"])).hexdigest()
+    payload_bytes = _canonical(provider["payload"])
+    payload_digest = hashlib.sha256(payload_bytes).hexdigest()
     if payload_digest != provider["payload_sha256"]:
         raise AsyncDecisionArchiveError("Async decision provider payload digest mismatch")
-    canonical_payload = _canonical(provider["payload"]).decode("utf-8")
+    canonical_payload = payload_bytes.decode("utf-8")
     if (type(provider.get("payload_json")) is not str
             or provider["payload_json"] != canonical_payload
             or type(provider.get("wire_body_base64")) is not str
@@ -315,11 +319,14 @@ def _validate_record(value: Any) -> dict:
         raise AsyncDecisionArchiveError("Async decision serialized provider payload is malformed")
     try:
         wire_body = base64.b64decode(provider["wire_body_base64"], validate=True)
-        wire_json = json.loads(wire_body.decode("utf-8"), object_pairs_hook=_duplicate_free)
-    except (ValueError, UnicodeError, json.JSONDecodeError) as error:
+        wire_json = json.loads(
+            wire_body.decode("utf-8"), object_pairs_hook=_duplicate_free,
+            parse_constant=lambda name: (_ for _ in ()).throw(ValueError(name)),
+        )
+    except (ValueError, UnicodeError, RecursionError) as error:
         raise AsyncDecisionArchiveError("Async decision wire payload is malformed") from error
     if (hashlib.sha256(wire_body).hexdigest() != provider["wire_body_sha256"]
-            or wire_json != provider["payload"]):
+            or _canonical(wire_json) != payload_bytes):
         raise AsyncDecisionArchiveError("Async decision wire payload differs from its request")
     wal_request = provider["wal_request"]
     if (set(wal_request) != {
