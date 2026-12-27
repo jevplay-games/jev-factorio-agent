@@ -33,18 +33,33 @@ def incident(tmp_path, request):
     research = tmp_path / 'research'
     writer = ResearchLog(research, RunConfiguration(backend='mock', controller='hierarchical',
         policy='jev', target='rocket_launch', mock_model=True, steps=1), environ={})
-    common = {'action_id': None, 'model_call_id': None, 'decision_id': 'decision:1',
+    common = {'trace_id': 'trace-one', 'observation_id': 'observation:1', 'action_id': None, 'model_call_id': None, 'decision_id': 'decision:1',
               'session_id': 'campaign', 'factorio_tick': 10,
               'supervisor_provenance': {'code_revision': SOURCE, 'execution_id': EXECUTION,
                                         'run_id': 'owner-run'}}
-    writer.emit('step_started', common)
-    writer.emit('observation_validated', {**common, 'accepted': True})
-    extra_event = getattr(request, 'param', None)
-    if extra_event:
-        writer.emit(extra_event, common)
-    failure = {**common, 'status': 'error', 'error': {'category': 'invalid_data'}}
-    writer.emit('candidate_set_created', failure)
-    writer.emit('step_failed', failure)
+    start = {**common, 'observation_id': None, 'factorio_tick': None}
+    observation = {**common, 'status': 'ok'}
+    validated = {**common, 'accepted': True}
+    candidate = {**common, 'status': 'error', 'error': {'category': 'invalid_data'}}
+    step_failure = deepcopy(candidate)
+    variant = getattr(request, 'param', None)
+    if isinstance(variant, tuple):
+        target, key, value = variant
+        {'start': start, 'observation': observation, 'validated': validated,
+         'candidate': candidate, 'step_failure': step_failure}[target][key] = value
+    def emit(kind, payload):
+        tick = payload.get('factorio_tick')
+        writer.emit(kind, payload, factorio_tick=10 if tick is not None and type(tick) is not int else tick)
+
+    emit('step_started', start)
+    emit('observation', observation)
+    emit('observation_validated', validated)
+    if variant == 'later_rejected':
+        writer.emit('observation_validated', {**common, 'accepted': False})
+    elif isinstance(variant, str):
+        writer.emit(variant, common)
+    emit('candidate_set_created', candidate)
+    emit('step_failed', step_failure)
     writer.finish('error', error_type='ValueError')
     writer.close()
     console = tmp_path / 'console.log'
@@ -211,3 +226,30 @@ def test_even_pinned_checkpoint_cannot_discard_work_or_relabel_completion(incide
     options['pins']['terminal_sha256'] = hashlib.sha256(paths[2].read_bytes()).hexdigest()
     with pytest.raises(ValueError):
         recovery.prepare(*paths, **options)
+
+
+@pytest.mark.parametrize('incident', [
+    (event, key, value)
+    for event in ('start', 'observation', 'validated', 'candidate', 'step_failure')
+    for key, value in [('decision_id', 'decision:other'), ('trace_id', 'trace-other'),
+                       ('supervisor_provenance', {'run_id': 'other'})]
+] + [
+    (event, key, value)
+    for event in ('observation', 'validated', 'candidate', 'step_failure')
+    for key, value in [('observation_id', 'observation:other'),
+                       ('session_id', 'other'), ('factorio_tick', 11),
+                       ('factorio_tick', True), ('factorio_tick', 10.0)]
+] + [
+    ('candidate', 'error', {'category': 'timeout'}),
+    ('step_failure', 'error', {'category': 'timeout'}),
+    ('step_failure', 'status', 'ok'),
+    ('start', 'factorio_tick', 11),
+    ('start', 'factorio_tick', True),
+    'later_rejected',
+], indirect=True)
+def test_sealed_incoherent_decision_is_rejected_without_side_effects(incident):
+    paths, options, _ = incident
+    before = [path.read_bytes() for path in (paths[0], paths[2], paths[3], paths[1] / 'events.jsonl')]
+    with pytest.raises(ValueError):
+        recovery.prepare(*paths, **options)
+    assert before == [path.read_bytes() for path in (paths[0], paths[2], paths[3], paths[1] / 'events.jsonl')]
