@@ -85,18 +85,34 @@ def fresh_unpaid_allowed(loop, plan, step, snapshot):
 
 
 def _same_planned_step(proposed, selected):
-    """Ignore only the tick in receipts of the factory transfer planner."""
-    if proposed.action in {'factory_extract', 'factory_insert'} and proposed.action == selected.action:
+    """Ignore only the clock component of recognized planner receipts."""
+    if proposed.action in {'factory_extract', 'factory_insert', 'factory_buffer_build',
+                           'factory_input_build', 'factory_outpost_build'} and proposed.action == selected.action:
         def normalized(step):
             parameters = step.parameters or {}
             receipt = parameters.get('receipt')
-            suffix = f":{step.action}:{parameters.get('role')}:{parameters.get('item')}"
+            if step.action in {'factory_extract', 'factory_insert'}:
+                suffix = f":{step.action}:{parameters.get('role')}:{parameters.get('item')}"
+                prefix = ''
+            elif step.action == 'factory_buffer_build':
+                if not isinstance(receipt, str) or not receipt.startswith('buffer:'):
+                    return None
+                parts = receipt.split(':')
+                if (len(parts) != 4 or not parts[2].isascii() or not parts[2].isdecimal()
+                        or int(parts[2]) < 1 or parts[3] != parameters.get('part')):
+                    return None
+                prefix, suffix = 'buffer:', f':{parts[2]}:{parts[3]}'
+            else:
+                layout, part = parameters.get('layout'), parameters.get('part')
+                if not isinstance(layout, str) or not layout or not isinstance(part, str) or not part:
+                    return None
+                prefix, suffix = '', f':{layout}:{part}'
             if not isinstance(receipt, str) or not receipt.endswith(suffix):
                 return None
-            tick = receipt[:-len(suffix)]
+            tick = receipt[len(prefix):-len(suffix)]
             if not tick or not tick.isascii() or not tick.isdecimal():
                 return None
-            return replace(step, parameters={**parameters, 'receipt': suffix})
+            return replace(step, parameters={**parameters, 'receipt': prefix + suffix})
         first, second = normalized(proposed), normalized(selected)
         if first is not None and second is not None:
             return first == second

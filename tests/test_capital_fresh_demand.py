@@ -322,3 +322,158 @@ def test_rejection_after_payment_keeps_paid_marker(tmp_path, monkeypatch):
     from jev_factorio.memory import CampaignMemory
     reloaded = CampaignMemory.load(path, state.session_id, 'rocket_launch')
     assert reloaded.capital_investment['unpaid'] is False
+
+@pytest.mark.parametrize('action,receipt,new_receipt', [
+    ('factory_buffer_build', 'buffer:1000:73:chest', 'buffer:1001:73:chest'),
+    ('factory_input_build', '1000:layout:73:chest', '1001:layout:73:chest'),
+    ('factory_outpost_build', '1000:layout:73:chest', '1001:layout:73:chest'),
+])
+def test_construction_receipts_only_ignore_clock(action, receipt, new_receipt):
+    from dataclasses import replace
+    from jev_factorio.capital_controller import _same_planned_step
+    from dataclasses import dataclass
+    @dataclass
+    class PlannedStep:
+        action: str
+        parameters: dict
+    step = PlannedStep(action, {'layout': 'layout:73', 'part': 'chest', 'receipt': receipt})
+    def changed(**kw):
+        return replace(step, parameters={**step.parameters, **kw})
+    assert _same_planned_step(step, changed(receipt=new_receipt))
+    assert not _same_planned_step(step, changed(layout='other', receipt=new_receipt))
+    assert not _same_planned_step(step, changed(receipt=new_receipt.replace('1001', 'bad')))
+    assert not _same_planned_step(step, changed(receipt=new_receipt.replace('73', '74')))
+
+
+def test_capital_buffer_planner_receipt_survives_clock_and_layout_change():
+    from jev_factorio.capital_controller import _same_planned_step
+    from jev_factorio.planning.mining_outposts import MiningOutpostPlanner
+    from jev_factorio.planning import capital
+    from test_factory import machine
+    data, state = scenario()
+    state.inventory.update({'iron-plate': 0, 'wooden-chest': 1})
+    state.factory['entities']['recipe:iron-plate'] = machine(
+        unit_number=73, fuel={'coal': 10}, input={'iron-ore': 19}, output={},
+        crafting=True, products_finished=20, recipe='iron-plate')
+    row = {'source': 'recipe:iron-plate', 'source_unit': 73, 'layout': 'output:73:1:0:4',
+           'item': 'iron-plate', 'state': 'proposed', 'chest_role': 'output-chest:73',
+           'parts': {}, 'held': 0, 'topology': False}
+    state.factory['output_buffers']['sources']['recipe:iron-plate'] = row
+    def selected():
+        return next(p.steps[0] for p in capital.offers(MiningOutpostPlanner(data, state, 'rocket_launch'))
+                    if p.steps[0].action == 'factory_buffer_build')
+    first = selected()
+    state.tick += 1
+    for capability in ('input_routes', 'output_buffers', 'mining_outposts'):
+        state.factory[capability]['tick'] = state.tick
+    second = selected()
+    assert first.parameters['receipt'] == 'buffer:1000:73:chest'
+    assert _same_planned_step(first, second)
+    row['layout'] = 'output:73:2:0:4'
+    assert not _same_planned_step(first, selected())
+
+@pytest.mark.parametrize('already_paid', [False, True])
+def test_costed_connection_rejection_restores_only_its_own_marker(tmp_path, monkeypatch, already_paid):
+    from jev_factorio.backends.errors import ConnectionPreflightRejected
+    from jev_factorio.planning import capital
+    from jev_factorio.capital_controller import commit
+    from test_capital_investments import offer
+    from test_connection_preflight_controller import controller
+    data, state = scenario()
+    seed = make_loop(ChangingBackend(data, state))
+    commit(seed, offer(data, state), state)
+    investment = deepcopy(seed.memory.capital_investment)
+    loop, backend, plan = controller(tmp_path, ConnectionPreflightRejected('missing_fluid_port'))
+    investment['started_tick'] = loop.memory.last_tick
+    investment['deadline_tick'] = loop.memory.last_tick + 7200
+    investment['unpaid'] = not already_paid
+    monkeypatch.setattr(capital, 'matches', lambda plan, investment: True)
+    def attach(*args):
+        loop.memory.capital_investment = investment
+        return True
+    monkeypatch.setattr(loop, '_investment_step_allowed', attach)
+    loop.step()
+    assert backend.calls == 1
+    assert loop.memory.capital_investment['unpaid'] is (not already_paid)
+    from jev_factorio.memory import CampaignMemory
+    saved = CampaignMemory.load(loop.checkpoint, loop.memory.session_id, loop.target)
+    assert saved.capital_investment['unpaid'] is (not already_paid)
+
+@pytest.mark.parametrize('already_paid', [False, True])
+def test_saved_native_transfer_proof_restores_unpaid_marker(tmp_path, monkeypatch, already_paid):
+    from jev_factorio.capital_controller import commit
+    from jev_factorio.planning import capital
+    from jev_factorio.memory import CampaignMemory
+    from test_capital_investments import offer
+    from test_transfer_nonmutation478 import composed_fle_backend, ProcessCut
+    from attempt_helpers import install_plan
+    from jev_factorio.controller import HierarchicalLoop
+    data, state = scenario()
+    seed = make_loop(ChangingBackend(data, state))
+    commit(seed, offer(data, state), state)
+    investment = deepcopy(seed.memory.capital_investment)
+    investment.update(started_tick=10, deadline_tick=7210, unpaid=not already_paid)
+    backend = composed_fle_backend(action='factory_insert', capacity=0)
+    backend.enable_factory = lambda: data
+    install_plan(monkeypatch, backend, reserve_transfer=True)
+    from jev_factorio.skills import Plan, Step
+    plan = Plan('same-plan-id', 'rocket_launch', 'transfer', (Step(
+        'factory_insert', 'transfer', costs={'automation-science-pack': 20},
+        parameters={'role': 'utility:lab', 'item': 'automation-science-pack',
+                    'quantity': 20, 'receipt': 'transfer:0'}),))
+    path = tmp_path / 'checkpoint.json'
+    loop = HierarchicalLoop(backend, policy='deterministic', target='rocket_launch',
+                            checkpoint=str(path), tick_seconds=0)
+    loop.memory = CampaignMemory('receipt-session', 'rocket_launch', active_goal='rocket_launch',
+                                 last_tick=10, completed_goals={'stockpile_fuel': 0, 'bootstrap_mining': 0})
+    monkeypatch.setattr(capital, 'matches', lambda plan, state: True)
+    monkeypatch.setattr(loop, '_work_candidates', lambda snapshot: ([plan], ''))
+    def attach(*args):
+        loop.memory.capital_investment = investment
+        return True
+    monkeypatch.setattr(loop, '_investment_step_allowed', attach)
+    monkeypatch.setattr(loop, '_settle_transfer_preflight_rejection',
+                        lambda *args: (_ for _ in ()).throw(ProcessCut()))
+    with pytest.raises(ProcessCut):
+        loop.step()
+    saved = CampaignMemory.load(path, 'receipt-session', 'rocket_launch')
+    assert saved.attempt.get('cleared_capital_unpaid', False) is (not already_paid)
+    resumed = HierarchicalLoop(backend, policy='deterministic', target='rocket_launch',
+                               checkpoint=str(path), resume_controller=True, tick_seconds=0)
+    resumed.memory = saved
+    result = resumed._verify_pending(backend.observe())
+    assert result['action'] == 'reconcile'
+    assert resumed.memory.capital_investment['unpaid'] is (not already_paid)
+    saved_again = CampaignMemory.load(path, 'receipt-session', 'rocket_launch')
+    assert saved_again.capital_investment['unpaid'] is (not already_paid)
+    from jev_factorio.capital_controller import fresh_unpaid_allowed
+    from types import SimpleNamespace
+    assert fresh_unpaid_allowed(SimpleNamespace(memory=saved_again), plan, plan.steps[0],
+                                backend.observe()) is already_paid
+    assert len(backend.calls) == 1
+
+
+def test_buffer_capital_dispatch_keeps_selected_receipt(tmp_path):
+    from jev_factorio.buffer_controller import buffered_loop_type
+    from jev_factorio.controller import HierarchicalLoop
+    from test_factory import machine
+    data, state = scenario()
+    state.inventory.update({'iron-plate': 0, 'wooden-chest': 1})
+    state.factory['entities']['recipe:iron-plate'] = machine(
+        unit_number=73, fuel={'coal': 10}, input={'iron-ore': 19}, output={},
+        crafting=True, products_finished=20, recipe='iron-plate')
+    state.factory['output_buffers']['sources']['recipe:iron-plate'] = {
+        'source': 'recipe:iron-plate', 'source_unit': 73, 'layout': 'output:73:1:0:4',
+        'item': 'iron-plate', 'state': 'proposed', 'chest_role': 'output-chest:73',
+        'parts': {}, 'held': 0, 'topology': False}
+    def advance(s):
+        s.tick += 1
+        for capability in ('input_routes', 'output_buffers', 'mining_outposts'):
+            if capability in s.factory:
+                s.factory[capability]['tick'] = s.tick
+    backend = ChangingBackend(data, state, advance)
+    loop = make_loop(backend, tmp_path / 'campaign.json', kind=buffered_loop_type(HierarchicalLoop),
+                     primary=lambda s: wait(data, s))
+    loop.step()
+    assert backend.calls[0][0] == 'factory_buffer_build'
+    assert backend.calls[0][1]['receipt'] == 'buffer:1000:73:chest'

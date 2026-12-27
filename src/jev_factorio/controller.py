@@ -3813,6 +3813,13 @@ class HierarchicalLoop(AgentLoop):
         expected_source_quantity = proof["source"]["quantity"]
         return (type(source_quantity) is int and source_quantity == expected_source_quantity)
 
+    def _restore_capital_unpaid_after_rejection(self, plan: Plan) -> None:
+        from .planning import capital
+        investment = self.memory.capital_investment
+        if ((self.memory.attempt or {}).get('cleared_capital_unpaid') is True
+                and investment and capital.matches(plan, investment)):
+            investment['unpaid'] = True
+
     def _settle_transfer_preflight_rejection(self, snapshot: GameSnapshot, plan: Plan,
                                              proof: dict) -> dict:
         attempt = self.memory.attempt
@@ -3830,6 +3837,7 @@ class HierarchicalLoop(AgentLoop):
         )
         finished_snapshot = deepcopy(snapshot)
         finished_snapshot.tick = proof["tick"]
+        self._restore_capital_unpaid_after_rejection(plan)
         self._finish_attempt(finished_snapshot, "transfer_preflight_rejected")
         self.memory.status = "running"
         self._fail_plan(reason)
@@ -4742,6 +4750,7 @@ class HierarchicalLoop(AgentLoop):
                                                    'factory_place', 'factory_insert'}))
         if cleared_unpaid:
             investment['unpaid'] = False
+            self.memory.attempt['cleared_capital_unpaid'] = True
         # Write-ahead checkpoint: after a crash even a prepared command is
         # treated as potentially dispatched, never blindly replayed.
         self._save()
@@ -4876,6 +4885,7 @@ class HierarchicalLoop(AgentLoop):
                     "action": step.action, "plan_id": plan.id, "step_index": index,
                     "code": error.code, "mutation_started": False,
                 })
+                self._restore_capital_unpaid_after_rejection(plan)
                 self._finish_attempt(fresh, "connection_preflight_rejected")
                 self._fail_plan(reason)
                 return self._record(snapshot, step.action, reason, fresh)
