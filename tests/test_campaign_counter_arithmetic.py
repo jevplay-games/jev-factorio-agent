@@ -1,0 +1,89 @@
+"""Numeric boundary regressions for rolling progress evidence."""
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from jev_factorio.campaign_progress import ProgressMonitor
+
+
+class Clock:
+    value = 0
+
+    def __call__(self):
+        return self.value
+
+
+def state():
+    return SimpleNamespace(session_id='session', tick=1, researched=[], victory=False,
+                           world_kind='mock', victory_source='', factory={
+                               'produced': {}, 'consumed': {},
+                               'research': 'study', 'research_progress': 0})
+
+
+def update(monitor, snapshot, delivered=None):
+    result = monitor.update(snapshot, None, 'observe', 'running', delivered=delivered)
+    json.dumps(result, allow_nan=False)
+    return result
+
+
+def test_huge_integer_is_unknown_and_recovers_after_window():
+    clock = Clock(); monitor = ProgressMonitor(window_seconds=10, clock=clock); s = state()
+    update(monitor, s)
+    clock.value = 1; s.tick += 1
+    s.factory['consumed'] = {'automation-science-pack': 10**400}
+    s.factory['produced'] = {'iron-plate': 10**400}
+    row = update(monitor, s)
+    assert row['consumed_delta'] is None and row['produced_delta'] is None
+    clock.value = 10; s.tick += 1
+    s.factory['consumed'] = {}; s.factory['produced'] = {'iron-plate': 2}
+    row = update(monitor, s)
+    assert not row['no_science_consumption_alert'] and not row['no_material_progress_alert']
+    clock.value = 21; s.tick += 1
+    s.factory['produced']['iron-plate'] = 5
+    row = update(monitor, s)
+    assert row['produced_delta'] == {'iron-plate': 3}
+    assert row['science_consumed_per_actor_minute'] == 0
+    assert row['no_science_consumption_alert']
+
+
+def test_large_finite_science_sum_is_unknown_but_plate_delta_survives():
+    clock = Clock(); monitor = ProgressMonitor(window_seconds=10, clock=clock); s = state()
+    update(monitor, s, {})
+    clock.value = 10; s.tick += 1
+    packs = {'automation-science-pack': 1e308, 'logistic-science-pack': 1e308}
+    s.factory['consumed'] = packs.copy(); s.factory['produced'] = {'iron-plate': 4}
+    row = update(monitor, s, packs)
+    assert row['produced_delta'] == {'iron-plate': 4}
+    assert row['science_consumed_per_actor_minute'] is None
+    assert row['science_consumed_per_decision'] is None
+    assert row['science_delivered_per_actor_minute'] is None
+    assert not row['no_science_consumption_alert']
+
+
+def test_tiny_interval_unrepresentable_rate_and_normal_recovery():
+    clock = Clock(); monitor = ProgressMonitor(window_seconds=1, clock=clock); s = state()
+    update(monitor, s, {})
+    clock.value = 1e-310; s.tick += 1
+    s.factory['consumed'] = {'automation-science-pack': 1}
+    row = update(monitor, s, {'automation-science-pack': 1})
+    assert row['science_consumed_per_actor_minute'] is None
+    assert row['science_delivered_per_actor_minute'] is None
+    assert row['science_consumed_per_decision'] == 1
+    clock.value = 2; s.tick += 1
+    s.factory['consumed']['automation-science-pack'] = 3
+    row = update(monitor, s, {'automation-science-pack': 4})
+    assert row['science_consumed_per_actor_minute'] == pytest.approx(60)
+    assert row['science_delivered_per_actor_minute'] == pytest.approx(90)
+    assert row['science_consumed_per_decision'] == 2
+
+
+def test_large_rate_with_representable_result_and_bad_delivery():
+    clock = Clock(); monitor = ProgressMonitor(window_seconds=1800, clock=clock); s = state()
+    update(monitor, s, {})
+    clock.value = 1800; s.tick += 1
+    s.factory['consumed'] = {'automation-science-pack': 1e308}
+    row = update(monitor, s, {'automation-science-pack': 10**400})
+    assert row['science_consumed_per_actor_minute'] == pytest.approx(1e308 / 30)
+    assert row['verified_lab_delivery_delta'] is None
+    assert row['science_delivered_per_actor_minute'] is None

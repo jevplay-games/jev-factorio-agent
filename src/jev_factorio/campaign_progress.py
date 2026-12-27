@@ -10,13 +10,41 @@ SCIENCE = {"automation-science-pack", "logistic-science-pack", "chemical-science
            "military-science-pack", "production-science-pack", "utility-science-pack", "space-science-pack"}
 
 
+def finite_number(value):
+    if type(value) not in {int, float}:
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 def counts(value):
     if not isinstance(value, dict):
         return None
-    if any(not isinstance(k, str) or type(v) not in {int, float}
-           or not math.isfinite(v) or v < 0 for k, v in value.items()):
+    if any(not isinstance(k, str) or not finite_number(v) or v < 0 for k, v in value.items()):
         return None
     return dict(value)
+
+
+def science_total(delta):
+    if delta is None:
+        return None
+    try:
+        total = math.fsum(v for k, v in delta.items() if k in SCIENCE)
+    except OverflowError:
+        return None
+    return total if math.isfinite(total) else None
+
+
+def rate(total, denominator, scale=1):
+    if total is None or not denominator:
+        return None
+    try:
+        result = total / denominator * scale
+    except OverflowError:
+        return None
+    return result if math.isfinite(result) else None
 
 
 class ReplenishmentHistory:
@@ -92,7 +120,7 @@ class ReplenishmentHistory:
 
 class ProgressMonitor:
     def __init__(self, window_seconds=1800, clock=time.monotonic):
-        if type(window_seconds) not in {int, float} or not math.isfinite(window_seconds) or window_seconds <= 0:
+        if not finite_number(window_seconds) or window_seconds <= 0:
             raise ValueError("Progress window must be finite and positive")
         self.window = window_seconds
         self.clock = clock
@@ -107,7 +135,7 @@ class ProgressMonitor:
         consumed = counts(snapshot.factory.get("consumed"))
         research = snapshot.factory.get("research", "")
         progress = snapshot.factory.get("research_progress")
-        if type(progress) not in {int, float} or not math.isfinite(progress) or not 0 <= progress <= 1:
+        if not finite_number(progress) or not 0 <= progress <= 1:
             progress = None
         reset = self.session != snapshot.session_id
         if self.history:
@@ -125,7 +153,7 @@ class ProgressMonitor:
         current = {"time": now, "tick": snapshot.tick, "decision": self.decision,
                    "produced": produced, "consumed": consumed, "research": research,
                    "progress": progress, "researched": set(snapshot.researched or []),
-                   "delivered": dict(delivered or {})}
+                   "delivered": counts({} if delivered is None else delivered)}
         self.history.append(current)
         while len(self.history) > 2 and self.history[1]["time"] <= now - self.window:
             self.history.popleft()
@@ -143,8 +171,8 @@ class ProgressMonitor:
         research_progress = technology_progress or (
             research == baseline["research"] and progress is not None
             and baseline["progress"] is not None and progress > baseline["progress"])
-        science_consumed = sum(v for k, v in (consumption or {}).items() if k in SCIENCE)
-        science_delivered = sum(v for k, v in (delivery or {}).items() if k in SCIENCE)
+        science_consumed = science_total(consumption)
+        science_delivered = science_total(delivery)
         from .planning.scheduling import research_schedule
         supplies = research_schedule(snapshot, catalog) if catalog else []
         starved = [row["item"] for row in supplies if row["available"] == 0 and row["remaining"] > 0]
@@ -175,14 +203,14 @@ class ProgressMonitor:
             "starved_science": starved, "research_progress": bool(research_progress),
             "technology_progress": technology_progress, "produced_delta": material,
             "consumed_delta": consumption, "verified_lab_delivery_delta": delivery,
-            "science_consumed_per_actor_minute": science_consumed * 60 / elapsed if elapsed and consumption is not None else None,
-            "science_delivered_per_actor_minute": science_delivered * 60 / elapsed if elapsed else None,
-            "science_consumed_per_decision": science_consumed / observed_decisions if observed_decisions and consumption is not None else None,
+            "science_consumed_per_actor_minute": rate(science_consumed, elapsed, 60),
+            "science_delivered_per_actor_minute": rate(science_delivered, elapsed, 60),
+            "science_consumed_per_decision": rate(science_consumed, observed_decisions),
             "research_progress_known": progress is not None and baseline["progress"] is not None and research == baseline["research"],
             "no_research_progress_alert": complete and bool(research) and not research_progress
                 and progress is not None and baseline["progress"] is not None and research == baseline["research"],
             "no_material_progress_alert": complete and material is not None and not any(v > 0 for v in material.values()),
-            "no_science_consumption_alert": complete and bool(research) and consumption is not None and science_consumed <= 0,
+            "no_science_consumption_alert": complete and bool(research) and science_consumed is not None and science_consumed <= 0,
             "counter_epoch_reset": bool(reset), "native_victory": snapshot.victory is True and snapshot.world_kind == "fle"
             and snapshot.victory_source == "native:base-game-rocket-launch"}
         return deepcopy(self.last_report)
