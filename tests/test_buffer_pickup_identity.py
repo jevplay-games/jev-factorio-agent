@@ -105,3 +105,17 @@ def test_malformed_chest_is_not_an_unpaid_proposal():
     with pytest.raises(ValueError):
         sources(state)
     assert not permits('factory_extract', {'role': iron['chest_role']}, state)
+
+
+@pytest.mark.parametrize(('state_name', 'keep_inserter'), [
+    ('ready', True), ('ready', False), ('building', True), ('proposed', True),
+])
+def test_missing_chest_rejects_ready_or_inserter_rows(state_name, keep_inserter):
+    state, _, _, iron, _ = stocked_cells()
+    del iron['parts']['chest']
+    if not keep_inserter:
+        del iron['parts']['inserter']
+    iron['state'] = state_name
+    with pytest.raises(ValueError):
+        sources(state)
+    assert not permits('factory_extract', {'role': iron['chest_role']}, state)

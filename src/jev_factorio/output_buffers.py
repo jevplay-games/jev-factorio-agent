@@ -191,6 +191,9 @@ def sources(snapshot) -> dict:
     for source, row in rows.items():
         if not isinstance(row, dict) or not isinstance(row.get("parts"), dict):
             raise ValueError("Invalid furnace-buffer row")
+        if ("chest" not in row["parts"]
+                and (row.get("state") == "ready" or "inserter" in row["parts"])):
+            raise ValueError("Missing paid furnace-buffer chest")
         chest = row["parts"].get("chest")
         if "chest" in row["parts"] and (
                 not isinstance(chest, dict)
