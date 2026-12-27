@@ -29,16 +29,35 @@ def _object_without_duplicates(pairs):
     return result
 
 
+def _validate_object_keys(request: object) -> None:
+    pending = [request]
+    seen = set()
+    while pending:
+        value = pending.pop()
+        if isinstance(value, (dict, list, tuple)):
+            if id(value) in seen:
+                continue
+            seen.add(id(value))
+            if isinstance(value, dict):
+                if any(not isinstance(key, str) for key in value):
+                    raise RequestOrderError("model request object keys must be strings")
+                pending.extend(value.values())
+            else:
+                pending.extend(value)
+
+
 def snapshot_request(state: object, questions: object) -> dict:
     """Return the bounded JSON request copy whose order is recorded and sent."""
     if type(state) is not dict or type(questions) is not dict:
         raise RequestOrderError("model request state and questions must be objects")
     try:
         request = {"state": deepcopy(state), "questions": deepcopy(questions)}
+        _validate_object_keys(request)
         encoded = json.dumps(
             request,
             ensure_ascii=False, allow_nan=False, separators=(",", ":"),
         )
+        encoded.encode("utf-8")
         # Parse only to validate key normalization/duplicates. Keep the detached
         # Python values passed to the client (for example tuples) unchanged.
         json.loads(encoded, object_pairs_hook=_object_without_duplicates)
