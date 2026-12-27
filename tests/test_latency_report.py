@@ -165,6 +165,35 @@ def test_complete_label_sets_must_match_partitions(tmp_path, group, field):
         analyze(write(tmp_path/'log', [row]))
 
 
+@pytest.mark.parametrize('group,field', [('calls', 'exclusive_ns'),
+                                         ('subcalls', 'exclusive_ns'),
+                                         ('calls', 'exclusive_process_cpu_ns'),
+                                         ('subcalls', 'exclusive_process_cpu_ns')])
+@pytest.mark.parametrize('subtotal', [19, 20, 21])
+def test_partial_label_subtotals_cannot_exceed_complete_partition(tmp_path, group, field, subtotal):
+    row = record()
+    profile = row['observation_profiles'][0]
+    category = 'rpc' if group == 'calls' else 'helpers'
+    parts = {'rpc': 0, 'helpers': 0, 'decode': 0, 'unattributed': 80}
+    parts[category] = 20
+    profile.update(total_ns=100, process_cpu_ns=100,
+                   wall_partition_ns=parts.copy(), process_cpu_partition_ns=parts.copy(),
+                   calls={}, subcalls={})
+    profile[group] = {
+        'other': {'count': 1, 'total_ns': 25, 'process_cpu_ns': 25, field: subtotal},
+        'inventory': {'count': 1, 'total_ns': 5, 'process_cpu_ns': 5},
+    }
+    path = write(tmp_path/'log', [row])
+    if subtotal > 20:
+        with pytest.raises(ValueError, match='Invalid latency record'):
+            analyze(path)
+    else:
+        result = analyze(path)
+        metric = 'exclusive_aggregate' if field == 'exclusive_ns' else 'exclusive_process_cpu_aggregate'
+        assert result['distributions'][f'observation_{group}:other:{metric}']['total_ns'] == subtotal
+        assert result['counts'][f'observation_{group}:{metric}:incomplete_profiles'] == 1
+
+
 def test_profiled_nested_calls_and_failures_reach_report(tmp_path):
     wall = iter(range(0, 1000, 10))
     cpu = iter(range(0, 1000, 3))

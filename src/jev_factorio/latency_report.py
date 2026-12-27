@@ -324,9 +324,11 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                             counts['observation_' + group + ':' + metric + ':' + status] += 1
                             partition = {'exclusive_ns': 'wall_partition_ns',
                                          'exclusive_process_cpu_ns': 'process_cpu_partition_ns'}.get(key)
-                            if (complete and partition and profile.get('partition_complete') is True
-                                    and sum(entry[key] for entry in table.values()) != profile[partition][category]):
-                                raise ValueError('Label totals do not reconcile with partition')
+                            if partition and profile.get('partition_complete') is True:
+                                subtotal = sum(entry[key] for entry in table.values() if key in entry)
+                                category_total = profile[partition][category]
+                                if subtotal > category_total or (complete and subtotal != category_total):
+                                    raise ValueError('Label totals do not reconcile with partition')
                 prior = row.get('previous_iteration_timing')
                 if prior is None:
                     missing_prior += 1
