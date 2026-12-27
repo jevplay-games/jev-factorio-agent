@@ -463,9 +463,12 @@ def append_event(path, data, max_bytes=1024 * 1024, backups=3):
 def probe_output(probe, timeout):
     """Read at most one byte past the limit, including on Windows pipes."""
     limit = 65536
-    deadline = time.monotonic() + timeout
+    deadline = None if timeout is None else time.monotonic() + timeout
     process = subprocess.Popen(probe, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     results = queue.SimpleQueue()
+
+    def remaining_time():
+        return None if deadline is None else max(0, deadline - time.monotonic())
 
     def read_output():
         try:
@@ -488,14 +491,14 @@ def probe_output(probe, timeout):
             process.stdout.close()
             raise
         try:
-            output = results.get(timeout=max(0, deadline - time.monotonic()))
+            output = results.get(timeout=remaining_time())
         except queue.Empty:
             raise subprocess.TimeoutExpired(probe, timeout) from None
         if isinstance(output, BaseException):
             raise output
         if len(output) > limit:
             raise ValueError('probe output exceeds bound')
-        process.wait(timeout=max(0, deadline - time.monotonic()))
+        process.wait(timeout=remaining_time())
         if process.returncode:
             raise subprocess.CalledProcessError(process.returncode, probe)
         return output

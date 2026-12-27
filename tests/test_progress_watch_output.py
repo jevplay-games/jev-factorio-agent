@@ -1,4 +1,5 @@
 """Bound adapter output and retain separate failure reporting."""
+import json
 import subprocess
 import sys
 import time
@@ -26,7 +27,8 @@ def probe_processes(monkeypatch):
     return processes
 
 
-def test_exact_limit_and_noisy_stderr(tmp_path, capsys):
+@pytest.mark.parametrize('timeout', [5, None])
+def test_exact_limit_and_noisy_stderr(tmp_path, capsys, timeout):
     code = """import json, os, sys, time
 sample = dict(session_id='campaign', at=time.time(), progress_tick=1,
               last_progress_at=time.time(), checkpoint_status='running',
@@ -36,8 +38,9 @@ data = json.dumps(sample).encode()
 os.write(2, b'RAW_STDERR_MARKER' * 100000)
 os.write(1, data + b' ' * (65536 - len(data)))
 """
-    state = run_once(python(code), None, tmp_path, 'campaign', timeout=5)
+    state = run_once(python(code), None, tmp_path, 'campaign', timeout=timeout)
     assert state['status'] == 'progressing'
+    assert json.loads((tmp_path / 'status.json').read_text()) == state
     assert state['probe_error'] is None
     assert 'RAW_' not in (tmp_path / 'transitions.jsonl').read_text()
     assert 'RAW_' not in capsys.readouterr().out
@@ -91,9 +94,10 @@ def test_display_success_and_timeout(tmp_path):
     assert state['display_error'] == 'TimeoutExpired'
 
 
-def test_one_byte_over_limit_after_exit(tmp_path):
-    probe = python("import os; os.write(1, b' ' * 65537)")
-    assert run_once(probe, None, tmp_path, 'campaign', timeout=5)['probe_error'] == 'ValueError'
+@pytest.mark.parametrize('timeout', [5, None])
+def test_one_byte_over_limit_after_exit(tmp_path, timeout):
+    probe = python("import os; os.write(1, b'{}' + b' ' * 65535)")
+    assert run_once(probe, None, tmp_path, 'campaign', timeout=timeout)['probe_error'] == 'ValueError'
 
 
 def test_timeout_reaps_probe_after_stdout_closes(tmp_path, probe_processes):
