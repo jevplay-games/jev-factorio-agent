@@ -15,6 +15,14 @@ MAX_TECHNOLOGIES = 512
 MAX_PREREQUISITES = 32
 
 
+def _name(value: object) -> bool:
+    return isinstance(value, str) and bool(value)
+
+
+def _integer(value: object, minimum: int) -> bool:
+    return type(value) is int and value >= minimum
+
+
 def _path_to(graph: dict, root: str, selected: str) -> tuple[str, ...] | None:
     """Traverse a fresh bounded graph; malformed, missing or cyclic links fail."""
     visiting: set[str] = set()
@@ -62,6 +70,8 @@ def evaluate(snapshot: GameSnapshot, memory: CampaignMemory, catalog: Catalog,
         if (not isinstance(snapshot, GameSnapshot) or not isinstance(memory, CampaignMemory)
                 or not isinstance(catalog, Catalog) or not isinstance(native, NativeEconomics)
                 or catalog.version != '2.0.77' or snapshot.game_version != '2.0.77'
+                or not _name(snapshot.session_id) or not _name(memory.session_id)
+                or not _integer(snapshot.tick, 0) or not _integer(memory.last_tick, 0)
                 or snapshot.world_kind != 'fle' or memory.session_id != snapshot.session_id
                 or memory.last_tick != snapshot.tick or memory.target != 'rocket_launch'
                 or memory.active_goal != 'rocket_launch' or memory.status != 'running'
@@ -71,9 +81,16 @@ def evaluate(snapshot: GameSnapshot, memory: CampaignMemory, catalog: Catalog,
             return result
         runtime = snapshot.factory.get('acceptance_runtime')
         epoch = native.epoch
-        if (not isinstance(runtime, dict) or runtime.get('session_id') != snapshot.session_id
+        if (not isinstance(runtime, dict) or not _name(runtime.get('session_id'))
+                or not _name(epoch.session_id) or runtime.get('session_id') != snapshot.session_id
+                or not _integer(runtime.get('tick'), 0) or not _integer(epoch.tick, 0)
                 or runtime.get('tick') != snapshot.tick
-                or type(runtime.get('actor_unit')) is not int
+                or not _integer(runtime.get('actor_unit'), 1)
+                or not _integer(native.actor_unit, 1)
+                or any(not _integer(runtime.get(key), 1) for key in
+                       ('player_index', 'surface_index', 'force_index'))
+                or any(not _integer(value, 1) for value in
+                       (epoch.actor_index, epoch.surface_index, epoch.force_index))
                 or runtime['actor_unit'] != native.actor_unit
                 or epoch.session_id != snapshot.session_id or epoch.tick < snapshot.tick
                 or epoch.actor_index != runtime.get('player_index')
@@ -86,11 +103,14 @@ def evaluate(snapshot: GameSnapshot, memory: CampaignMemory, catalog: Catalog,
             result['reason'] = 'native_epoch_or_scope_changed'
             return result
         work = native.research_work
-        if work is None or snapshot.factory.get('research') != work.technology:
+        if (work is None or not _name(work.technology)
+                or snapshot.factory.get('research') != work.technology):
             result['reason'] = 'selected_research_unavailable'
             return result
         result['technology'] = work.technology
         if (not isinstance(snapshot.researched, list)
+                or any(not _name(name) for name in snapshot.researched)
+                or len(set(snapshot.researched)) != len(snapshot.researched)
                 or work.technology in snapshot.researched
                 or 'rocket-silo' in snapshot.researched):
             result['reason'] = 'research_already_complete_or_unknown'
@@ -101,10 +121,18 @@ def evaluate(snapshot: GameSnapshot, memory: CampaignMemory, catalog: Catalog,
             result['reason'] = 'selected_technology_unsupported'
             return result
         bill = selected['ingredients']
-        if (len(bill) != len(work.ingredients)
+        if (not bill or not isinstance(work.ingredients, tuple)
+                or len(bill) != len(work.ingredients)
                 or any(not isinstance(item, dict)
                        or set(item) not in ({'name', 'amount'}, {'name', 'amount', 'type'})
-                       or item.get('type', 'item') != 'item' for item in bill)
+                       or item.get('type', 'item') != 'item'
+                       or not _name(item.get('name')) or not _integer(item.get('amount'), 1)
+                       for item in bill)
+                or len({item['name'] for item in bill}) != len(bill)
+                or any(not isinstance(row, tuple) or len(row) != 2
+                       or not _name(row[0]) or not _integer(row[1], 1)
+                       for row in work.ingredients)
+                or len({row[0] for row in work.ingredients}) != len(work.ingredients)
                 or sorted((item['name'], item['amount']) for item in bill)
                    != list(work.ingredients)):
             result['reason'] = 'selected_technology_bill_changed'
