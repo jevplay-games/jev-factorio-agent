@@ -74,7 +74,7 @@ class _AttemptCounts:
         for attempt, complete in evidence:
             try:
                 validate_attempt(attempt, finished=complete)
-            except TypeError as exc:
+            except (TypeError, OverflowError) as exc:
                 raise ValueError("Invalid attempt evidence") from exc
             key = attempt["id"]
             identity = {k: attempt[k] for k in (

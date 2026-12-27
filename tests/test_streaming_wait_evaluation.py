@@ -197,12 +197,20 @@ def test_missing_usage_preserves_known_tokens(tmp_path):
     assert summary["token_usage_complete"] is False
 
 
-def test_malformed_attempt_before_session_mismatch(monkeypatch, tmp_path):
+@pytest.mark.parametrize(("field", "invalid"), [
+    ("action", []),
+    pytest.param("latency_seconds", 10**400, id="oversized-latency"),
+])
+def test_malformed_attempt_before_session_mismatch(monkeypatch, tmp_path, capsys, field, invalid):
     backend = ReceiptBackend()
     install_plan(monkeypatch, backend)
     first = controller(tmp_path, backend).step()
-    first["attempt_outcomes"][0]["action"] = []
+    first["attempt_outcomes"][0][field] = invalid
     path = tmp_path / "invalid-attempt.jsonl"
     path.write_text(json.dumps(first) + "\n" + json.dumps(gameplay(2, session="other")) + "\n")
     with pytest.raises(ValueError, match="attempt"):
         evaluation.summarize(path)
+    with pytest.raises(SystemExit) as exc:
+        evaluation.cli([str(path)])
+    assert exc.value.code == 2
+    assert "Invalid attempt evidence" in capsys.readouterr().err
