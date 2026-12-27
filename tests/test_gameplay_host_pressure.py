@@ -44,8 +44,12 @@ def test_no_pressure_or_swap_is_supported(tmp_path):
 @pytest.mark.parametrize('pressure', [
     '', '\n  \n', 'som avg10=0 avg60=0 avg300=0 total=0\n',
 ])
-def test_present_pressure_without_recognized_rows_is_unavailable(tmp_path, pressure):
-    unavailable(host_pressure(tree(tmp_path, pressure=pressure)))
+@pytest.mark.parametrize('kind', ['cpu', 'memory', 'io'])
+def test_present_pressure_without_recognized_rows_is_unavailable(tmp_path, pressure, kind):
+    tree(tmp_path, pressure=pressure)
+    if kind != 'cpu':
+        (tmp_path / 'pressure' / 'cpu').rename(tmp_path / 'pressure' / kind)
+    unavailable(host_pressure(tmp_path))
 
 
 @pytest.mark.parametrize('memory', [
