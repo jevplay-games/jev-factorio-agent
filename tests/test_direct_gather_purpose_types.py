@@ -79,6 +79,53 @@ def test_float_in_one_late_annotation_withholds_witness(where, annotation, field
     assert repr(pair) == before
 
 
+@pytest.fixture
+def recurring_production_pair():
+    state, data, _, plans = native_direct_parent_demand_plans()
+    parent, direct = plans
+    economics = {
+        'basis': 'catalog-and-policy-estimate',
+        'objective': 'recurring_machine_production',
+        'item': 'pipe',
+        'machine': 'assembling-machine-1',
+        'investment_ticks': 600,
+        'workload': 40,
+    }
+    parent.materials['economics'] = economics
+    marker = direct.materials['direct_alternative_to_proposed_outpost']
+    marker['parent_purpose']['economics'] = economics.copy()
+    return state, data, plans
+
+
+@pytest.mark.parametrize('where', ['parent', 'purpose'])
+@pytest.mark.parametrize('field', ['investment_ticks', 'workload'])
+def test_float_in_recurring_count_withholds_witness(recurring_production_pair, where, field):
+    state, data, plans = recurring_production_pair
+    parent, direct = plans
+    marker = direct.materials['direct_alternative_to_proposed_outpost']
+    source = parent.materials if where == 'parent' else marker['parent_purpose']
+    economics = source['economics']
+    economics[field] = float(economics[field])
+    row = decision_support.candidate_evidence(state, data, plans)[direct.id]
+    assert row['direct_alternative_parent_demand_start_evidence'] is None
+    assert row['work_scope'] != 'immediate'
+    assert row['work_scope_provenance']['basis'] == 'current_parent_demand_not_verified'
+
+
+@pytest.mark.parametrize('fractional_estimate', [False, True])
+def test_economics_without_observed_tick_remains_immediate(recurring_production_pair, fractional_estimate):
+    state, data, plans = recurring_production_pair
+    parent, direct = plans
+    if fractional_estimate:
+        marker = direct.materials['direct_alternative_to_proposed_outpost']
+        for source in (parent.materials, marker['parent_purpose']):
+            source['economics'].update(objective='supplied_production_bottleneck',
+                                       estimated_saved_ticks=1850.5)
+    row = decision_support.candidate_evidence(state, data, plans)[direct.id]
+    assert row['direct_alternative_parent_demand_start_evidence'] is not None
+    assert row['work_scope'] == 'immediate'
+
+
 @pytest.mark.parametrize('field', ['resource_inventory_now', 'target_inventory_after_this_step', 'observed_tick'])
 def test_invalid_gather_start_copy_withholds_witness(monkeypatch, field):
     state, data, _, plans = native_direct_parent_demand_plans()

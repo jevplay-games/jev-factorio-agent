@@ -2374,8 +2374,9 @@ def _direct_alternative_parent_demand_start_evidence(
                 if (type(copied_value.get('consumer_unit')) is not int
                         or type(copied_value.get('observed_tick')) is not int):
                     return None
-            elif any('observed_tick' in value and type(value['observed_tick']) is not int
-                     for value in (parent_value, copied_value)):
+            elif any(field in value and type(value[field]) is not int
+                     for value in (parent_value, copied_value)
+                     for field in ('observed_tick', 'investment_ticks', 'workload')):
                 return None
         elif key in purpose:
             return None
