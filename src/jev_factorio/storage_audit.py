@@ -105,6 +105,14 @@ def _validate_sample(sample: dict) -> None:
             raise ValueError("Malformed inventory root")
         if row["path"] in seen_paths:
             raise ValueError("Duplicate inventory root path")
+        path = Path(row["path"])
+        for previous in seen_paths:
+            other = Path(previous)
+            # A parent component can involve symlinks; do not resolve it from
+            # the live filesystem or assume what it referred to during a scan.
+            if ".." not in path.parts and ".." not in other.parts and (
+                    path == other or path in other.parents or other in path.parents):
+                raise ValueError("Overlapping inventory root paths")
         seen_paths.add(row["path"])
         for field in ("device", "allocated_bytes", "logical_bytes", "entries",
                       "errors", "cross_filesystem_skips"):
@@ -126,6 +134,13 @@ def _validate_sample(sample: dict) -> None:
             raise ValueError("Too many scan errors for inventory entries")
         if row["complete"] and row["errors"]:
             raise ValueError("A scan with errors cannot be complete")
+    limit_reached = False
+    for name in sorted(roots):
+        row = roots[name]
+        if limit_reached and (row["complete"] or row["entries"] or row["errors"]):
+            raise ValueError("Roots after a scan limit must be unscanned")
+        if not row["complete"] and not row["errors"]:
+            limit_reached = True
     if sample["complete"] != all(row["complete"] for row in roots.values()):
         raise ValueError("Snapshot completeness does not match roots")
 

@@ -42,6 +42,7 @@ def test_incomplete_and_changed_identity_are_incomparable(samples):
         changed["roots"]["controller"][field] = value
         if field == "complete":
             changed["complete"] = False
+            changed["roots"]["controller"]["errors"] = 1
         row = growth(before, changed)["roots"]["controller"]
         assert row == {"comparable": False, "allocated_delta": None, "bytes_per_second": None}
         assert growth(before, changed)["roots"]["other"]["comparable"]
@@ -199,3 +200,54 @@ def test_duplicate_root_paths_rejected(samples, side):
     roots["other"]["path"] = roots["controller"]["path"]
     with pytest.raises(ValueError, match="Duplicate"):
         growth(before, after)
+
+
+@pytest.mark.parametrize("side", [0, 1])
+@pytest.mark.parametrize("paths", [('/data', '/data/logs'), ('/data/logs', '/data')])
+def test_overlapping_root_paths_rejected(samples, side, paths):
+    _, before, after = samples
+    roots = (before, after)[side]["roots"]
+    roots["controller"]["path"], roots["other"]["path"] = paths
+    with pytest.raises(ValueError, match="[Oo]verlap"):
+        growth(before, after)
+
+
+def test_sibling_root_paths_remain_comparable(samples):
+    _, before, after = samples
+    for sample in (before, after):
+        sample["roots"]["controller"]["path"] = "/data/logs"
+        sample["roots"]["other"]["path"] = "/data/logs-archive"
+    assert all(row["comparable"] for row in growth(before, after)["roots"].values())
+
+
+@pytest.mark.parametrize("side", [0, 1])
+@pytest.mark.parametrize("changes", [
+    {"complete": True},
+    {"complete": False, "entries": 1},
+    {"complete": False, "errors": 1},
+])
+def test_roots_after_limit_must_be_unscanned(samples, side, changes):
+    _, before, after = samples
+    sample = (before, after)[side]
+    sample["complete"] = False
+    sample["roots"]["controller"]["complete"] = False
+    later = sample["roots"]["other"]
+    later.update(complete=False, entries=0, errors=0, allocated_bytes=0,
+                 logical_bytes=0, cross_filesystem_skips=0)
+    later.update(changes)
+    # Insertion order is not necessarily scan order in edited JSON.
+    sample["roots"] = dict(reversed(list(sample["roots"].items())))
+    with pytest.raises(ValueError, match="limit"):
+        growth(before, after)
+
+
+@pytest.mark.parametrize("side", [0, 1])
+def test_unscanned_roots_after_limit_are_valid(samples, side):
+    _, before, after = samples
+    sample = (before, after)[side]
+    sample["complete"] = False
+    sample["roots"]["controller"]["complete"] = False
+    sample["roots"]["other"].update(complete=False, entries=0, errors=0,
+                                     allocated_bytes=0, logical_bytes=0,
+                                     cross_filesystem_skips=0)
+    assert not growth(before, after)["roots"]["other"]["comparable"]
