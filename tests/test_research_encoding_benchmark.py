@@ -30,6 +30,7 @@ def test_bounded_fixture_compares_all_writer_barriers():
     assert right['counts']['payload_serializations'] == 20
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='Windows only syncs files')
 def test_extra_directory_barrier_with_same_file_count_is_rejected(monkeypatch):
     original = log._sync_directory
 
@@ -43,6 +44,7 @@ def test_extra_directory_barrier_with_same_file_count_is_rejected(monkeypatch):
         benchmark.benchmark(20)
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='Windows only syncs files')
 def test_reordered_setup_barriers_are_rejected(monkeypatch):
     original = log._write_document
 
@@ -93,7 +95,7 @@ def test_verification_activity_is_not_counted(monkeypatch):
 
     def verify(path):
         json.dumps({'large_payload': []})
-        with (path / 'manifest.json').open('rb') as stream:
+        with (path / 'manifest.json').open('r+b') as stream:
             os.fsync(stream.fileno())
         return original(path)
 
@@ -131,7 +133,10 @@ def test_writer_failure_restores_patches(monkeypatch):
     assert (log._encode_event, log.uuid.uuid4, json.dumps, os.fsync) == (encoder, uid, dumps, sync)
 
 
-def test_event_boundaries_are_compared_individually(monkeypatch):
+@pytest.mark.parametrize('file_only', [False, True])
+def test_event_boundaries_are_compared_individually(monkeypatch, file_only):
+    if file_only:
+        monkeypatch.setattr(log, '_sync_directory', lambda path: None)
     original = log.ResearchLog.emit
     indexes = {'reference': 0, 'reused': 0}
 
@@ -141,7 +146,7 @@ def test_event_boundaries_are_compared_individually(monkeypatch):
         indexes[arm] += 1
         result = original(self, *args, **kwargs)
         if index == (0 if arm == 'reference' else 1):
-            log._sync_directory(self.run_dir)
+            os.fsync(self._stream.fileno())
         return result
 
     monkeypatch.setattr(log.ResearchLog, 'emit', shifted)
@@ -149,10 +154,10 @@ def test_event_boundaries_are_compared_individually(monkeypatch):
         benchmark.benchmark(20)
 
 
-@pytest.mark.parametrize('mode', ['bytes', 'barriers'])
+@pytest.mark.parametrize('mode', ['bytes', 'barriers', 'file_only_barriers'])
 def test_optimized_python_still_compares_bytes_and_barriers(mode):
     code = """
-import runpy, sys
+import os, runpy, sys
 from pathlib import Path
 m = runpy.run_path('benchmarks/benchmark_research_encoding.py')
 log = m['benchmark'].__globals__['log']
@@ -163,12 +168,14 @@ if sys.argv[1] == 'bytes':
         return data + b'changed' if path.parent.name == 'reused_value_bytes' and path.name == 'integrity.json' else data
     Path.read_bytes = altered
 else:
-    original = log._sync_directory
-    def extra(path):
-        original(path)
+    if sys.argv[1] == 'file_only_barriers':
+        log._sync_directory = lambda path: None
+    original = log._write_durable
+    def extra(stream, data):
+        original(stream, data)
         if log._encode_event is m['reference']:
-            original(path)
-    log._sync_directory = extra
+            os.fsync(stream.fileno())
+    log._write_durable = extra
 try:
     m['benchmark'](20)
 except RuntimeError as exc:
