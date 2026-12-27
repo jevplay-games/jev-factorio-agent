@@ -1,6 +1,7 @@
 """Growth evidence validates snapshots without modifying inventory roots."""
 from copy import deepcopy
 import os
+import sys
 
 import pytest
 
@@ -38,7 +39,7 @@ def test_normal_and_negative_growth_is_allocated_not_logical(samples):
 
 def test_incomplete_and_changed_identity_are_incomparable(samples):
     _, before, after = samples
-    for field, value in (("complete", False), ("device", after["roots"]["controller"]["device"] + 1), ("path", "/different")):
+    for field, value in (("complete", False), ("device", after["roots"]["controller"]["device"] + 1), ("path", "/different/controller")):
         changed = deepcopy(after)
         changed["roots"]["controller"][field] = value
         if field == "complete":
@@ -209,6 +210,8 @@ def test_overlapping_root_paths_rejected(samples, side, paths):
     _, before, after = samples
     roots = (before, after)[side]["roots"]
     roots["controller"]["path"], roots["other"]["path"] = paths
+    for row in roots.values():
+        row["resolved_path"] = "/data" if row["path"] == "/data" else "/archive/logs"
     with pytest.raises(ValueError, match="[Oo]verlap"):
         growth(before, after)
 
@@ -216,8 +219,8 @@ def test_overlapping_root_paths_rejected(samples, side, paths):
 def test_sibling_root_paths_remain_comparable(samples):
     _, before, after = samples
     for sample in (before, after):
-        sample["roots"]["controller"]["path"] = "/data/logs"
-        sample["roots"]["other"]["path"] = "/data/logs-archive"
+        sample["roots"]["controller"].update(path="/data/logs", resolved_path="/data/logs")
+        sample["roots"]["other"].update(path="/data/logs-archive", resolved_path="/data/logs-archive")
     assert all(row["comparable"] for row in growth(before, after)["roots"].values())
 
 
@@ -307,8 +310,8 @@ def test_invalid_inventory_paths_rejected(samples, side, field, value):
 def test_resolved_overlap_rejected(samples, side, suffix):
     _, before, after = samples
     rows = (before, after)[side]["roots"]
-    rows["controller"]["resolved_path"] = "/archive"
-    rows["other"]["resolved_path"] = "/archive" + suffix
+    rows["controller"].update(path="/first/archive", resolved_path="/archive")
+    rows["other"].update(path="/second/archive" + suffix, resolved_path="/archive" + suffix)
     with pytest.raises(ValueError, match="Overlapping"):
         growth(before, after)
 
@@ -343,19 +346,71 @@ def test_posix_root_overlaps_every_other_supplied_path(samples, side, root_label
             del row["resolved_path"]
     else:
         rows[root_label]["resolved_path"] = "/different"
-        rows[other_label]["resolved_path"] = "/elsewhere"
+        rows[other_label]["resolved_path"] = "/elsewhere/logs"
     with pytest.raises(ValueError, match="[Oo]verlap"):
         growth(before, after)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX root semantics")
 @pytest.mark.parametrize("side", [0, 1])
-def test_posix_root_must_resolve_to_itself(samples, side):
+@pytest.mark.parametrize("path", ["/", "/data"])
+def test_posix_root_must_resolve_to_itself(samples, side, path):
     _, before, after = samples
     for sample in (before, after):
         del sample["roots"]["other"]
-        sample["roots"]["controller"].update(path="/", resolved_path="/")
+        sample["roots"]["controller"].update(path=path, resolved_path=path)
     assert growth(before, after)["roots"]["controller"]["comparable"]
-    (before, after)[side]["roots"]["controller"]["resolved_path"] = "/elsewhere"
+    (before, after)[side]["roots"]["controller"]["resolved_path"] = "/elsewhere" + path
     with pytest.raises(ValueError, match="resolved"):
         growth(before, after)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX path semantics")
+@pytest.mark.parametrize("side", [0, 1])
+def test_intermediate_link_cannot_change_leaf(samples, side):
+    _, before, after = samples
+    (before, after)[side]["roots"]["controller"].update(
+        path="/link/logs", resolved_path="/archive/data")
+    with pytest.raises(ValueError, match="resolved"):
+        growth(before, after)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux treats // as /")
+@pytest.mark.parametrize("side", [0, 1])
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("paths", [
+    ("/first/data", "//first/data"),
+    ("//first/data", "/first/data/logs"),
+    ("/first/data/logs", "//first/data"),
+    ("//", "/first/data/logs"),
+])
+def test_linux_supplied_path_aliases_rejected(samples, side, legacy, paths):
+    _, before, after = samples
+    rows = (before, after)[side]["roots"]
+    rows["controller"].update(path=paths[0], resolved_path="/archive/" + paths[0].split("/")[-1])
+    rows["other"].update(path=paths[1], resolved_path="/backup/" + paths[1].split("/")[-1])
+    if legacy:
+        for row in rows.values():
+            del row["resolved_path"]
+    with pytest.raises(ValueError, match="Duplicate|Overlapping"):
+        growth(before, after)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux resolves // to /")
+@pytest.mark.parametrize("side", [0, 1])
+@pytest.mark.parametrize("suffix", ["", "/nested/logs"])
+def test_linux_double_slash_resolved_path_rejected(samples, side, suffix):
+    _, before, after = samples
+    rows = (before, after)[side]["roots"]
+    rows["controller"].update(path="/first/data", resolved_path="/data")
+    rows["other"].update(path="/second/data" + suffix, resolved_path="//data" + suffix)
+    with pytest.raises(ValueError, match="resolved"):
+        growth(before, after)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux resolves // to /")
+def test_linux_double_slash_supplied_path_is_valid(samples):
+    _, before, after = samples
+    for sample in (before, after):
+        sample["roots"]["controller"].update(path="//data", resolved_path="/data")
+    assert growth(before, after)["roots"]["controller"]["comparable"]

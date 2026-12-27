@@ -11,6 +11,7 @@ import json
 import math
 import os
 import stat
+import sys
 import time
 from pathlib import Path
 
@@ -116,6 +117,9 @@ def _validate_sample(sample: dict) -> None:
                 or type(row.get("complete")) is not bool):
             raise ValueError("Malformed inventory root")
         path = _inventory_path(row.get("path"))
+        # pathlib preserves a // anchor, but Linux treats it as /.
+        if sys.platform == "linux" and path.anchor == "//":
+            path = Path("/", *path.parts[1:])
         if os.name == "posix" and path == Path("/") and len(roots) > 1:
             raise ValueError("Overlapping inventory root paths")
         if path in seen_paths:
@@ -123,10 +127,13 @@ def _validate_sample(sample: dict) -> None:
         seen_paths.add(path)
         if "resolved_path" in row:
             target = _inventory_path(row["resolved_path"])
-            if ".." in target.parts:
+            if ".." in target.parts or (sys.platform == "linux" and row["resolved_path"].startswith("//")):
                 raise ValueError("Malformed resolved inventory root path")
-            if os.name == "posix" and path == Path("/") and target != path:
-                raise ValueError("Invalid resolved inventory root path")
+            # Only intermediate components can be links. A final .. is
+            # special because it selects the parent after link resolution.
+            if os.name == "posix" and path.name != "..":
+                if target.name != path.name or (path.parent == Path("/") and target != path):
+                    raise ValueError("Invalid resolved inventory root path")
             resolved.append(target)
         for field in ("device", "allocated_bytes", "logical_bytes", "entries",
                       "errors", "cross_filesystem_skips"):
