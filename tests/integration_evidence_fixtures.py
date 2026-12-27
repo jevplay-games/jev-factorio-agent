@@ -16,6 +16,9 @@ def timing(index):
     clocks = [lambda i=i: values[i] for i in range(3)]
     ledger = Ledger(clock=clocks[0], cpu_clock=clocks[1], thread_clock=clocks[2])
     with ledger.span('iteration'):
+        for _ in range(3):
+            with ledger.span('native_command'):
+                pass
         for name in ('observe', 'planning', 'record_construct'):
             with ledger.span(name):
                 values[:] = [a + b for a, b in zip(values, (1000000, 100000, 100000))]
