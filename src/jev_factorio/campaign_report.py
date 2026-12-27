@@ -97,6 +97,52 @@ def distribution(values: list[float]) -> dict:
             "p95": values[math.floor(.95 * (len(values) - 1))], "sum": sum(values)}
 
 
+def _seconds(value: object, *, nanoseconds: bool = False) -> float:
+    """Validate a supplied measurement before it enters a distribution."""
+    if (type(value) is not int if nanoseconds else type(value) not in {int, float}):
+        raise ValueError("Invalid timing duration")
+    try:
+        seconds = value / 1_000_000_000 if nanoseconds else float(value)
+    except OverflowError:
+        raise ValueError("Invalid timing duration") from None
+    if not math.isfinite(seconds) or seconds < 0:
+        raise ValueError("Invalid timing duration")
+    return seconds
+
+
+def _timing_samples(row: dict, samples: dict, phase_names: set[str]) -> None:
+    phases = row.get("phases", [])
+    if type(phases) is not list:
+        raise ValueError("Invalid phases")
+    for event in phases:
+        if (type(event) is not dict or type(event.get("stage")) is not str
+                or type(event.get("status")) is not str):
+            raise ValueError("Invalid phase")
+        if event["stage"] in phase_names and event["status"] == "returned":
+            samples["phase:" + event["stage"]].append(_seconds(event.get("seconds")))
+
+    profiles = row.get("observation_profiles", [])
+    if type(profiles) is not list:
+        raise ValueError("Invalid observation profiles")
+    for profile in profiles:
+        if (type(profile) is not dict or type(profile.get("schema")) is not int
+                or profile["schema"] != 1):
+            raise ValueError("Unsupported observation profile")
+        for group in ("calls", "subcalls", "native_ns"):
+            entries = profile.get(group, {})
+            if type(entries) is not dict:
+                raise ValueError("Invalid observation timing map")
+            for name, entry in entries.items():
+                if type(name) is not str or not name:
+                    raise ValueError("Invalid observation timing name")
+                if group != "native_ns":
+                    if type(entry) is not dict:
+                        raise ValueError("Invalid observation timing entry")
+                    entry = entry.get("total_ns")
+                prefix = "native" if group == "native_ns" else group
+                samples[prefix + ":" + name].append(_seconds(entry, nanoseconds=True))
+
+
 class _DigestingReader:
     """Hash the exact physical bytes consumed by the streaming JSONL decoder."""
 
@@ -155,24 +201,7 @@ def analyze(path: Path) -> dict:
             if (runtime.get("speed") != 1 or runtime.get("tick_paused") is not False
                     or runtime.get("session_id") != row["session_id"]):
                 unknown.add("normal_speed_native_runtime")
-            for event in row.get("phases", []):
-                value = event.get("seconds")
-                if (event.get("stage") in phase_names and event.get("status") == "returned"
-                        and type(value) in {int, float} and math.isfinite(value) and value >= 0):
-                    samples["phase:" + event["stage"]].append(value)
-            for profile in row.get("observation_profiles", []):
-                if profile.get("schema") != 1:
-                    raise ValueError("Unsupported observation profile")
-                for group in ("calls", "subcalls"):
-                    for name, entry in profile.get(group, {}).items():
-                        value = entry.get("total_ns")
-                        if type(value) is not int or value < 0:
-                            raise ValueError("Invalid observation duration")
-                        samples[group + ":" + name].append(value / 1e9)
-                for name, value in profile.get("native_ns", {}).items():
-                    if type(value) is not int or value < 0:
-                        raise ValueError("Invalid native duration")
-                    samples["native:" + name].append(value / 1e9)
+            _timing_samples(row, samples, phase_names)
             if _model_identity(row, models):
                 unknown.add("model_identity_invalid")
             if row.get("status") in {"uncertain", "blocked"}:
