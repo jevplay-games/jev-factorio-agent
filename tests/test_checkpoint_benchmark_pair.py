@@ -1,5 +1,6 @@
 """The paired fixture compares equivalent durable checkpoint transitions."""
 from pathlib import Path
+import os
 
 import pytest
 
@@ -7,18 +8,22 @@ from benchmarks import benchmark_checkpoint_capture as benchmark
 import jev_factorio.checkpoint_io as checkpoint
 
 
-def test_paired_repeats_and_changed_ticks_keep_durable_writes():
+@pytest.mark.parametrize('skip_directory_sync', [False, True])
+def test_paired_repeats_and_changed_ticks_keep_durable_writes(monkeypatch, skip_directory_sync):
+    if skip_directory_sync:
+        monkeypatch.setattr(checkpoint, '_directory_sync', lambda *args, **kwargs: None)
     result = benchmark.run(30)
     reference = result['arms']['reference']
     reuse = result['arms']['reuse']
     assert result['all_checkpoint_bytes_equal'] is True
+    directory_syncs = 3 if os.name == 'posix' and not skip_directory_sync else 0
     for arm in (reference, reuse):
         counts = arm['counts']
         assert counts['written'] == 3
         assert counts['unchanged'] == 27
         assert counts['file_sync_calls'] == 3
-        assert counts['directory_sync_calls'] == 3
-        assert counts['fsync_calls'] == 6
+        assert counts['directory_sync_calls'] == directory_syncs
+        assert counts['fsync_calls'] == 3 + directory_syncs
         assert counts['verification_read_calls'] == 3
         assert arm['wall']['count'] == arm['process_cpu']['count'] == 30
     assert reference['counts']['capture_calls'] == reference['counts']['serialization_calls'] == 30
