@@ -159,14 +159,27 @@ def successor_history_issues(records: list[dict]) -> list[str]:
 
 
 def project_history_issues(initial: dict, records: list[dict], final: dict) -> list[str]:
-    """Paused project generations cannot resume during an acceptance trial."""
+    """Validate logged projects and preserve their identities across the trial."""
     previous = initial.get('successor_projects', {})
     issues: set[str] = set()
-    for state in [*records, final]:
+    if not isinstance(previous, dict):
+        issues.add('successor_project_history_invalid')
+        previous = {}
+    for index, state in enumerate([*records, final]):
         projects = state.get('successor_projects', {})
         if not isinstance(projects, dict):
             issues.add('successor_project_history_invalid')
             continue
+        if index < len(records):
+            observation = state.get('after_state')
+            tick = observation.get('tick') if isinstance(observation, dict) else None
+            for source, project in projects.items():
+                try:
+                    if not successors.integer(tick):
+                        raise ValueError('Invalid observation tick')
+                    successors.project_valid(project, source, tick)
+                except (ValueError, TypeError, KeyError, AttributeError):
+                    issues.add('successor_project_history_invalid')
         if not previous.keys() <= projects.keys():
             issues.add('successor_project_history_missing')
         for source, old in previous.items():
