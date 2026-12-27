@@ -46,6 +46,7 @@ class Ledger:
         self.stack: list[dict] = []
         self.valid = self.thread_available
         self.start = self.end = None
+        self.last_sample = None
 
     def read(self):
         try:
@@ -54,6 +55,9 @@ class Ledger:
             value = tuple(clock() for clock in self.clocks)
             if any(type(v) is not int or v < 0 for v in value):
                 raise ValueError('invalid clock')
+            if self.last_sample is not None and any(a < b for a, b in zip(value, self.last_sample)):
+                raise ValueError('clock regression')
+            self.last_sample = value
             return value
         except Exception:
             self.valid = False
@@ -146,7 +150,9 @@ def enabled(loop) -> bool:
 def _gap(pending: dict, current_start) -> dict:
     end = pending['end']
     complete = (pending['sleep_valid'] and end is not None and current_start is not None
-                and pending['thread_id'] == threading.get_ident())
+                and pending['thread_id'] == threading.get_ident()
+                and pending['sleep_last'] is not None
+                and all(a >= b for a, b in zip(current_start, pending['sleep_last'])))
     totals = dict(zip(CLOCKS, (b - a for a, b in zip(end, current_start)))) if complete else None
     sleep = pending['sleep_ns']
     if complete:
@@ -187,7 +193,7 @@ def profiled_iteration(method):
             _CURRENT.reset(token)
             self._timing_pending = {'summary': ledger.snapshot(index, status), 'end': ledger.end,
                 'clocks': ledger.clocks, 'thread_id': ledger.thread_id, 'sleep_ns': dict.fromkeys(CLOCKS, 0),
-                'sleep_valid': True, 'sleep_calls': 0, 'sleep_failed': 0, 'requested_sleep_ns': 0}
+                'sleep_valid': True, 'sleep_last': ledger.end, 'sleep_calls': 0, 'sleep_failed': 0, 'requested_sleep_ns': 0}
     return wrapped
 
 
@@ -207,6 +213,9 @@ def loop_sleep(loop, delay: float, operation: Callable[[], object]):
                 raise ValueError('Timing crossed Python threads')
             value = tuple(clock() for clock in pending['clocks'])
             if any(type(v) is not int or v < 0 for v in value): raise ValueError('invalid clock')
+            if pending['sleep_last'] is None or any(a < b for a, b in zip(value, pending['sleep_last'])):
+                raise ValueError('clock regression')
+            pending['sleep_last'] = value
             return value
         except Exception:
             pending['sleep_valid'] = False
