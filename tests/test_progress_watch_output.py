@@ -1,6 +1,5 @@
 """Bound adapter output and retain separate failure reporting."""
-import json
-import os
+import subprocess
 import sys
 import time
 
@@ -11,6 +10,20 @@ from jev_factorio.progress_watch import run_once
 
 def python(code, *args):
     return [sys.executable, '-c', code, *map(str, args)]
+
+
+@pytest.fixture
+def probe_processes(monkeypatch):
+    processes = []
+    popen = subprocess.Popen
+
+    def record_process(*args, **kwargs):
+        process = popen(*args, **kwargs)
+        processes.append(process)
+        return process
+
+    monkeypatch.setattr(subprocess, 'Popen', record_process)
+    return processes
 
 
 def test_exact_limit_and_noisy_stderr(tmp_path, capsys):
@@ -30,19 +43,17 @@ os.write(1, data + b' ' * (65536 - len(data)))
     assert 'RAW_' not in capsys.readouterr().out
 
 
-def test_overflow_kills_child_before_exit_and_next_poll_succeeds(tmp_path, capsys):
-    pidfile = tmp_path / 'pid'
-    code = """import os, sys, time
-open(sys.argv[1], 'w').write(str(os.getpid()))
+def test_overflow_kills_child_before_exit_and_next_poll_succeeds(tmp_path, capsys, probe_processes):
+    code = """import os, time
 os.write(1, b'RAW_OVERFLOW_MARKER' * 4000)
 time.sleep(30)
 """
     start = time.monotonic()
-    state = run_once(python(code, pidfile), None, tmp_path, 'campaign', timeout=4)
+    state = run_once(python(code), None, tmp_path, 'campaign', timeout=4)
     assert time.monotonic() - start < 3
     assert state['probe_error'] == 'ValueError'
-    with pytest.raises(ProcessLookupError):
-        os.kill(int(pidfile.read_text()), 0)
+    assert len(probe_processes) == 1
+    assert probe_processes[0].returncode is not None
     good = python("import json,time; print(json.dumps(dict(session_id='campaign', at=time.time(), progress_tick=1, last_progress_at=time.time(), checkpoint_status='running', owner_phase='running', owner_alive=True, child_alive=True)))")
     assert run_once(good, None, tmp_path, 'campaign')['status'] == 'progressing'
     assert 'RAW_OVERFLOW_MARKER' not in (tmp_path / 'transitions.jsonl').read_text()
@@ -85,9 +96,8 @@ def test_one_byte_over_limit_after_exit(tmp_path):
     assert run_once(probe, None, tmp_path, 'campaign', timeout=5)['probe_error'] == 'ValueError'
 
 
-def test_timeout_reaps_probe_after_stdout_closes(tmp_path):
-    pidfile = tmp_path / 'pid'
-    probe = python("import os,sys,time; open(sys.argv[1], 'w').write(str(os.getpid())); os.close(1); time.sleep(30)", pidfile)
+def test_timeout_reaps_probe_after_stdout_closes(tmp_path, probe_processes):
+    probe = python("import os,time; os.close(1); time.sleep(30)")
     assert run_once(probe, None, tmp_path, 'campaign', timeout=0.4)['probe_error'] == 'TimeoutExpired'
-    with pytest.raises(ProcessLookupError):
-        os.kill(int(pidfile.read_text()), 0)
+    assert len(probe_processes) == 1
+    assert probe_processes[0].returncode is not None
