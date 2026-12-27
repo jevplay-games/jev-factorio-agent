@@ -12,6 +12,7 @@ from jev_factorio.planning.mining_outposts import MiningOutpostPlanner
 from jev_factorio.planning.productive_work import prepare_research_batch, _preparation_parent_path
 from jev_factorio.planning.service_visits import service_visit
 from jev_factorio.planning.decision_support import scheduling_context
+from jev_factorio.planning.scheduling import research_schedule
 from jev_factorio.judgments import select_plan
 
 
@@ -31,6 +32,14 @@ def prepare(snapshot, catalog):
 
 def test_native_preparation_retains_science_ancestry_without_changing_paid_steps():
     snapshot, catalog, data = case()
+    # The recording predates unknown-lead deadline handling. Supply a synthetic
+    # verified lead so this still tests the same paid visit with known slack.
+    snapshot._lead_time_supply = True
+    snapshot._measured_replenishment = {'automation-science-pack': {
+        'schema': 1, 'session_id': snapshot.session_id, 'samples': 1,
+        'lead_ticks': 120, 'observed_tick': snapshot.tick,
+        'basis': 'demand_to_verified_lab_receipt'}}
+    data['recorded_plan']['materials']['service_visit']['research_deadline_tick'] -= 120
     inventory = deepcopy(snapshot.inventory)
     plan = prepare(snapshot, catalog)
     recorded = Plan.from_dict(data['recorded_plan'])
@@ -60,6 +69,20 @@ def test_native_preparation_retains_science_ancestry_without_changing_paid_steps
         def evaluate(self, state, questions): return deepcopy(data['recorded_answers'])
     decision = select_plan(Recorded(), state, [plan], max_bytes=48000)
     assert decision.plan_id is None and decision.reason == 'Candidate evidence insufficient'
+
+
+def test_unknown_lead_keeps_ancestry_and_first_paid_step_without_optional_service():
+    snapshot, catalog, data = case()
+    row = research_schedule(snapshot, catalog)[0]
+    assert row['amount'] > 0 and row['coverage_ticks'] == 3600
+    assert row['lead_ticks'] is None and row['deadline_tick'] is None
+    plan = prepare(snapshot, catalog)
+    recorded = Plan.from_dict(data['recorded_plan'])
+    assert plan.steps == recorded.steps[:1]
+    assert plan.materials['recipe_input_transfer']['planner_item_path'] == [
+        'automation-science-pack', 'iron-gear-wheel', 'iron-plate', 'iron-ore']
+    assert plan.materials['scheduling'] == recorded.materials['scheduling']
+    assert 'service_visit' not in plan.materials
 
 
 def test_missing_parent_still_cannot_claim_paid_service_start_evidence():
