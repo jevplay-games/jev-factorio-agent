@@ -1,12 +1,17 @@
 """Current direct-gather explanations must match their retained demand proof."""
 from copy import deepcopy
+from dataclasses import asdict
+import json
 
 import pytest
 
 from jev_factorio import two_stage_decision as protocol
 from jev_factorio.judgments import question_batch
+from jev_factorio.memory import CampaignMemory
+from jev_factorio.planning.decision_support import scheduling_context
+from test_mining_outposts import MiningOutpostPlanner, RESOURCE, state_fixture
 from test_outpost_objective_binding import frontier
-from test_two_stage_decision import Client, SOURCE
+from test_two_stage_decision import Client, SOURCE, run
 
 
 HINT = 'binds this bounded gather to the current immediate parent target'
@@ -87,7 +92,7 @@ def test_scheduling_context_keeps_valid_direct_gather_target():
             or local['primary_target']) == gather.materials['local_objective']
 
 
-@pytest.mark.parametrize('version', [2, 3, 4])
+@pytest.mark.parametrize('version', [2, 3, 4, 5])
 @pytest.mark.parametrize('packs', [0, 20])
 def test_stale_contract_only_keeps_historical_gather_hints(version, packs):
     _, _, state, parent, gather = frontier()
@@ -96,12 +101,12 @@ def test_stale_contract_only_keeps_historical_gather_hints(version, packs):
     contract['observed_tick'] -= 1
     state['facts']['inventory']['automation-science-pack'] = packs
     packet, questions, _ = question_batch(state, [parent, gather], max_bytes=48000)
-    if version == 4:
+    if version == 5:
         local = packet['local_objective']
         assert local['primary_target'] is None
         assert gather.id not in local.get('candidate_targets', {})
     for key in ('candidate', gather.id + '/useful_progress', gather.id + '/benefit'):
-        assert (HINT in questions[key]['instructions']) == (version < 4)
+        assert (HINT in questions[key]['instructions']) == (version < 5)
 
 
 @pytest.mark.parametrize('mutation', [
@@ -135,3 +140,62 @@ def test_direct_parent_changes_clear_targets_in_questions_and_scheduling(mutatio
         snapshot, loop.catalog, [parent, gather], 'rocket_launch')['local_objective']
     assert scheduled['primary_target'] is None
     assert gather.id not in scheduled.get('candidate_targets', {})
+
+
+def test_settled_v4_drill_craft_and_gather_checkpoint_reloads():
+    snapshot, catalog = state_fixture()
+    snapshot.inventory = {'iron-plate': 5, 'coal': 5, 'wooden-chest': 1}
+    planner = MiningOutpostPlanner(catalog, snapshot, 'rocket_launch')
+    craft = planner._need(RESOURCE, 20)
+    planner.plan = lambda: craft
+    planner.focus = ('pipe', 41)
+    plans = planner.candidates()
+    gather = plans[1]
+    assert craft.steps[0].parameters['recipe'] == 'burner-mining-drill'
+    assert gather.steps[0].item == 'iron-ore'
+    state = scheduling_context(snapshot, catalog, plans, 'rocket_launch')
+    state.update(facts=snapshot.for_jev(), active_goal='rocket_launch',
+                 decision_protocol=protocol.PROTOCOL)
+    assert state['selection_contract']['candidate_objective_binding'] == 5
+    assert gather.id not in state['local_objective']['candidate_targets']
+
+    # Version four credited the gather by ordinary scope, even with a craft parent.
+    state['selection_contract']['candidate_objective_binding'] = 4
+    target = {'item': 'pipe', 'inventory_target': 41, 'ultimate_goal': 'rocket_launch'}
+    state['local_objective']['candidate_targets'][gather.id] = target
+    packet, questions, offered = question_batch(state, plans, max_bytes=48000)
+    assert packet['local_objective']['candidate_targets'][gather.id] == target
+    binding = {'session_id': snapshot.session_id, 'target': 'rocket_launch',
+               'source_revision': SOURCE, 'input_sha256': '1'*64, 'state_sha256': '2'*64,
+               'frontier_sha256': '3'*64, 'native_sha256': protocol.native_digest(snapshot),
+               'confidence_floor': .45, 'max_request_bytes': 48000}
+    record = protocol.prepare(binding=binding, context=packet, questions=questions,
+                              offered=offered, input_candidate_ids=[p.id for p in plans])
+    _, rows = run(record, Client())
+    settled = rows[-1]
+    assert settled['phase'] == 'settled'
+    choice = settled['choice_request']['state']
+    assert choice['local_objective']['candidate_targets'][gather.id] == target
+    memory = CampaignMemory(snapshot.session_id, 'rocket_launch', two_stage_decision=settled)
+    raw = json.dumps(asdict(memory)).encode()
+    loaded = CampaignMemory.from_bytes(raw, snapshot.session_id, 'rocket_launch')
+    assert protocol.encoded(loaded.two_stage_decision) == protocol.encoded(settled)
+
+
+@pytest.mark.parametrize('version', [4, 5])
+def test_only_new_binding_requires_current_carried_inventory(version):
+    _, _, state, parent, gather = frontier()
+    state['selection_contract']['candidate_objective_binding'] = version
+    state['facts']['inventory']['copper-ore'] = 1
+    check_packet(state, parent, gather, version == 4)
+
+
+def test_v4_choice_retains_assessed_parent_for_ordinary_scope_target():
+    _, _, state, parent, gather = frontier()
+    state['selection_contract']['candidate_objective_binding'] = 4
+    gather.materials['work_intent']['scope'] = 'immediate'
+    packet, _, offered = question_batch(
+        state, [gather], max_bytes=48000, assessed_purpose_plans=[parent, gather])
+    assert offered == [gather]
+    assert packet['local_objective']['primary_target'] == gather.materials['local_objective']
+    assert packet['local_objective_parent_plans'] == {parent.id: parent.to_dict()}

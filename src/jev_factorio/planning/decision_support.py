@@ -4514,6 +4514,6 @@ def scheduling_context(snapshot, catalog, plans, goal: str) -> dict:
         'deterministic_ranking': sorted(evidence, key=lambda key: ranking_key(evidence[key])),
         'selection_contract': {'schema': 1, 'observed_tick': snapshot.tick,
                                'power_intent_scope': 1,
-                               **({'candidate_objective_binding': 4} if scoped_frontier else {}),
+                               **({'candidate_objective_binding': 5} if scoped_frontier else {}),
                                'heuristics_are_not_native_timing_measurements': True},
     }
