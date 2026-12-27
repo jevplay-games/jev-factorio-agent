@@ -122,6 +122,11 @@ using the last value. Unrelated, unrecognized proc fields are still ignored.
 A malformed pressure sample therefore cannot be mistaken for measured zero
 pressure, and a duplicate `MemAvailable` cannot inflate the available-memory
 readout. No extra runtime/game/transport calls are introduced.
+Recognized memory fields require exactly one colon, and available memory and
+free swap cannot exceed their respective totals when both are present. Missing
+fields and zero values remain valid. Pressure averages use unsigned integer or
+decimal proc syntax; invalid samples and their comparison deltas are unknown.
+Other resources and independently observed cgroup limits remain available.
 
 Counter comparison requires the same observed, non-missing boot epoch. Cgroup
 CPU accounting additionally requires the same observed directory identity and

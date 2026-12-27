@@ -123,6 +123,9 @@ def _pressure(text: str) -> dict:
             values[key] = value
         if set(values) != {'avg10', 'avg60', 'avg300', 'total'} or parts[0] in result:
             raise ValueError('Invalid pressure row')
+        if any(not re.fullmatch(r'[0-9]+(?:\.[0-9]+)?', values[key])
+               for key in ('avg10', 'avg60', 'avg300')):
+            raise ValueError('Invalid pressure number syntax')
         row = {key: float(values[key]) for key in ('avg10', 'avg60', 'avg300')}
         if any(not math.isfinite(value) or not 0 <= value <= 100 for value in row.values()):
             raise ValueError('Invalid pressure percentage')
@@ -147,9 +150,13 @@ def _memory(text: str) -> dict:
         parts = line.split()
         key = parts[0].rstrip(':') if parts else None
         if key in MEM_COUNTERS:
-            if len(parts) != 3 or parts[2] != 'kB' or key + '_bytes' in result:
+            if parts[0] != key + ':' or len(parts) != 3 or parts[2] != 'kB' or key + '_bytes' in result:
                 raise ValueError('Invalid memory counter')
             result[key + '_bytes'] = _integer(parts[1]) * 1024
+    for total, available in (('MemTotal_bytes', 'MemAvailable_bytes'),
+                             ('SwapTotal_bytes', 'SwapFree_bytes')):
+        if total in result and available in result and result[available] > result[total]:
+            raise ValueError('Memory counter exceeds total')
     return result
 
 
