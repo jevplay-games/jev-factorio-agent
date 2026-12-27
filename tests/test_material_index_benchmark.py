@@ -12,6 +12,14 @@ ROOT = Path(__file__).resolve().parents[1]
 BENCHMARK = ROOT / 'benchmarks' / 'benchmark_material_indexing.py'
 
 
+def test_historical_results_describe_their_original_validation():
+    doc = (ROOT / 'docs' / 'MATERIAL_INDEXING_PERFORMANCE.md').read_text()
+    historical = doc.split('## Historical microbenchmark', 1)[1].split('| Recipes', 1)[0]
+    assert 'compared only one initial result from each arm using Python equality' in historical
+    assert 'timed and profile results were not checked' in historical
+    assert 'These checks were not part\nof the historical run shown below.' in historical
+
+
 def run_benchmark(output, optimized, arm=None, invocation=None):
     script = '''
 import runpy
