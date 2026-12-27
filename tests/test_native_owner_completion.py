@@ -225,11 +225,59 @@ def test_funding_hold_between_verified_actions_and_release(tmp_path, kind):
         if getattr(loop.memory, kind + '_funding') is None:
             break
     assert getattr(loop.memory, kind + '_funding') is None
-    loop.memory.save(path)
-    value = json.loads(path.read_bytes())
+    owners = getattr(loop.memory, kind + '_commitments')
+    assert sum(len(owner['parts']) for owner in owners.values()) == 1
+    total = sum(len(owner['steps']) + len(owner.get('corridor', [])) for owner in owners.values())
+    for paid in range(1, total + 1):
+        if paid > 1:
+            result = loop.step()
+            assert result['verified'], result
+            if paid < total:
+                continue
+            loop._observe()
+        loop.memory.save(path)
+        value = json.loads(path.read_bytes())
+        value['status'] = 'completed'
+        raw = save(path, value)
+        loaded = load_checkpoint_bytes(raw, value['session_id'], value['target'], checkpoint_path=path)
+        assert loaded.active_plan is None and loaded.pending is None and not loaded.reservations
+        assert getattr(loaded, kind + '_funding') is None
+        assert sum(len(owner['parts']) for field in ('solid_commitments', 'coal_commitments')
+                   for owner in value.get(field, {}).values()) == paid
+        unchanged(path, raw, value, allowed=paid == total)
+
+    if kind == 'coal':
+        # Both sources are paid but one receiving corridor is missing.
+        value['solid_commitments'].popitem()
+        raw = save(path, value)
+        load_checkpoint_bytes(raw, value['session_id'], value['target'], checkpoint_path=path)
+        unchanged(path, raw, value, allowed=False)
+
+
+@pytest.mark.parametrize('kind, missing', [
+    ('input', 'drill'), ('input', 'belt:2'), ('output', 'inserter'), ('outpost', 'drill'),
+    ('successor_input', 'drill'), ('successor_output', 'inserter'),
+])
+def test_retained_construction_receipts(tmp_path, kind, missing):
+    from test_acceptance_regression_gates import successor_boundary, GROWTH
+    from test_cross_family_paid_identity import _input_memory, _output_owner, _outpost_memory
+
+    if kind.startswith('successor_'):
+        value, _ = successor_boundary()
+        parts = value['successor_receipts'][GROWTH][kind.removeprefix('successor_')]
+    else:
+        memory = _outpost_memory() if kind == 'outpost' else _input_memory()
+        if kind == 'output':
+            memory.output_commitments = _output_owner()
+        value = asdict(memory)
+        parts = next(iter(value[kind + '_commitments'].values()))['parts']
     value['status'] = 'completed'
+    path = tmp_path / 'checkpoint.json'
+    unchanged(path, save(path, value), value, allowed=True)
+    del parts[missing]
     raw = save(path, value)
-    unchanged(path, raw, value, allowed=True)
+    load_checkpoint_bytes(raw, value['session_id'], value['target'], checkpoint_path=path)
+    unchanged(path, raw, value, allowed=False)
 
 
 def test_capital_hold_and_release(tmp_path):

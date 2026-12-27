@@ -27,9 +27,13 @@ writer. It authenticates archive evidence relative to the real checkpoint path
 and refuses unfinished inner or outer work. Reconciliation must clear any
 retained `async_decision` pointer before completion, even if the recorded
 disposition is terminal. Coal and solid funding and capital investments must
-be released or reconciled, and successor projects must be qualified;
-qualified project receipts may remain. The preflight does not authorize a child, a
-retry, or a state change.
+be released or reconciled. Funding can clear after the first paid component.
+The preflight checks retained solid routes, coal sources and their corridors,
+mining outposts, input routes and output buffers for missing parts. Successor
+projects must be qualified with complete input and output receipts. Fully
+built ownership receipts may remain. These checks establish construction
+from saved parts and cannot verify live material flow. The preflight does
+not authorize a child, a retry, or a state change.
 
 The private wrapper and its generator are absent here. This is a handoff, not an
 integration or proof of the owner's actual public main or retained-resume path.

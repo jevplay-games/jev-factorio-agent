@@ -4,12 +4,45 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from .memory import load_checkpoint_bytes
+from . import coal_supply, input_routes, mining_outposts, output_buffers, solid_routes
+from .memory import CampaignMemory, load_checkpoint_bytes
 from .supervisor import Supervisor
 
 
 class CompletionRefused(RuntimeError):
     """Completion is not established; the owner must stop and reconcile."""
+
+
+def _input_built(parts: dict) -> bool:
+    # Input commitments omit the step list. Construction proceeds from the
+    # inserter through descending belt numbers and pays the drill last.
+    belts = len(parts) - 2
+    return (1 <= belts <= input_routes.MAX_BELTS
+            and parts.keys() == {'inserter', 'drill', *(f'belt:{i}' for i in range(1, belts + 1))})
+
+
+def _check_construction(memory: CampaignMemory) -> None:
+    # Funding ends at the first paid component, even between one-step plans.
+    solid = getattr(memory, 'solid_commitments', {})
+    if any(solid_routes.remaining(saved) for saved in solid.values()):
+        raise CompletionRefused("Solid route construction remains unfinished")
+    if coal_supply.reserved_components(getattr(memory, 'coal_commitments', {}), solid):
+        raise CompletionRefused("Coal source or corridor construction remains unfinished")
+    if any(mining_outposts.remaining_kit(saved) for saved in
+           getattr(memory, 'outpost_commitments', {}).values()):
+        raise CompletionRefused("Mining outpost construction remains unfinished")
+    if any(not _input_built(saved['parts']) for saved in
+           getattr(memory, 'input_commitments', {}).values()):
+        raise CompletionRefused("Input route construction remains unfinished")
+    if any(saved['parts'].keys() != output_buffers.PARTS.keys() for saved in
+           getattr(memory, 'output_commitments', {}).values()):
+        raise CompletionRefused("Output buffer construction remains unfinished")
+    for source, project in getattr(memory, 'successor_projects', {}).items():
+        receipt = memory.successor_receipts.get(source)
+        if (project['status'] != 'qualified' or not receipt
+                or not _input_built(receipt['input'])
+                or receipt['output'].keys() != output_buffers.PARTS.keys()):
+            raise CompletionRefused("Successor project remains unresolved")
 
 
 def check_completion(checkpoint_path: Path, decision_bytes: bytes,
@@ -35,9 +68,7 @@ def check_completion(checkpoint_path: Path, decision_bytes: bytes,
         if any(getattr(memory, field, None) is not None for field in
                ("coal_funding", "solid_funding", "capital_investment")):
             raise CompletionRefused("Project funding or investment remains live")
-        if any(project['status'] != 'qualified' for project in
-               getattr(memory, 'successor_projects', {}).values()):
-            raise CompletionRefused("Successor project remains unresolved")
+        _check_construction(memory)
         if Supervisor.has_unresolved_work(checkpoint, path):
             raise CompletionRefused("Checkpoint has unresolved work")
         if path.read_bytes() != decision_bytes:
