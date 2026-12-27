@@ -127,3 +127,32 @@ def test_decoder_per_record_expansion_limit_stops_replay(tmp_path, monkeypatch):
     assert report.status == "invalid"
     assert any(f.code == "invalid_wait_record" and f.line == 2 for f in report.findings)
     assert len(report.decisions) == 1
+
+
+@pytest.mark.parametrize("mode", ["auto", "legacy"])
+def test_deep_full_record_is_replayed_but_cannot_anchor_delta(tmp_path, mode):
+    lines = encode([row(1), row(2)])
+    deep = row(3)
+    payload = "leaf"
+    for _ in range(70):
+        payload = [payload]
+    deep["state"]["payload"] = payload
+    full = json.dumps(deep, separators=(",", ":")).encode() + b"\n"
+
+    report = replay_log(write(tmp_path, "deep", [lines[0], full, lines[1]]), format=mode)
+
+    assert [frame["record"] for frame in report.decisions] == [row(1), deep]
+    assert any(f.code == "invalid_wait_record" and f.line == 3 for f in report.findings)
+
+
+def test_deep_full_record_counts_canonical_bytes_toward_limit(tmp_path):
+    deep = row(1)
+    payload = "é" * 5000
+    for _ in range(70):
+        payload = [payload]
+    deep["state"]["payload"] = payload
+    full = json.dumps(deep, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
+    report = replay_log(write(tmp_path, "deep-limit", [full]), max_input_bytes=len(full) + 1)
+
+    assert any(f.code == "reconstructed_limit" and f.line == 1 for f in report.findings)
+    assert not report.decisions

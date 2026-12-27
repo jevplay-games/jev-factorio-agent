@@ -625,19 +625,46 @@ class _Audit:
             self.issue(prepared, "plan_step_mismatch", "Dispatched action/parameters differ from the captured plan step")
 
 
+def _legacy_full_size(row: dict) -> int:
+    """Count canonical JSON bytes without imposing the wait codec's limits."""
+    size = 0
+    stack = [row]
+    while stack:
+        value = stack.pop()
+        if isinstance(value, dict):
+            size += 2 + max(0, len(value) - 1) + len(value)
+            size += sum(len(json.dumps(key, ensure_ascii=True)) for key in value)
+            stack.extend(value.values())
+        elif isinstance(value, list):
+            size += 2 + max(0, len(value) - 1)
+            stack.extend(value)
+        else:
+            size += len(json.dumps(value, ensure_ascii=True, allow_nan=False))
+    return size
+
+
 def _legacy(rows: list[tuple[int, dict]], sizes: list[int], report: ReplayReport,
             max_input_bytes: int) -> None:
     report.format = "legacy"
     report.integrity["status"] = "unverified_legacy"
     report.add("gap", "legacy_evidence", "Legacy records lack a hash chain and complete causal event boundaries")
-    from .wait_record_codec import Decoder, _measure_json
+    from .wait_record_codec import Decoder, MARKER, _measure_json
 
     decoder = Decoder("gameplay")
     decoded_bytes = 0
     for (line, wire), raw_size in zip(rows, sizes):
         try:
-            record = decoder.decode(wire, raw_size)
-            row_bytes, _ = _measure_json(record)
+            if MARKER in wire:
+                record = decoder.decode(wire, raw_size)
+                row_bytes, _ = _measure_json(record)
+            else:
+                record = wire
+                row_bytes = _legacy_full_size(record)
+                try:
+                    decoder.decode(wire, raw_size)
+                except (ValueError, TypeError, KeyError, RecursionError):
+                    # A full row need not meet the codec's anchor limits.
+                    decoder.reset()
         except (ValueError, TypeError, KeyError, RecursionError):
             report.add("error", "invalid_wait_record", "Invalid or unreconstructable legacy record; replay stopped", line)
             break
