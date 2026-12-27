@@ -187,7 +187,21 @@ def sources(snapshot) -> dict:
             or type(data.get("tick")) is not int or data["tick"] != snapshot.tick
             or not isinstance(data.get("sources"), dict) or len(data["sources"]) > (5 if "successors" in snapshot.factory else 3)):
         raise ValueError("Missing or stale furnace-buffer telemetry")
-    return data["sources"]
+    rows = data["sources"]
+    for source, row in rows.items():
+        if not isinstance(row, dict) or not isinstance(row.get("parts"), dict):
+            raise ValueError("Invalid furnace-buffer row")
+        chest = row["parts"].get("chest")
+        if "chest" in row["parts"] and (
+                not isinstance(chest, dict)
+                or source not in SOURCES | SUCCESSOR_SOURCES
+                or row.get("source") != source
+                or row.get("item") != source.split(":", 1)[1]
+                or not isinstance(chest.get("role"), str)
+                or not chest["role"]
+                or row.get("chest_role") != chest["role"]):
+            raise ValueError("Inconsistent paid furnace-buffer identity")
+    return rows
 
 
 def current(row: dict, snapshot) -> bool:
@@ -195,6 +209,7 @@ def current(row: dict, snapshot) -> bool:
         return False
     source = snapshot.factory.get("entities", {}).get(row.get("source", ""), {})
     return (type(row.get("source_unit")) is int and row["source_unit"] > 0
+            and type(source.get("unit_number")) is int and source["unit_number"] > 0
             and source.get("unit_number") == row["source_unit"]
             and row.get("state") in {"proposed", "building", "ready"})
 
@@ -227,6 +242,7 @@ def component_complete(parameters: dict, snapshot) -> bool:
                 and part.get("receipt") == parameters["receipt"]
                 and part.get("paid") == 1 and type(part.get("paid")) is int
                 and type(part.get("unit_number")) is int and part["unit_number"] > 0
+                and type(entity.get("unit_number")) is int and entity["unit_number"] > 0
                 and entity.get("unit_number") == part["unit_number"]
                 and entity.get("name") == PARTS[parameters["part"]])
 
@@ -243,6 +259,7 @@ def flow_complete(source: str, layout: str, snapshot) -> bool:
         part = row.get("parts", {}).get(name, {})
         entity = snapshot.factory.get("entities", {}).get(part.get("role", ""), {})
         if (type(part.get("unit_number")) is not int or part["unit_number"] <= 0
+                or type(entity.get("unit_number")) is not int or entity["unit_number"] <= 0
                 or entity.get("unit_number") != part["unit_number"]
                 or entity.get("name") != prototype):
             return False
@@ -261,7 +278,10 @@ def flow_complete(source: str, layout: str, snapshot) -> bool:
 
 def permits(action: str, parameters: dict, snapshot) -> bool:
     """Never let the actor race the inserter or seed its output evidence."""
-    rows = sources(snapshot)
+    try:
+        rows = sources(snapshot)
+    except ValueError:
+        return False
     for source, row in rows.items():
         if row.get("state") == "fault":
             return False
