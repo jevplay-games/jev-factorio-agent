@@ -135,3 +135,42 @@ def test_maximum_finite_science_rate_over_one_minute():
     row = update(monitor, s, packs)
     assert row['science_consumed_per_actor_minute'] == sys.float_info.max
     assert row['science_delivered_per_actor_minute'] == sys.float_info.max
+
+
+@pytest.mark.parametrize(('start', 'end'), [
+    (float(2**53), 2**53 + 1),
+    (2**53 + 1, float(2**53 + 2)),
+])
+def test_mixed_counter_types_preserve_one_pack_and_plate_gain(start, end):
+    clock = Clock(); monitor = ProgressMonitor(window_seconds=60, clock=clock); s = state()
+    pack = 'automation-science-pack'
+    s.factory['consumed'] = {pack: start}
+    s.factory['produced'] = {'iron-plate': start}
+    update(monitor, s, {pack: start})
+    clock.value = 60; s.tick += 1
+    s.factory['consumed'] = {pack: end}
+    s.factory['produced'] = {'iron-plate': end}
+    row = update(monitor, s, {pack: end})
+    assert row['science_consumed_per_actor_minute'] == 1
+    assert row['science_consumed_per_decision'] == 1
+    assert row['science_delivered_per_actor_minute'] == 1
+    assert row['consumed_delta'] == row['verified_lab_delivery_delta'] == {pack: 1}
+    assert row['produced_delta'] == {'iron-plate': 1}
+    assert not row['no_science_consumption_alert']
+    assert not row['no_material_progress_alert']
+
+
+@pytest.mark.parametrize(('baseline', 'extra'), [(0.0, 0), (0.5, 1)])
+def test_mixed_counter_overflow_before_rounding_report_deltas(baseline, extra):
+    clock = Clock(); monitor = ProgressMonitor(window_seconds=60, clock=clock); s = state()
+    pack = 'automation-science-pack'
+    s.factory['consumed'] = {pack: baseline}
+    update(monitor, s, {pack: baseline})
+    clock.value = 60; s.tick += 1
+    packs = {pack: int(sys.float_info.max) + 2**969, 'logistic-science-pack': 2**969 + extra}
+    s.factory['consumed'] = packs
+    row = update(monitor, s, packs)
+    assert row['science_consumed_per_actor_minute'] is None
+    assert row['science_consumed_per_decision'] is None
+    assert row['science_delivered_per_actor_minute'] is None
+    assert not row['no_science_consumption_alert']

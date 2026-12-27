@@ -28,6 +28,19 @@ def counts(value):
     return dict(value)
 
 
+def counter_difference(current, baseline):
+    if type(current) is int and type(baseline) is int:
+        return current - baseline
+    # Mixed subtraction would round the integer before measuring progress.
+    return Fraction(current) - Fraction(baseline)
+
+
+def report_delta(delta):
+    if delta is None:
+        return None
+    return {k: v.numerator if v.denominator == 1 else float(v) for k, v in delta.items()}
+
+
 def science_total(delta):
     if delta is None:
         return None
@@ -166,7 +179,8 @@ class ProgressMonitor:
             left, right = baseline[key], current[key]
             if left is None or right is None or any(row[key] is None for row in self.history):
                 return None
-            return {k: right.get(k, 0) - left.get(k, 0) for k in left.keys() | right.keys()
+            return {k: counter_difference(right.get(k, 0), left.get(k, 0))
+                    for k in left.keys() | right.keys()
                     if right.get(k, 0) != left.get(k, 0)}
         material, consumption, delivery = delta("produced"), delta("consumed"), delta("delivered")
         technology_progress = bool(current["researched"] - baseline["researched"])
@@ -203,8 +217,8 @@ class ProgressMonitor:
             "elapsed_seconds": elapsed, "window_complete": complete,
             "scope": "current_process_session_rolling_window", "activity": activity,
             "starved_science": starved, "research_progress": bool(research_progress),
-            "technology_progress": technology_progress, "produced_delta": material,
-            "consumed_delta": consumption, "verified_lab_delivery_delta": delivery,
+            "technology_progress": technology_progress, "produced_delta": report_delta(material),
+            "consumed_delta": report_delta(consumption), "verified_lab_delivery_delta": report_delta(delivery),
             "science_consumed_per_actor_minute": rate(science_consumed, elapsed, 60),
             "science_delivered_per_actor_minute": rate(science_delivered, elapsed, 60),
             "science_consumed_per_decision": rate(science_consumed, observed_decisions),
