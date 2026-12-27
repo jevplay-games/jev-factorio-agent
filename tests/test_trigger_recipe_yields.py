@@ -3,6 +3,8 @@ from copy import deepcopy
 
 import pytest
 
+from jev_factorio.planning.decision_support import candidate_evidence
+from jev_factorio.planning.mining_outposts import MiningOutpostPlanner
 from jev_factorio.planning.research_trigger import (
     current_machine_input_requirement, current_trigger, trigger_input_requirement,
 )
@@ -136,3 +138,39 @@ def test_refused_evidence_does_not_change_observation_or_recipe(setup):
     assert requirements(state, data, trigger) == (None, None)
     assert state == before_state
     assert data.recipes['iron-plate'] == before_recipe
+
+
+@pytest.mark.parametrize('output, ingredient, stack, batches, units', [
+    (1.4, 1, 50, 10, 10),   # 14 / 1.4 rounds to exactly ten batches.
+    (0.5, 0.5, 50, 20, 10),   # One planner step is capped at twenty batches.
+    (1.5, 1.1, 50, 10, 11),  # 1.1 * 10 rounds to eleven inputs.
+    (1.5, 1.1, 11, 10, 11),  # 11 / 1.1 fits ten batches in a stack.
+])
+def test_fractional_recipe_gather_matches_trigger_evidence(
+        setup, output, ingredient, stack, batches, units):
+    state, data, _ = setup
+    recipe = data.recipes['iron-plate']
+    recipe['products'][0]['amount'] = output
+    recipe['ingredients'][0]['amount'] = ingredient
+    data.stack_sizes['iron-ore'] = stack
+    planner = MiningOutpostPlanner(data, state, 'rocket_launch')
+    _, plan = planner._recipe('offshore-pump', ())
+    assert plan.steps[0].action == 'factory_gather'
+    quantity = plan.steps[0].parameters['quantity']
+    assert quantity == units - state.inventory['iron-ore']
+    direct, machine = requirements(state, data, plan.materials['native_research_trigger'])
+    assert direct['planned_recipe_input_units'] == units
+    assert machine['planned_recipe_batches'] == batches
+    assert machine['planned_recipe_input_units'] == units
+    evidence = candidate_evidence(state, data, [plan])[plan.id][
+        'native_research_trigger_start_evidence']
+    assert evidence['action_start_facts']['quantity'] == quantity
+
+
+def test_fractional_input_is_subtracted_before_rounding_machine_shortfall(setup):
+    state, data, trigger = setup
+    data.recipes['iron-plate']['ingredients'][0]['amount'] = 0.5
+    furnace = state.factory['entities']['recipe:iron-plate']
+    furnace.update(recipe='iron-plate', crafting=True, input={'iron-ore': 1})
+    _, machine = requirements(state, data, trigger)
+    assert machine['machine_input_units_required_now'] == 6

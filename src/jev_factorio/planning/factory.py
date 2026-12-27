@@ -18,6 +18,14 @@ from .catalog import Catalog
 RAW_ITEMS = {"coal", "iron-ore", "copper-ore", "stone", "wood"}
 
 
+def recipe_batches(missing: int, output: int | float, *, max_required: int | None = None) -> int:
+    """Round the observed quotient once, then cap a single production step."""
+    required = missing / output
+    if not math.isfinite(required) or (max_required is not None and required > max_required):
+        raise ValueError("Recipe batch count outside the supported counter range")
+    return min(20, math.ceil(required))
+
+
 class FactoryPlanner:
     def __init__(self, catalog: Catalog, snapshot: GameSnapshot, goal: str,
                  max_expansions: int = 512) -> None:
@@ -278,7 +286,7 @@ class FactoryPlanner:
             ))
         output = next(product["amount"] for product in recipe["products"]
                       if product["name"] == item)
-        batches = min(20, math.ceil(missing / output))
+        batches = recipe_batches(missing, output)
         if self.catalog.hand_categories.get(recipe["category"]) and all(
             ingredient["type"] == "item" for ingredient in recipe["ingredients"]
         ):

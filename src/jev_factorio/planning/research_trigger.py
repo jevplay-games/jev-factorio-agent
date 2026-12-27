@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import math
-from fractions import Fraction
+
+from .factory import recipe_batches
 
 
 # Keep derived quantities within the existing trigger counter's integer domain;
@@ -142,8 +143,7 @@ def trigger_input_requirement(snapshot, catalog, trigger, resource, path):
     recipe_name, item = trigger.get('trigger_recipe'), trigger.get('trigger_item')
     recipe = catalog.recipes.get(recipe_name)
     if (not isinstance(recipe, dict) or recipe.get('name') != recipe_name
-            or not catalog.enabled(recipe, snapshot.researched or [])
-            or _target_yield(recipe, item) is None):
+            or not catalog.enabled(recipe, snapshot.researched or [])):
         return None
     rows = recipe.get('ingredients', [])
     if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
@@ -153,12 +153,15 @@ def trigger_input_requirement(snapshot, catalog, trigger, resource, path):
     if not ingredients or any(not _positive_number(row.get('amount')) for row in ingredients):
         return None
     output = _target_yield(recipe, item)
-    ingredient = sum((Fraction(row['amount']) for row in ingredients), Fraction(0))
+    if output is None:
+        return None
+    ingredient = sum(row['amount'] for row in ingredients)
     batch_count = trigger.get('planner_trigger_batch_count')
     if type(batch_count) is not int or not 1 <= batch_count <= min(20, trigger['trigger_remaining_now']):
         return None
-    planned_batches = _bounded_ceil(Fraction(batch_count) / Fraction(output))
-    if planned_batches is None:
+    try:
+        planned_batches = recipe_batches(batch_count, output, max_required=_MAX_UNITS)
+    except ValueError:
         return None
     required = _bounded_ceil(ingredient * planned_batches)
     if required is None:
@@ -170,6 +173,7 @@ def trigger_input_requirement(snapshot, catalog, trigger, resource, path):
         'trigger_item': item,
         'trigger_recipe': recipe_name,
         'resource': resource,
+        'planned_recipe_batches': planned_batches,
         'planned_recipe_input_units': required,
         'trigger_remaining_now': trigger['trigger_remaining_now'],
         'basis': 'current_trigger_count_and_direct_enabled_recipe_ingredient',
@@ -236,15 +240,7 @@ def current_machine_input_requirement(snapshot, catalog, trigger, resource, path
     if (not _positive_number(ingredient) or type(buffered) is not int
             or not 0 <= buffered <= _MAX_UNITS):
         return None
-    output = _target_yield(recipe, requirement['trigger_item'])
-    if output is None:
-        return None
-    requested_units = trigger.get('planner_trigger_batch_count')
-    if type(requested_units) is not int or requested_units < 1:
-        return None
-    batches = _bounded_ceil(Fraction(requested_units) / Fraction(output))
-    if batches is None:
-        return None
+    batches = requirement['planned_recipe_batches']
     # Match the native planner's per-ingredient stack cap so evidence does not
     # claim a larger single machine fill than its selected batch can require.
     for row in recipe['ingredients']:
@@ -255,15 +251,15 @@ def current_machine_input_requirement(snapshot, catalog, trigger, resource, path
             stack = catalog.stack_sizes.get(row.get('name'), 200)
             if type(stack) is not int or not 1 <= stack <= _MAX_UNITS:
                 return None
-            stack_batches = Fraction(stack) / Fraction(amount)
+            stack_batches = stack / amount
             if stack_batches > _MAX_UNITS:
                 return None
             batches = min(batches, max(1, math.floor(stack_batches)))
-    planned_input = _bounded_ceil(Fraction(ingredient) * batches)
+    planned_input = _bounded_ceil(ingredient * batches)
     if planned_input is None:
         return None
     in_flight = ingredient if machine['crafting'] else 0
-    needed = max(0, planned_input - buffered - in_flight)
+    needed = math.ceil(ingredient * batches - buffered - in_flight)
     if needed < 1:
         return None
     # A gather is useful only if this same owned machine can accept the
