@@ -110,8 +110,8 @@ def research_schedule(snapshot, catalog, *, early: bool = False) -> list[dict]:
                    or (coverage is not None and lead is not None and coverage <= lead + SAFETY_TICKS)))
         rows.append({'item': item, 'amount': amount, 'remaining': remaining,
                      'available': available, 'coverage_ticks': coverage, 'lead_ticks': lead,
-                     'due': due, 'deadline_tick': snapshot.tick + max(0, math.floor(coverage - (lead or 0) - SAFETY_TICKS))
-                     if coverage is not None else None,
+                     'due': due, 'deadline_tick': snapshot.tick + max(0, math.floor(coverage - lead - SAFETY_TICKS))
+                     if coverage is not None and lead is not None else None,
                      'basis': 'catalog-and-policy-estimate', 'speed_assumed': 'research_speed' not in lab,
                      **({'target': target, 'measured_lead_ticks': measured,
                          'quantity_basis': 'lead_time_coverage_with_stack_and_remaining_caps'}
