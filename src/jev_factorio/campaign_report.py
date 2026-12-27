@@ -152,7 +152,9 @@ def analyze(path: Path) -> dict:
                 if current[key] is None:
                     unknown.add(key)
             runtime = factory.get("acceptance_runtime", {})
-            if (runtime.get("speed") != 1 or runtime.get("tick_paused") is not False
+            if (type(runtime) is not dict
+                    or type(runtime.get("speed")) not in {int, float}
+                    or runtime.get("speed") != 1 or runtime.get("tick_paused") is not False
                     or runtime.get("session_id") != row["session_id"]):
                 unknown.add("normal_speed_native_runtime")
             for event in row.get("phases", []):
