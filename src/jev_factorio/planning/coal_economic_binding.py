@@ -7,9 +7,44 @@ object nor a positive forecast is native action authority.
 """
 from __future__ import annotations
 
-from ..coal_economic_observation import NativeEconomics
-from .coal_economic_proof import EconomicInput, _hash, _integer, digest
+from dataclasses import asdict
+
+from ..coal_economic_observation import NativeEconomics, SourceFacts
+from .coal_economic_proof import EconomicInput, Epoch, Load, Power, _hash, _integer, _text, digest
 from .coal_economics import evaluate
+
+
+def _validate_native_terms(native: NativeEconomics) -> None:
+    """Validate observed terms without inventing any forecast-specific inputs."""
+    if type(native.epoch) is not Epoch or type(native.power) is not Power:
+        raise ValueError('Malformed native epoch or power')
+    power = native.power
+    if (type(power.generator_units) is not tuple or type(power.existing_loads) is not tuple
+            or any(type(load) is not Load or type(load.units) is not tuple
+                   for load in power.existing_loads)):
+        raise ValueError('Malformed native power groups')
+    Epoch.parse(asdict(native.epoch))
+    power_data = asdict(power)
+    power_data['generator_units'] = list(power.generator_units)
+    power_data['existing_loads'] = [
+        {**asdict(load), 'units': list(load.units)} for load in power.existing_loads
+    ]
+    Power.parse(power_data)
+    if type(native.sources) is not tuple or not 2 <= len(native.sources) <= 4:
+        raise ValueError('Malformed native coal sources')
+    for row in native.sources:
+        if type(row) is not SourceFacts:
+            raise ValueError('Malformed native coal source')
+        _text(row.target_role)
+        _integer(row.target_unit, 1)
+        _text(row.layout)
+        _integer(row.remaining_ore, 0, 10**9)
+        _integer(row.ore_mining_ticks, 1, 3600)
+        _integer(row.consumer_max_joules_per_tick, 1, 10**9)
+        lower = _integer(row.consumer_stored_fuel_joules_lower, 0, 10**12)
+        upper = _integer(row.consumer_stored_fuel_joules_upper, lower, 10**12)
+        if upper - lower > 1:
+            raise ValueError('Burner stock rounding interval is unsupported')
 
 
 def evaluate_bound_forecast(native: NativeEconomics, declared: dict) -> dict:
@@ -19,6 +54,8 @@ def evaluate_bound_forecast(native: NativeEconomics, declared: dict) -> dict:
         raise ValueError('Unqualified native coal economics facts')
     _integer(native.actor_unit, 1)
     _hash(native.raw_sha256)
+    _hash(native.bundle_sha256)
+    _validate_native_terms(native)
     evidence = EconomicInput.parse(declared)
     if (evidence.epoch != native.epoch or evidence.bundle_sha256 != native.bundle_sha256
             or evidence.power != native.power or len(evidence.sources) != len(native.sources)):
