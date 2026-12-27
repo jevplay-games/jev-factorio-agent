@@ -184,3 +184,60 @@ def test_verified_archived_outer_attempts(tmp_path, monkeypatch, variant, expect
     assert report['assessment'] == expected
     assert report['replay_authorized'] is False
     assert {p: p.read_bytes() for p in tmp_path.rglob('*') if p.is_file()} == before
+
+
+@pytest.mark.parametrize('with_pointer', [False, True])
+def test_offline_cli_without_fcntl(tmp_path, with_pointer):
+    path = tmp_path / 'checkpoint.json'
+    memory = CampaignMemory('fixture-session', 'bootstrap_mining')
+    if with_pointer:
+        memory.async_decision = {
+            'schema': 1, 'archive_id': 'a' * 64, 'archive_sha256': 'b' * 64,
+            'request_id': 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+            'disposition': 'pending', 'selected_plan_id': None,
+            'selected_plan_sha256': None,
+        }
+    memory.save(path)
+    code = ("import runpy, sys; sys.modules['fcntl'] = None; "
+            "sys.argv = ['jev_factorio.diagnostics', *sys.argv[1:]]; "
+            "runpy.run_module('jev_factorio.diagnostics', run_name='__main__')")
+    result = subprocess.run(
+        [sys.executable, '-c', code, str(path), '--session-id', memory.session_id,
+         '--target', memory.target], capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)['assessment'] == (
+        'model_work_present' if with_pointer else 'no_pending_action')
+
+
+@pytest.mark.parametrize('damage', ['missing', 'corrupt'])
+def test_initial_archive_verification_rejects_capture(tmp_path, monkeypatch, damage):
+    from test_supervisor_two_stage_obligations498 import _campaign, _archive_outer_attempt, LiveClient
+    loop, backend, path = _campaign(tmp_path, monkeypatch, client=LiveClient(confidence=0.37))
+    loop.step()
+    value = json.loads(path.read_text())
+    archived = _archive_outer_attempt(value, path, rows=value['blocked_recovery']['attempts'])
+    path.write_text(json.dumps(archived))
+    segment = next(tmp_path.rglob('segment-*.json'))
+    if damage == 'missing':
+        segment.unlink()
+    else:
+        segment.write_bytes(b'corrupt')
+    result = subprocess.run(
+        [sys.executable, '-m', 'jev_factorio.diagnostics', str(path),
+         '--session-id', backend.session_id, '--target', 'rocket_launch'],
+        capture_output=True, text=True, timeout=20)
+    assert result.returncode == 2
+    assert result.stdout == ''
+    assert 'Invalid or incompatible captured evidence' in result.stderr
+
+
+def test_later_archive_check_failure_is_unresolved(monkeypatch):
+    from jev_factorio.diagnostics import reconciliation_report
+    from jev_factorio.supervisor import Supervisor
+
+    def failed_check(*args):
+        raise OSError('archive became unavailable')
+
+    monkeypatch.setattr(Supervisor, '_outer_attempt_rows', failed_check)
+    report = reconciliation_report(CampaignMemory('fixture-session', 'bootstrap_mining'))
+    assert report['assessment'] == 'model_work_present'

@@ -28,12 +28,6 @@ from uuid import uuid4
 
 from .operational_safety import atomic_json
 
-if os.name == "nt":
-    import msvcrt
-else:
-    import fcntl
-
-
 NOT_SENT = "not_sent"
 MAY_HAVE_BEEN_SENT = "may_have_been_sent"
 RESPONSE_RECEIVED = "response_received"
@@ -310,6 +304,11 @@ def _file_stamp(info: os.stat_result) -> tuple[int, int, int, int, int]:
 @contextmanager
 def _os_writer_lock(path: Path) -> Iterator[None]:
     """Fail-fast interprocess lock; kernel release recovers a crashed owner."""
+    if os.name == "nt":
+        import msvcrt
+    else:
+        import fcntl
+
     parent = path.parent
     if parent.is_symlink() or not parent.is_dir():
         raise WALIntegrityError("Decision ledger parent must be an existing real directory")

@@ -66,7 +66,10 @@ background job, an unresolved outer selection attempt, an unsettled two-stage
 phase or an async pointer produces `model_work_present`. A settled decision is
 not finalized until its matching outer attempt has a compatible terminal outcome;
 the report checks current and verified archived attempts, including legacy pending
-attempts. If an archive cannot be verified, it treats the selection as unresolved.
+attempts. Initial checkpoint loading verifies archive segments; a missing or
+corrupt segment rejects the capture with exit 2 and no JSON report. If archive
+verification fails later during the ledger check, the selection is treated as
+unresolved.
 Existing native, background and stale capture assessments take precedence. `no_pending_action` describes the absence of a
 pending native action and does not establish that the whole campaign is complete.
 The report is read-only and never authorizes replay, retry, clearing or recovery.
