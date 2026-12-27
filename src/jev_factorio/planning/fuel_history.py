@@ -20,6 +20,15 @@ BASIS = 'observed_inventory_depletion_proxy_not_attributed_native_burn'
 BURNERS = {'burner-inserter', 'burner-mining-drill'}
 
 
+def _finite_number(value) -> bool:
+    if type(value) not in {int, float}:
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 def context(snapshot) -> tuple | None:
     runtime = snapshot.factory.get('acceptance_runtime', {})
     if (not isinstance(runtime, dict) or type(runtime.get('schema')) is not int
@@ -52,8 +61,7 @@ def _owned_samples(snapshot) -> dict | None:
         if (type(unit) is not int or unit <= 0 or not isinstance(fuel, dict)
                 or type(fuel.get('coal', 0)) is not int or fuel.get('coal', 0) < 0
                 or not isinstance(point, dict)
-                or any(type(point.get(k)) not in {int, float} or not math.isfinite(point[k])
-                       for k in ('x', 'y'))):
+                or any(not _finite_number(point.get(k)) for k in ('x', 'y'))):
             return None
         value = (machine['name'], point['x'], point['y'], fuel.get('coal', 0))
         if unit in result and result[unit] != value:
@@ -98,8 +106,16 @@ class FuelHistory:
                 span = samples[-1][0] - samples[0][0]
                 drops = sum(left[1] > right[1] for left, right in zip(samples, list(samples)[1:]))
                 if span >= MIN_SPAN_TICKS and drops >= 2 and fuel > 0:
-                    rates[unit] = {'rate_per_tick': (samples[0][1] - samples[-1][1]) / span,
-                                   'span_ticks': span, 'samples': len(samples)}
+                    depletion = samples[0][1] - fuel
+                    # The consumer accepts at most one coal per tick. Compare
+                    # integers before division so oversized evidence cannot
+                    # overflow while converting to a float.
+                    if depletion > span:
+                        samples.clear()
+                        samples.append((snapshot.tick, fuel))
+                    else:
+                        rates[unit] = {'rate_per_tick': depletion / span,
+                                       'span_ticks': span, 'samples': len(samples)}
         snapshot._fuel_service_history = {'schema': 1, 'context': identity,
                                           'observed_tick': snapshot.tick,
                                           'basis': BASIS, 'rates': rates}
@@ -119,7 +135,7 @@ def estimated_rate(snapshot, unit: int) -> float | None:
             or not 3 <= row['samples'] <= MAX_SAMPLES
             or type(row.get('span_ticks')) is not int
             or not MIN_SPAN_TICKS <= row['span_ticks'] <= MAX_GAP_TICKS * MAX_SAMPLES
-            or type(row.get('rate_per_tick')) not in {int, float}
-            or not math.isfinite(row['rate_per_tick']) or not 0 < row['rate_per_tick'] <= 1):
+            or not _finite_number(row.get('rate_per_tick'))
+            or not 0 < row['rate_per_tick'] <= 1):
         return None
     return float(row['rate_per_tick'])
