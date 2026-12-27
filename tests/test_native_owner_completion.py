@@ -1,0 +1,164 @@
+import json
+from dataclasses import asdict
+import pytest
+
+from jev_factorio.memory import CampaignMemory, load_checkpoint_bytes
+from jev_factorio.native_owner_completion import CompletionRefused, check_completion
+from jev_factorio.supervisor import atomic_json
+from test_supervisor_two_stage_obligations498 import (
+    _archive_outer_attempt, _campaign, _checkpoint_at_phase,
+)
+from test_two_stage_controller import LiveClient
+
+
+def check(path, raw, value):
+    return check_completion(path, raw, value['session_id'], value['target'])
+
+
+def save(path, value):
+    atomic_json(path, value)
+    return path.read_bytes()
+
+
+def unchanged(path, raw, value, *, allowed):
+    receipt = path.parent / 'receipt.json'
+    receipt.write_bytes(b'original receipt')
+    for _ in range(2):
+        if allowed:
+            check(path, raw, value)
+        else:
+            with pytest.raises(CompletionRefused):
+                check(path, raw, value)
+        assert path.read_bytes() == raw
+        assert receipt.read_bytes() == b'original receipt'
+
+
+def test_idle_and_status_identity_and_bad_bytes(tmp_path):
+    path = tmp_path / 'checkpoint.json'
+    value = asdict(CampaignMemory('session', 'rocket_launch', status='completed'))
+    raw = save(path, value)
+    unchanged(path, raw, value, allowed=True)
+    for session, target in [('wrong', value['target']), ('session', 'wrong')]:
+        with pytest.raises(CompletionRefused):
+            check_completion(path, raw, session, target)
+    for status in ('running', 'blocked', 'uncertain'):
+        value['status'] = status
+        raw = save(path, value)
+        unchanged(path, raw, value, allowed=False)
+    path.write_bytes(b'{')
+    with pytest.raises(CompletionRefused):
+        check(path, b'{', value)
+    with pytest.raises(CompletionRefused):
+        check(path, b'different', value)
+    path.unlink()
+    with pytest.raises(CompletionRefused):
+        check(path, b'{', value)
+
+
+def test_real_assessment_pending_only_status_changed(tmp_path, monkeypatch):
+    value = _checkpoint_at_phase(tmp_path, monkeypatch, 'assessment_pending')
+    value['status'] = 'completed'
+    path = tmp_path / 'checkpoint.json'
+    raw = save(path, value)
+    loaded = load_checkpoint_bytes(raw, value['session_id'], value['target'], checkpoint_path=path)
+    assert loaded.two_stage_decision['phase'] == 'assessment_pending'
+    unchanged(path, raw, value, allowed=False)
+
+
+def test_settlement_before_outer_disposition(tmp_path, monkeypatch):
+    value = _checkpoint_at_phase(tmp_path, monkeypatch, 'settled')
+    value['status'] = 'completed'
+    assert value['blocked_recovery']['attempts'][-1]['outcome'] == 'pending'
+    path = tmp_path / 'checkpoint.json'
+    raw = save(path, value)
+    unchanged(path, raw, value, allowed=False)
+
+
+def test_archived_exact_settlement_and_bad_archive(tmp_path, monkeypatch):
+    loop, backend, path = _campaign(tmp_path, monkeypatch, client=LiveClient(confidence=0.37))
+    loop.step()
+    value = json.loads(path.read_bytes())
+    assert value['two_stage_decision']['phase'] == 'settled'
+    value = _archive_outer_attempt(value, path, rows=value['blocked_recovery']['attempts'])
+    value['status'] = 'completed'
+    raw = save(path, value)
+    segment = next(path.parent.glob('checkpoint.json.blocked-recovery*/*'))
+    segment_raw = segment.read_bytes()
+    from jev_factorio.blocked_recovery_archive import VerifiedAttemptArchive
+    closed = []
+    original_close = VerifiedAttemptArchive.close
+
+    def close(index):
+        closed.append(1)
+        original_close(index)
+
+    monkeypatch.setattr(VerifiedAttemptArchive, 'close', close)
+    unchanged(path, raw, value, allowed=True)
+    assert len(closed) >= 4  # typed loader and supervisor each close their indexes
+    assert segment.read_bytes() == segment_raw
+    value['status'] = 'running'
+    running_raw = save(path, value)
+    count = len(closed)
+    unchanged(path, running_raw, value, allowed=False)
+    assert len(closed) >= count + 2
+    value['status'] = 'completed'
+    raw = save(path, value)
+    segment.write_bytes(segment_raw + b' ')
+    unchanged(path, raw, value, allowed=False)
+    segment.unlink()
+    unchanged(path, raw, value, allowed=False)
+
+
+def test_native_pending_and_reservations(tmp_path):
+    from jev_factorio.skills import Plan, Step
+    from jev_factorio.telemetry import make_attempt
+
+    path = tmp_path / 'checkpoint.json'
+    plan = Plan('retained-plan', 'rocket_launch', 'Retained action',
+                (Step('mine_iron', 'inventory', 'iron-ore', 1),))
+    memory = CampaignMemory('session', 'rocket_launch', status='completed',
+                            active_goal='rocket_launch', active_plan=asdict(plan), last_tick=1)
+    memory.pending = {'started_tick': 1, 'polls': 0, 'action': 'mine_iron', 'dispatch': 'ambiguous'}
+    memory.attempt = make_attempt(memory.session_id, memory.target, memory.active_plan, 0, memory.pending)
+    value = asdict(memory)
+    raw = save(path, value)
+    load_checkpoint_bytes(raw, 'session', 'rocket_launch', checkpoint_path=path)
+    unchanged(path, raw, value, allowed=False)
+    memory.pending = memory.attempt = memory.active_plan = None
+    memory.reservations = {'factory:factory_insert:recipe:copper-plate': {'copper-ore': 3}}
+    value = asdict(memory)
+    raw = save(path, value)
+    load_checkpoint_bytes(raw, 'session', 'rocket_launch', checkpoint_path=path)
+    unchanged(path, raw, value, allowed=False)
+
+
+def test_background_work(tmp_path):
+    from types import SimpleNamespace
+    from test_supervisor import background_checkpoint
+
+    path = tmp_path / 'checkpoint.json'
+    supervisor = SimpleNamespace(config=SimpleNamespace(session_id='session', checkpoint=path))
+    value = background_checkpoint(supervisor)
+    raw = save(path, value)
+    load_checkpoint_bytes(raw, 'session', 'rocket_launch', checkpoint_path=path)
+    value['status'] = 'completed'
+    raw = save(path, value)
+    unchanged(path, raw, value, allowed=False)
+
+
+def test_changed_during_validation_is_refused(tmp_path, monkeypatch):
+    import jev_factorio.native_owner_completion as gate
+
+    path = tmp_path / 'checkpoint.json'
+    value = asdict(CampaignMemory('session', 'rocket_launch', status='completed'))
+    raw = save(path, value)
+    original = gate.Supervisor.has_unresolved_work
+
+    def changed(checkpoint, checkpoint_path):
+        result = original(checkpoint, checkpoint_path)
+        checkpoint_path.write_bytes(b'changed')
+        return result
+
+    monkeypatch.setattr(gate.Supervisor, 'has_unresolved_work', changed)
+    with pytest.raises(CompletionRefused):
+        check(path, raw, value)
