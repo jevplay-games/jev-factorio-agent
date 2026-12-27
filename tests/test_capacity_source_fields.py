@@ -18,10 +18,11 @@ def assert_independent(report):
 
 
 @pytest.mark.parametrize('field', ['MemTotal', 'MemAvailable', 'SwapTotal', 'SwapFree'])
-@pytest.mark.parametrize('suffix', ['', '::'])
+@pytest.mark.parametrize('suffix', [' 1 kB', ':: 1 kB', ':1 kB', '::1 kB'])
 def test_each_known_memory_field_requires_one_colon(tmp_path, field, suffix):
     proc, cg, _ = fixture_tree(tmp_path)
-    (proc / 'meminfo').write_text(f'{field}{suffix} 1 kB\n')
+    valid_field = 'SwapFree' if field == 'MemAvailable' else 'MemAvailable'
+    (proc / 'meminfo').write_text(f'{field}{suffix}\n{valid_field}: 2 kB\n')
     assert compare_samples(sample(proc, cg), sample(proc, cg))['memory'] == {}
 
 
