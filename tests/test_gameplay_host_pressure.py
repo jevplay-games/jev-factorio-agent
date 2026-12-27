@@ -26,7 +26,7 @@ def unavailable(result):
 
 
 def test_partial_support_zeros_and_exact_total(tmp_path):
-    root = tree(tmp_path, 'MemTotal: 0 kB\nMemAvailable: 0 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\nsecret: ignored\n', ROW)
+    root = tree(tmp_path, 'MemTotal: 0 kB\nMemAvailable: 0 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\nsecret: ignored\n', '\n' + ROW + '  \n')
     result = host_pressure(root)
     assert result['available'] is True
     assert result['memory'] == {'MemTotal_kib': 0, 'MemAvailable_kib': 0, 'SwapTotal_kib': 0, 'SwapFree_kib': 0}
@@ -42,10 +42,11 @@ def test_no_pressure_or_swap_is_supported(tmp_path):
 
 
 @pytest.mark.parametrize('pressure', [
+    ROW + ROW.replace('some', 'ful'),
     '', '\n  \n', 'som avg10=0 avg60=0 avg300=0 total=0\n',
 ])
 @pytest.mark.parametrize('kind', ['cpu', 'memory', 'io'])
-def test_present_pressure_without_recognized_rows_is_unavailable(tmp_path, pressure, kind):
+def test_present_pressure_with_invalid_rows_is_unavailable(tmp_path, pressure, kind):
     tree(tmp_path, pressure=pressure)
     if kind != 'cpu':
         (tmp_path / 'pressure' / 'cpu').rename(tmp_path / 'pressure' / kind)
@@ -59,6 +60,9 @@ def test_present_pressure_without_recognized_rows_is_unavailable(tmp_path, press
     'MemTotal: -1 kB\nMemAvailable: 0 kB\n',
     'MemTotal: 100 kB extra\nMemAvailable: 30 kB\n',
     'MemTotal: 100 kB\nMemAvailable: 101 kB\n',
+    MEMORY + 'SwapTotal: 10 kB\nSwapFree 5 kB\n',
+    MEMORY + 'SwapTotal=10 kB\n',
+    MEMORY + 'MemAvailable 30 kB\n',
     MEMORY + 'SwapTotal: 1 kB\nSwapFree: 2 kB\n',
 ])
 def test_bad_memory_is_unavailable(tmp_path, memory):
@@ -66,6 +70,10 @@ def test_bad_memory_is_unavailable(tmp_path, memory):
 
 
 @pytest.mark.parametrize('pressure', [
+    ROW.replace('1.25', '1_0'),
+    ROW.replace('avg60=0', 'avg60=-1e-999'),
+    ROW.replace('avg300=100', 'avg300=１００'),
+    ROW.replace('100', '100.000000000000001'),
     ROW + ROW, 'some avg10=0 avg10=0 avg60=0 avg300=0 total=0\n',
     'some avg10=0 avg60=0 avg300=0\n',
     'some avg10=nan avg60=0 avg300=0 total=0\n',

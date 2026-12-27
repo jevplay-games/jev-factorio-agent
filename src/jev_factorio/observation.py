@@ -8,6 +8,7 @@ import time
 from collections import Counter
 from copy import deepcopy
 from contextlib import contextmanager
+from decimal import Decimal
 from pathlib import Path
 from .iteration_timing import measured, span, native_io, request_size
 
@@ -231,8 +232,10 @@ def host_pressure(root: Path = Path("/proc")) -> dict:
     try:
         memory = {}
         for line in (root / "meminfo").read_text().splitlines():
-            key, _, value = line.partition(":")
-            if key in {"MemAvailable", "MemTotal", "SwapTotal", "SwapFree"}:
+            if match := re.match(r"\s*(MemAvailable|MemTotal|SwapTotal|SwapFree)\b", line):
+                key, separator, value = line.partition(":")
+                if not separator or key != match.group(1):
+                    raise ValueError("Invalid memory counter name")
                 parts = value.split()
                 if (key + "_kib" in memory or len(parts) != 2 or parts[1] != "kB"
                         or not re.fullmatch(r"[0-9]+", parts[0])):
@@ -253,8 +256,10 @@ def host_pressure(root: Path = Path("/proc")) -> dict:
             rows = {}
             for line in content.splitlines():
                 parts = line.split()
-                if not parts or parts[0] not in {"some", "full"}:
+                if not parts:
                     continue
+                if parts[0] not in {"some", "full"}:
+                    raise ValueError("Unknown pressure row")
                 if parts[0] in rows:
                     raise ValueError("Duplicate pressure row")
                 values = {}
@@ -265,9 +270,14 @@ def host_pressure(root: Path = Path("/proc")) -> dict:
                     values[key] = value
                 if set(values) != {"avg10", "avg60", "avg300", "total"}:
                     raise ValueError("Incomplete pressure row")
-                row = {key: float(values[key]) for key in ("avg10", "avg60", "avg300")}
-                if any(not math.isfinite(value) or not 0 <= value <= 100 for value in row.values()):
-                    raise ValueError("Invalid pressure percentage")
+                row = {}
+                for key in ("avg10", "avg60", "avg300"):
+                    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", values[key]):
+                        raise ValueError("Invalid pressure percentage")
+                    percentage = Decimal(values[key])
+                    if not 0 <= percentage <= 100:
+                        raise ValueError("Pressure percentage out of range")
+                    row[key] = float(percentage)
                 if not re.fullmatch(r"[0-9]+", values["total"]):
                     raise ValueError("Invalid pressure total")
                 row["total"] = int(values["total"])
