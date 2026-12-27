@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import stat
 import time
@@ -83,9 +84,44 @@ def snapshot(roots: dict[str, Path], *, maximum_entries: int = 200000,
             "roots": rows, "cpu": cpu}
 
 
+def _validate_sample(sample: dict) -> None:
+    """Reject malformed evidence before comparing any roots."""
+    if not isinstance(sample, dict) or type(sample.get("schema")) is not int or sample["schema"] != 1:
+        raise ValueError("Unsupported or malformed snapshot schema")
+    at = sample.get("at")
+    try:
+        valid_time = type(at) in (int, float) and math.isfinite(at)
+    except OverflowError:
+        valid_time = False
+    roots = sample.get("roots")
+    if (not valid_time or type(sample.get("complete")) is not bool
+            or not isinstance(roots, dict) or not roots):
+        raise ValueError("Malformed snapshot")
+    for name, row in roots.items():
+        if (not isinstance(name, str) or not name or not isinstance(row, dict)
+                or not isinstance(row.get("path"), str) or not row["path"]
+                or type(row.get("complete")) is not bool):
+            raise ValueError("Malformed inventory root")
+        for field in ("device", "allocated_bytes", "logical_bytes", "entries",
+                      "errors", "cross_filesystem_skips"):
+            value = row.get(field)
+            if type(value) is not int or value < 0:
+                raise ValueError(f"Invalid root {field}")
+        if row["complete"] and row["errors"]:
+            raise ValueError("A scan with errors cannot be complete")
+    if sample["complete"] != all(row["complete"] for row in roots.values()):
+        raise ValueError("Snapshot completeness does not match roots")
+
+
 def growth(before: dict, after: dict) -> dict:
+    _validate_sample(before)
+    _validate_sample(after)
     elapsed = after["at"] - before["at"]
-    if elapsed <= 0 or set(before["roots"]) != set(after["roots"]):
+    try:
+        valid_elapsed = math.isfinite(elapsed) and elapsed > 0
+    except OverflowError:
+        valid_elapsed = False
+    if not valid_elapsed or set(before["roots"]) != set(after["roots"]):
         raise ValueError("Snapshots must have matching roots and increasing timestamps")
     rows = {}
     for name, row in after["roots"].items():
@@ -93,8 +129,14 @@ def growth(before: dict, after: dict) -> dict:
         comparable = (old["complete"] and row["complete"]
                       and old["path"] == row["path"] and old["device"] == row["device"])
         delta = row["allocated_bytes"] - old["allocated_bytes"] if comparable else None
+        try:
+            rate = delta / elapsed if delta is not None else None
+            if rate is not None and not math.isfinite(rate):
+                raise ValueError("Nonfinite growth rate")
+        except OverflowError as error:
+            raise ValueError("Nonfinite growth rate") from error
         rows[name] = {"comparable": comparable, "allocated_delta": delta,
-                      "bytes_per_second": delta / elapsed if delta is not None else None}
+                      "bytes_per_second": rate}
     return {"elapsed_seconds": elapsed, "roots": rows,
             "note": "Changes attribute measured roots, not the initiating application fault."}
 
