@@ -22,10 +22,13 @@ def with_load(native, **changes):
 @pytest.mark.parametrize('change', [
     lambda n: replace(n, epoch=replace(n.epoch, actor_index=True)),
     lambda n: replace(n, epoch=replace(n.epoch, tick=float(n.epoch.tick))),
+    lambda n: replace(n, epoch=replace(n.epoch, tick=memoryview(b'10000'))),
     lambda n: replace(n, actor_unit=float(n.actor_unit)),
     lambda n: replace(n, power=replace(n.power, generator_units=(12.0,))),
     lambda n: replace(n, power=replace(n.power, generator_units=(True,))),
+    lambda n: replace(n, power=replace(n.power, generator_units=(memoryview(b'12'),))),
     lambda n: with_load(n, units=(13.0,)),
+    lambda n: with_load(n, units=((unit for unit in (13,)),)),
     lambda n: with_load(n, drain_joules_per_tick=False),
     lambda n: with_source(n, target_unit=21.0),
     lambda n: with_source(n, remaining_ore=5000.0),

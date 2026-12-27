@@ -7,11 +7,16 @@ object nor a positive forecast is native action authority.
 """
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import fields
 
 from ..coal_economic_observation import NativeEconomics, SourceFacts
 from .coal_economic_proof import EconomicInput, Epoch, Load, Power, _hash, _integer, _text, digest
 from .coal_economics import evaluate
+
+
+def _shallow_fields(record: Epoch | Power | Load) -> dict[str, object]:
+    """Leave unchecked values untouched so the parsers can reject them."""
+    return {field.name: getattr(record, field.name) for field in fields(record)}
 
 
 def _validate_native_terms(native: NativeEconomics) -> None:
@@ -23,11 +28,11 @@ def _validate_native_terms(native: NativeEconomics) -> None:
             or any(type(load) is not Load or type(load.units) is not tuple
                    for load in power.existing_loads)):
         raise ValueError('Malformed native power groups')
-    Epoch.parse(asdict(native.epoch))
-    power_data = asdict(power)
+    Epoch.parse(_shallow_fields(native.epoch))
+    power_data = _shallow_fields(power)
     power_data['generator_units'] = list(power.generator_units)
     power_data['existing_loads'] = [
-        {**asdict(load), 'units': list(load.units)} for load in power.existing_loads
+        {**_shallow_fields(load), 'units': list(load.units)} for load in power.existing_loads
     ]
     Power.parse(power_data)
     if type(native.sources) is not tuple or not 2 <= len(native.sources) <= 4:
