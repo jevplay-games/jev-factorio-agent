@@ -29,7 +29,10 @@ PREPARATION_ACTIONS = {'factory_gather', 'factory_insert', 'factory_extract', 'f
 
 
 def _finite(value: object) -> bool:
-    return type(value) in {int, float} and math.isfinite(value)
+    try:
+        return type(value) in {int, float} and math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _admissible(plan: Plan | None, snapshot: GameSnapshot, ledger: SupplyLedger) -> bool:
@@ -48,8 +51,12 @@ def _lead_ticks(snapshot: GameSnapshot, machine: dict) -> int | None:
             or not isinstance(target, dict)
             or not all(_finite(v) for v in (*origin, target.get('x'), target.get('y')))):
         return None
-    distance = abs(origin[0] - target['x']) + abs(origin[1] - target['y'])
-    return math.ceil(SERVICE_TICKS + distance * TRAVEL_TICKS_PER_TILE)
+    try:
+        distance = abs(origin[0] - target['x']) + abs(origin[1] - target['y'])
+        ticks = SERVICE_TICKS + distance * TRAVEL_TICKS_PER_TILE
+        return math.ceil(ticks) if _finite(ticks) else None
+    except OverflowError:
+        return None
 
 
 def producer_resupply(planner: ReadyWorkPlanner, primary: Plan) -> Plan | None:
@@ -81,7 +88,10 @@ def producer_resupply(planner: ReadyWorkPlanner, primary: Plan) -> Plan | None:
                 or not prototype.get('categories', {}).get(recipe['category'])
                 or type(machine.get('crafting')) is not bool):
             continue
-        energy, fuel = machine.get('energy'), machine.get('fuel', {}).get('coal')
+        fuel_map = machine.get('fuel', {})
+        if not isinstance(fuel_map, dict):
+            continue
+        energy, fuel = machine.get('energy'), fuel_map.get('coal')
         if not ((prototype.get('electric') is True and _finite(energy) and energy > 0)
                 or (prototype.get('burner') is True and _finite(fuel) and fuel >= 5)):
             continue
@@ -90,18 +100,26 @@ def producer_resupply(planner: ReadyWorkPlanner, primary: Plan) -> Plan | None:
         if wanted <= 0:
             continue
         inputs = machine.get('input', {})
+        if (not isinstance(inputs, dict)
+                or not all(_finite(inputs.get(i['name'], 0)) and inputs.get(i['name'], 0) >= 0
+                           for i in recipe['ingredients'])):
+            continue
         batches = min(OPERATING_BATCHES, math.ceil(wanted / product['amount']))
         running = int(machine['crafting'])
         speed = prototype.get('speed')
         batch_ticks = recipe['energy'] * 60 / speed if _finite(speed) and speed > 0 else None
+        if not _finite(batch_ticks):
+            batch_ticks = None
         lead = _lead_ticks(planner.snapshot, machine)
         for ingredient in recipe['ingredients']:
             item, each = ingredient['name'], ingredient['amount']
             buffered = inputs.get(item, 0)
-            stock = min(planner.snapshot.inventory.get(item, 0), planner.ledger.carried.get(item, 0))
+            inventory = planner.snapshot.inventory.get(item, 0)
+            carried = planner.ledger.carried.get(item, 0)
             stack = planner.catalog.stack_sizes.get(item, 200)
-            if not all(_finite(v) and v >= 0 for v in (buffered, stock, stack)):
+            if not all(_finite(v) and v >= 0 for v in (buffered, inventory, carried, stack)):
                 continue
+            stock = min(inventory, carried)
             missing = max(0, math.ceil(each * batches - buffered - each * running))
             count = math.floor(min(200, missing, stock, max(0, stack - buffered)))
             if count <= 0:
@@ -110,6 +128,8 @@ def producer_resupply(planner: ReadyWorkPlanner, primary: Plan) -> Plan | None:
                         and all(inputs.get(i['name'], 0) + (count if i['name'] == item else 0) >= i['amount']
                                 for i in recipe['ingredients']))
             coverage = (buffered / each + running) * batch_ticks if batch_ticks is not None else None
+            if not _finite(coverage):
+                coverage = None
             due = (coverage is not None and lead is not None and coverage <= lead + SAFETY_TICKS)
             if not unblocks and (not due or count < min(MIN_REFILL, math.ceil(each * batches))):
                 continue
@@ -230,8 +250,11 @@ def productive_work(planner: ReadyWorkPlanner, primary: Plan | None) -> Plan | N
             or getattr(planner, '_economic_acquiring', False)):
         return primary
     boiler = planner.entities.get('utility:boiler')
-    if boiler and boiler.get('fuel', {}).get('coal', 0) < 5:
-        return primary
+    if boiler:
+        fuel_map = boiler.get('fuel', {}) if isinstance(boiler, dict) else None
+        fuel = fuel_map.get('coal', 0) if isinstance(fuel_map, dict) else None
+        if not _finite(fuel) or fuel < 5:
+            return primary
     step = primary.steps[0]
     if step.action != 'factory_gather' and not (
             step.action == 'factory_wait' and step.effect in {'machine_output', 'research_progress'}):
