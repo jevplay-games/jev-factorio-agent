@@ -54,13 +54,14 @@ def commit(loop, plan, snapshot):
     state['stage'] = marker['stage']
 
 
-def fresh_unpaid_allowed(loop, plan, step, snapshot):
+def fresh_unpaid_allowed(loop, plan, step, snapshot, *, before_transfer_rpc=False):
     """Requalify only new, unspent intent, against the exact selected action."""
     state = loop.memory.capital_investment
-    if not state or not state.get('unpaid') or not capital.matches(plan, state):
+    cleared = before_transfer_rpc and (loop.memory.attempt or {}).get('cleared_capital_unpaid')
+    if not state or not (state.get('unpaid') or cleared) or not capital.matches(plan, state):
         return True
     # Ambiguous work owns its reconciliation, even for a provisional intent.
-    if _unresolved_work(loop.memory, snapshot):
+    if _unresolved_work(loop.memory, snapshot, before_transfer_rpc=before_transfer_rpc):
         return None
     if not snapshot.factory.get('research'):
         return False
@@ -205,11 +206,12 @@ def abandon(loop, reason):
     loop.memory.capital_investment = None
 
 
-def _unresolved_work(memory, snapshot=None):
+def _unresolved_work(memory, snapshot=None, *, before_transfer_rpc=False):
     """Keep every durable action/receipt owner intact until reconciliation."""
-    if any(getattr(memory, name, None) is not None for name in (
-            'pending', 'attempt', 'background_job', 'background_attempt',
-            'background_step', 'transfer_recovery')):
+    owners = ('background_job', 'background_attempt', 'background_step', 'transfer_recovery')
+    if not before_transfer_rpc:
+        owners += ('pending', 'attempt')
+    if any(getattr(memory, name, None) is not None for name in owners):
         return True
     return bool(snapshot is not None and snapshot.factory.get('crafting_queue', 0))
 

@@ -373,7 +373,9 @@ def test_capital_buffer_planner_receipt_survives_clock_and_layout_change():
     assert not _same_planned_step(first, selected())
 
 @pytest.mark.parametrize('already_paid', [False, True])
-def test_costed_connection_rejection_restores_only_its_own_marker(tmp_path, monkeypatch, already_paid):
+@pytest.mark.parametrize('absent', [False, True])
+def test_costed_connection_rejection_restores_only_its_own_marker(
+        tmp_path, monkeypatch, already_paid, absent):
     from jev_factorio.backends.errors import ConnectionPreflightRejected
     from jev_factorio.planning import capital
     from jev_factorio.capital_controller import commit
@@ -383,7 +385,8 @@ def test_costed_connection_rejection_restores_only_its_own_marker(tmp_path, monk
     seed = make_loop(ChangingBackend(data, state))
     commit(seed, offer(data, state), state)
     investment = deepcopy(seed.memory.capital_investment)
-    loop, backend, plan = controller(tmp_path, ConnectionPreflightRejected('missing_fluid_port'))
+    error = TimeoutError() if absent else ConnectionPreflightRejected('missing_fluid_port')
+    loop, backend, plan = controller(tmp_path, error)
     investment['started_tick'] = loop.memory.last_tick
     investment['deadline_tick'] = loop.memory.last_tick + 7200
     investment['unpaid'] = not already_paid
@@ -393,6 +396,10 @@ def test_costed_connection_rejection_restores_only_its_own_marker(tmp_path, monk
         return True
     monkeypatch.setattr(loop, '_investment_step_allowed', attach)
     loop.step()
+    if absent:
+        snapshot = backend.observe()
+        snapshot.factory['force_entity_counts']['pipe'] = 0
+        assert loop._verify_pending(snapshot)['action'] == 'reconcile'
     assert backend.calls == 1
     assert loop.memory.capital_investment['unpaid'] is (not already_paid)
     from jev_factorio.memory import CampaignMemory
@@ -477,3 +484,118 @@ def test_buffer_capital_dispatch_keeps_selected_receipt(tmp_path):
     loop.step()
     assert backend.calls[0][0] == 'factory_buffer_build'
     assert backend.calls[0][1]['receipt'] == 'buffer:1000:73:chest'
+
+
+def test_absent_placement_rechecks_demand_after_restart(tmp_path):
+    from test_capital_investments import MACHINE
+    data, state = scenario()
+    state.inventory[MACHINE] = 1
+    state.factory['force_entity_counts'] = {MACHINE: 0}
+    backend = Backend(data, state)
+    backend.lose_place_ack, backend.place_effect = True, False
+    path = tmp_path / 'campaign.json'
+    loop = make_loop(backend, path, primary=lambda s: wait(data, s))
+    loop.step()
+    assert backend.calls[0][0] == 'factory_place'
+    assert state.inventory[MACHINE] == 1
+    resumed = make_loop(backend, path, resume=True, primary=lambda s: wait(data, s))
+    assert resumed.step()['action'] == 'reconcile'
+    remove_research(state)
+    restarted = make_loop(backend, path, resume=True, primary=lambda s: wait(data, s))
+    restarted.step()
+    assert len(backend.calls) == 1
+    assert restarted.memory.capital_investment is None
+
+
+def furnace_backend():
+    from test_factory import machine
+    data, state = scenario()
+    state.world_kind = 'fle'
+    state.inventory.update({'iron-plate': 0, 'iron-ore': 100})
+    state.factory['entities']['recipe:iron-plate'] = machine(
+        'stone-furnace', unit_number=73, fuel={'coal': 10}, recipe='iron-plate')
+    return Backend(data, state)
+
+
+@pytest.mark.parametrize('quantity,already_paid', [(0, False), (1, False), (0, True), (None, False)])
+def test_reconciled_insert_rechecks_only_unspent_kit(tmp_path, monkeypatch, quantity, already_paid):
+    from test_capital_investments import offer
+    from jev_factorio import capital_controller, transfer_recovery
+
+    backend = furnace_backend()
+    data, state = backend.data, backend.state
+
+    def interrupted(action, parameters):
+        backend.calls.append((action, parameters))
+        if quantity is not None:
+            state.inventory['iron-ore'] -= quantity
+            state.factory['receipts'][parameters['receipt']] = dict(
+                parameters, quantity=quantity, extracting=False, unit_number=73, tick=state.tick)
+        raise TimeoutError()
+
+    backend.execute = interrupted
+    path = tmp_path / 'campaign.json'
+    loop = make_loop(backend, path, primary=lambda s: wait(data, s))
+    if already_paid:
+        capital_controller.commit(loop, offer(data, state), state)
+        loop.memory.capital_investment['unpaid'] = False
+    loop.step()
+    assert backend.calls[0][0] == 'factory_insert'
+    assert loop.memory.pending['dispatch'] == 'ambiguous'
+    if quantity is None:
+        loop.memory.transfer_recovery = {}
+        monkeypatch.setattr(transfer_recovery, 'check_recovery', lambda memory, snapshot: {})
+    assert loop.step()['action'] == 'reconcile'
+    remove_research(state)
+    resumed = make_loop(backend, path, resume=True, primary=lambda s: wait(data, s))
+    resumed.step()
+    if already_paid or quantity:
+        assert resumed.memory.capital_investment['unpaid'] is False
+        assert len(backend.calls) == 2
+    else:
+        assert len(backend.calls) == 1
+        assert resumed.memory.capital_investment is None
+
+
+@pytest.mark.parametrize('change', ['none', 'research_ended', 'low_workload', 'queued'])
+def test_interrupted_approach_rechecks_first_insert_before_rpc(tmp_path, change):
+    from jev_factorio.telemetry import phase
+
+    class ProcessStop(BaseException):
+        pass
+
+    def approach(action, parameters, trace):
+        with phase('approach', trace):
+            pass
+        # Capture the prepared checkpoint before exception handling records a failure.
+        interrupted_path.write_bytes(path.read_bytes())
+        raise ProcessStop()
+
+    backend = furnace_backend()
+    backend.execute_traced = approach
+    interrupted_path = tmp_path / 'interrupted.json'
+    path = tmp_path / 'campaign.json'
+    loop = make_loop(backend, path, primary=lambda s: wait(backend.data, s))
+    with pytest.raises(ProcessStop):
+        loop.step()
+    del backend.execute_traced
+    if change == 'research_ended':
+        remove_research(backend.state)
+    elif change == 'low_workload':
+        backend.state.factory['research_progress'] = 0.90
+    elif change == 'queued':
+        backend.state.factory['crafting_queue'] = 1
+    resumed = make_loop(backend, interrupted_path, resume=True, primary=lambda s: wait(backend.data, s))
+    resumed.step()
+    if change == 'queued':
+        assert backend.calls == []
+        assert resumed.memory.pending['dispatch'] == 'prepared'
+        backend.state.factory['crafting_queue'] = 0
+        resumed.step()
+    assert resumed.memory.pending is None
+    if change in {'research_ended', 'low_workload'}:
+        assert backend.calls == []
+        assert resumed.memory.capital_investment is None
+    else:
+        assert [action for action, _ in backend.calls] == ['factory_insert']
+        assert resumed.memory.capital_investment['unpaid'] is False
