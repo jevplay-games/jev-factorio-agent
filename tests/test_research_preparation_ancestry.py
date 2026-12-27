@@ -30,7 +30,7 @@ def prepare(snapshot, catalog):
     return service_visit(planner, prepare_research_batch(planner, wait))
 
 
-def test_native_preparation_retains_science_ancestry_without_changing_paid_steps():
+def measured_lead_case():
     snapshot, catalog, data = case()
     # The recording predates unknown-lead deadline handling. Supply a synthetic
     # verified lead so this still tests the same paid visit with known slack.
@@ -40,6 +40,11 @@ def test_native_preparation_retains_science_ancestry_without_changing_paid_steps
         'lead_ticks': 120, 'observed_tick': snapshot.tick,
         'basis': 'demand_to_verified_lab_receipt'}}
     data['recorded_plan']['materials']['service_visit']['research_deadline_tick'] -= 120
+    return snapshot, catalog, data
+
+
+def test_native_preparation_retains_science_ancestry_without_changing_paid_steps():
+    snapshot, catalog, data = measured_lead_case()
     inventory = deepcopy(snapshot.inventory)
     plan = prepare(snapshot, catalog)
     recorded = Plan.from_dict(data['recorded_plan'])
@@ -86,8 +91,11 @@ def test_unknown_lead_keeps_ancestry_and_first_paid_step_without_optional_servic
 
 
 def test_missing_parent_still_cannot_claim_paid_service_start_evidence():
-    snapshot, catalog, data = case()
+    snapshot, catalog, _ = measured_lead_case()
     plan = prepare(snapshot, catalog)
+    support = scheduling_context(snapshot, catalog, [plan], 'rocket_launch')
+    assert support['candidate_evidence'][plan.id]['paid_service_input_start_evidence'] is not None
+
     materials = deepcopy(plan.materials)
     materials['recipe_input_transfer']['planner_item_path'].pop(0)
     wrong = replace(plan, materials=materials)
