@@ -32,6 +32,12 @@ def check_completion(checkpoint_path: Path, decision_bytes: bytes,
         # Even a terminal disposition can precede provider acknowledgment.
         if memory.async_decision is not None:
             raise CompletionRefused("Async decision still requires reconciliation")
+        if any(getattr(memory, field, None) is not None for field in
+               ("coal_funding", "solid_funding", "capital_investment")):
+            raise CompletionRefused("Project funding or investment remains live")
+        if any(project['status'] != 'qualified' for project in
+               getattr(memory, 'successor_projects', {}).values()):
+            raise CompletionRefused("Successor project remains unresolved")
         if Supervisor.has_unresolved_work(checkpoint, path):
             raise CompletionRefused("Checkpoint has unresolved work")
         if path.read_bytes() != decision_bytes:

@@ -195,3 +195,79 @@ def test_changed_during_validation_is_refused(tmp_path, monkeypatch):
     monkeypatch.setattr(gate.Supervisor, 'has_unresolved_work', changed)
     with pytest.raises(CompletionRefused):
         check(path, raw, value)
+
+
+@pytest.mark.parametrize('kind', ['coal', 'solid'])
+def test_funding_hold_between_verified_actions_and_release(tmp_path, kind):
+    if kind == 'coal':
+        from test_coal_kit_funding import Backend, controller
+        backend = Backend()
+        loop = controller(backend, tmp_path)
+    else:
+        from test_solid_kit_acquisition import kit_loop
+        loop, backend = kit_loop(tmp_path)
+    result = loop.step()
+    assert result['verified'], result
+    assert getattr(loop.memory, kind + '_funding') is not None
+    assert loop.memory.active_plan is None and loop.memory.pending is None
+    path = backend.checkpoint
+    value = json.loads(path.read_bytes())
+    assert not value['reservations']
+    value['status'] = 'completed'
+    raw = save(path, value)
+    load_checkpoint_bytes(raw, value['session_id'], value['target'], checkpoint_path=path)
+    unchanged(path, raw, value, allowed=False)
+
+    for _ in range(30):
+        result = loop.step()
+        assert result['verified'], result
+        loop._observe()
+        if getattr(loop.memory, kind + '_funding') is None:
+            break
+    assert getattr(loop.memory, kind + '_funding') is None
+    loop.memory.save(path)
+    value = json.loads(path.read_bytes())
+    value['status'] = 'completed'
+    raw = save(path, value)
+    unchanged(path, raw, value, allowed=True)
+
+
+def test_capital_hold_and_release(tmp_path):
+    from test_capital_investments import Backend, scenario, make_loop, offer
+
+    data, state = scenario()
+    backend = Backend(data, state)
+    path = tmp_path / 'capital.json'
+    loop = make_loop(backend, path, primary=lambda s: offer(data, s))
+    for _ in range(5):
+        result = loop.step()
+        assert result['verified'], result
+        backend.advance()
+    assert loop.memory.capital_investment is not None
+    value = json.loads(path.read_bytes())
+    assert value['active_plan'] is None and value['pending'] is None and not value['reservations']
+    value['status'] = 'completed'
+    raw = save(path, value)
+    load_checkpoint_bytes(raw, value['session_id'], value['target'], checkpoint_path=path)
+    unchanged(path, raw, value, allowed=False)
+    backend.advance(produce=True)
+    loop._observe()
+    assert loop.memory.capital_investment is None
+    loop.memory.save(path)
+    value = json.loads(path.read_bytes())
+    value['status'] = 'completed'
+    raw = save(path, value)
+    unchanged(path, raw, value, allowed=True)
+
+
+@pytest.mark.parametrize('status', ['active', 'paused', 'qualified'])
+def test_successor_project_holds_and_qualified_receipts(tmp_path, status):
+    from test_acceptance_regression_gates import successor_boundary, GROWTH
+
+    value, _ = successor_boundary()
+    value['status'] = 'completed'
+    value['successor_projects'][GROWTH]['status'] = status
+    path = tmp_path / 'successor.json'
+    raw = save(path, value)
+    load_checkpoint_bytes(raw, value['session_id'], value['target'], checkpoint_path=path)
+    unchanged(path, raw, value, allowed=status == 'qualified')

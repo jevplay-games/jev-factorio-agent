@@ -26,7 +26,9 @@ before and after validation but cannot prevent changes by an uncooperative
 writer. It authenticates archive evidence relative to the real checkpoint path
 and refuses unfinished inner or outer work. Reconciliation must clear any
 retained `async_decision` pointer before completion, even if the recorded
-disposition is terminal. The preflight does not authorize a child, a
+disposition is terminal. Coal and solid funding and capital investments must
+be released or reconciled, and successor projects must be qualified;
+qualified project receipts may remain. The preflight does not authorize a child, a
 retry, or a state change.
 
 The private wrapper and its generator are absent here. This is a handoff, not an
