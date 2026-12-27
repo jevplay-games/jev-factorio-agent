@@ -255,7 +255,9 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                         raise ValueError('Unsupported attribution schema')
                     else:
                         samples['observation_process_cpu'].append(nonnegative(profile['process_cpu_ns']))
-                        if profile.get('partition_complete') is True:
+                        if type(profile.get('partition_complete')) is not bool:
+                            raise ValueError('Invalid partition completeness')
+                        if profile['partition_complete']:
                             for key, total_key, label in (
                                     ('wall_partition_ns', 'total_ns', 'observation_exclusive_wall:'),
                                     ('process_cpu_partition_ns', 'process_cpu_ns', 'observation_exclusive_cpu:')):
@@ -266,8 +268,16 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                                     raise ValueError('Partition does not reconcile')
                                 for name, value in parts.items():
                                     samples[label + name].append(value)
+                            if ('unattributed_wall_ns' in profile
+                                    and nonnegative(profile['unattributed_wall_ns'])
+                                    != profile['wall_partition_ns']['unattributed']):
+                                raise ValueError('Wall residual does not match partition')
                             partitions_seen += 1
                         else:
+                            if any(profile.get(key) is not None for key in (
+                                    'wall_partition_ns', 'process_cpu_partition_ns',
+                                    'unattributed_wall_ns')):
+                                raise ValueError('Incomplete partition contains measurements')
                             incomplete += 1
                     for group in ('calls', 'subcalls'):
                         table = profile.get(group, {})
