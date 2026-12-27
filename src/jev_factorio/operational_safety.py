@@ -34,6 +34,49 @@ class StoragePressure(OSError):
         super().__init__(errno.ENOSPC, "Storage admission reserve unavailable")
 
 
+def _directory_sync(path: Path) -> None:
+    if os.name != "posix":
+        return
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    failed = False
+    try:
+        with span("operational_directory_sync"):
+            os.fsync(descriptor)
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        try:
+            os.close(descriptor)
+        except BaseException:
+            if not failed:
+                raise
+
+
+@contextmanager
+def _descriptor_stream(fd: int, identity: tuple):
+    try:
+        stream = os.fdopen(fd, "wb")
+    except BaseException:
+        try:
+            info = os.fstat(fd)
+            if (info.st_dev, info.st_ino) == identity:
+                os.close(fd)
+        except BaseException:
+            pass
+        raise
+    try:
+        yield stream
+    except BaseException:
+        try:
+            stream.close()
+        except BaseException:
+            pass
+        raise
+    else:
+        stream.close()
+
+
 @measured("operational_state")
 def atomic_json(path: Path, value: dict) -> None:
     """Write private JSON with file and directory durability; never follow a leaf link."""
@@ -54,18 +97,23 @@ def atomic_json(path: Path, value: dict) -> None:
         directory.mkdir(mode=0o700, exist_ok=True)
         if directory.is_symlink():
             raise SafetyStateError("Safety directory must not be a symlink")
-        if os.name == "posix":
-            handle = os.open(directory.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                with span("operational_directory_sync"):
-                    os.fsync(handle)
-            finally:
-                os.close(handle)
+        _directory_sync(directory.parent)
     with span("operational_encode"):
         payload = json.dumps(value, sort_keys=True, allow_nan=False).encode()
     fd, temporary = tempfile.mkstemp(prefix=".safety-", dir=path.parent)
+    identity = None
+    failed = False
     try:
-        with os.fdopen(fd, "wb") as stream:
+        try:
+            info = os.fstat(fd)
+            identity = (info.st_dev, info.st_ino)
+        except BaseException:
+            try:
+                os.close(fd)
+            except BaseException:
+                pass
+            raise
+        with _descriptor_stream(fd, identity) as stream:
             with span("operational_write"):
                 stream.write(payload)
                 stream.flush()
@@ -74,16 +122,19 @@ def atomic_json(path: Path, value: dict) -> None:
         with span("operational_replace"):
             os.replace(temporary, path)
         temporary = None
-        if os.name == "posix":
-            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                with span("operational_directory_sync"):
-                    os.fsync(directory)
-            finally:
-                os.close(directory)
+        _directory_sync(path.parent)
+    except BaseException:
+        failed = True
+        raise
     finally:
         if temporary is not None:
-            os.unlink(temporary)
+            try:
+                info = os.stat(temporary, follow_symlinks=False)
+                if identity is not None and (info.st_dev, info.st_ino) == identity:
+                    os.unlink(temporary)
+            except BaseException:
+                if not failed:
+                    raise
 
 
 def _unique_json_object(pairs):
