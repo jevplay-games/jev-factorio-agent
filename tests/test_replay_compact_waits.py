@@ -86,6 +86,24 @@ def test_invalid_delta_stops_with_sanitized_line_error(tmp_path, case):
     assert len(report.decisions) == expected_line - 1
 
 
+@pytest.mark.parametrize("mode", ["auto", "legacy"])
+@pytest.mark.parametrize("value", [None, [], "secret-token", 42, False])
+def test_non_object_patch_stops_with_sanitized_line_error(tmp_path, mode, value):
+    lines = encode([row(1), row(2)])
+    item = json.loads(lines[1])
+    item[codec.MARKER]["patch"] = {"k": "v", "v": value}
+    lines[1] = codec.canonical(item) + b"\n"
+
+    report = replay_log(write(tmp_path, "non-object", lines), format=mode)
+
+    assert report.status == "invalid"
+    finding = next(f for f in report.findings if f.code == "invalid_wait_record")
+    assert finding.line == 2
+    assert "secret-token" not in finding.message
+    assert len(report.decisions) == 1
+    assert report.decisions[0]["record_locator"] == {"line": 1}
+
+
 def test_reconstructed_stream_limit_is_separate_from_raw_limit(tmp_path):
     rows = [row(1), row(2), row(3)]
     lines = encode(rows)

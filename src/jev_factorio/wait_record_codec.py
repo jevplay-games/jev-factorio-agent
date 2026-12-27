@@ -501,6 +501,8 @@ class Decoder:
             raise ValueError("Wait-record anchor or scope mismatch")
         _measure_patch(item["patch"], self.anchor, self.anchor, [0, 0])
         row = _apply(item["patch"], self.anchor, self.anchor)
+        if type(row) is not dict:
+            raise ValueError("Reconstructed wait record must be an object")
         scope = _scope(self.channel, row)
         if (scope is None or canonical(scope) != canonical(self.scope)
                 or item["scope_sha256"] != digest(scope)
