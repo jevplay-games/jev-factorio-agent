@@ -43,7 +43,7 @@ def test_controller_checkpoint_phases_are_bounded_and_read_only(tmp_path, monkey
         'two_stage': {'phase': phase, 'outcome': 'selected' if phase == 'settled' else None},
         'async_pointer_present': False,
     }
-    assert report['assessment'] == ('no_pending_action' if phase == 'settled' else 'model_work_present')
+    assert report['assessment'] == 'model_work_present'
     assert report['replay_authorized'] is False
     record = json.loads(path.read_text())['two_stage_decision']
     for field in ('prepared', 'assessment', 'choice_request', 'choice', 'provider', 'binding'):
@@ -114,3 +114,73 @@ def test_stale_snapshot_remains_primary_with_model_work(tmp_path, monkeypatch):
     assert report['model_obligations']['two_stage']['phase'] == 'choice_pending'
     assert report['replay_authorized'] is False
     assert (path.read_bytes(), snap_path.read_bytes()) == before
+
+
+def test_selected_attempt_finalized_at_plan_commit(tmp_path, monkeypatch):
+    from test_supervisor_two_stage_obligations498 import _campaign
+    loop, backend, path = _campaign(tmp_path, monkeypatch)
+    from dataclasses import replace
+    candidates = loop._work_candidates
+    loop._work_candidates = lambda snapshot: (
+        [replace(plan, goal=loop.memory.active_goal) for plan in candidates(snapshot)[0]], '')
+    save = loop._save
+
+    class Committed(BaseException):
+        pass
+
+    def capture_commit():
+        save()
+        record = loop.memory.two_stage_decision
+        attempts = (loop.memory.blocked_recovery or {}).get('attempts', [])
+        if record and record['phase'] == 'settled' and attempts[-1]['outcome'] == 'selected':
+            raise Committed()
+
+    monkeypatch.setattr(loop, '_save', capture_commit)
+    with pytest.raises(Committed):
+        loop.step()
+    from jev_factorio.memory import load_checkpoint
+    load_checkpoint(path, backend.session_id, 'rocket_launch')
+    result = subprocess.run(
+        [sys.executable, '-m', 'jev_factorio.diagnostics', str(path),
+         '--session-id', backend.session_id, '--target', 'rocket_launch'],
+        capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report['model_obligations']['two_stage'] == {'phase': 'settled', 'outcome': 'selected'}
+    assert report['assessment'] == 'no_pending_action'
+
+
+@pytest.mark.parametrize('variant,expected', [
+    ('terminal', 'no_pending_action'),
+    ('pending', 'model_work_present'),
+    ('mismatched', 'model_work_present'),
+    ('legacy_pending', 'model_work_present'),
+])
+def test_verified_archived_outer_attempts(tmp_path, monkeypatch, variant, expected):
+    from test_supervisor_two_stage_obligations498 import (
+        _campaign, _archive_outer_attempt, _rewrite_archived_attempt, LiveClient,
+    )
+    loop, backend, path = _campaign(tmp_path, monkeypatch, client=LiveClient(confidence=0.37))
+    loop.step()
+    value = json.loads(path.read_text())
+    if variant == 'legacy_pending':
+        value['two_stage_decision'] = None
+        archived = _archive_outer_attempt(
+            value, path, rows=value['blocked_recovery']['attempts'][:1], drop_outcome=True)
+    else:
+        archived = _archive_outer_attempt(value, path, rows=value['blocked_recovery']['attempts'])
+        if variant == 'pending':
+            _rewrite_archived_attempt(archived, path, lambda row: row.update(outcome='pending'))
+        elif variant == 'mismatched':
+            _rewrite_archived_attempt(archived, path, lambda row: row.update(outcome='failed'))
+    path.write_text(json.dumps(archived))
+    before = {p: p.read_bytes() for p in tmp_path.rglob('*') if p.is_file()}
+    result = subprocess.run(
+        [sys.executable, '-m', 'jev_factorio.diagnostics', str(path),
+         '--session-id', backend.session_id, '--target', 'rocket_launch'],
+        capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report['assessment'] == expected
+    assert report['replay_authorized'] is False
+    assert {p: p.read_bytes() for p in tmp_path.rglob('*') if p.is_file()} == before

@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 from copy import deepcopy
+from dataclasses import asdict
 from pathlib import Path
 
 from .evaluation import read_records
@@ -25,7 +26,8 @@ def captured_snapshot(data: dict) -> GameSnapshot:
     return GameSnapshot(**data)
 
 
-def reconciliation_report(memory: CampaignMemory, snapshot: GameSnapshot | None = None) -> dict:
+def reconciliation_report(memory: CampaignMemory, snapshot: GameSnapshot | None = None,
+                          checkpoint_path: Path | None = None) -> dict:
     decision = getattr(memory, "two_stage_decision", None)
     pointer = getattr(memory, "async_decision", None)
     if decision is not None:
@@ -56,9 +58,11 @@ def reconciliation_report(memory: CampaignMemory, snapshot: GameSnapshot | None 
             report[key] = deepcopy(getattr(memory, key))
     if getattr(memory, "background_job", None) is not None and memory.pending is None:
         report["assessment"] = "background_observation_required"
-    elif memory.pending is None and (pointer is not None or
-                                     decision is not None and decision["phase"] != "settled"):
-        report["assessment"] = "model_work_present"
+    elif memory.pending is None:
+        from .supervisor import Supervisor
+        if pointer is not None or Supervisor._two_stage_decision_is_unresolved(
+                asdict(memory), checkpoint_path):
+            report["assessment"] = "model_work_present"
     if snapshot is None:
         return report
     snapshot = captured_snapshot(snapshot.for_jev())
@@ -129,7 +133,7 @@ def cli() -> None:
             if records[-1]["session_id"] != memory.session_id or records[-1]["target"] != memory.target:
                 raise ValueError("Captured log identity mismatch")
             snapshot = captured_snapshot(records[-1]["after_state"])
-        print(json.dumps(reconciliation_report(memory, snapshot), indent=2, allow_nan=False))
+        print(json.dumps(reconciliation_report(memory, snapshot, args.checkpoint), indent=2, allow_nan=False))
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         parser.exit(2, "Invalid or incompatible captured evidence; no files or game state were changed.\n")
 

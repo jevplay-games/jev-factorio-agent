@@ -62,9 +62,12 @@ The report omits request bodies, answers, bindings and provider details.
 `async_pointer_present` indicates only that the checkpoint retains an async
 archive pointer. It does not establish remote delivery or settlement, even if
 the pointer itself has a disposition. With no native pending action or
-background job, an unsettled two-stage phase or an async pointer produces
-`model_work_present`; otherwise existing native, background and stale capture
-assessments take precedence. `no_pending_action` describes the absence of a
+background job, an unresolved outer selection attempt, an unsettled two-stage
+phase or an async pointer produces `model_work_present`. A settled decision is
+not finalized until its matching outer attempt has a compatible terminal outcome;
+the report checks current and verified archived attempts, including legacy pending
+attempts. If an archive cannot be verified, it treats the selection as unresolved.
+Existing native, background and stale capture assessments take precedence. `no_pending_action` describes the absence of a
 pending native action and does not establish that the whole campaign is complete.
 The report is read-only and never authorizes replay, retry, clearing or recovery.
 
