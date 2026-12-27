@@ -91,3 +91,77 @@ def test_unique_overflow_does_not_disqualify_sampled_unit():
     history.observe(state, data)
     assert expansion_ready(state, data, ROLE)
     assert len(history.rows) <= MAX_PRODUCERS
+
+
+def test_revalidation_invalidates_both_tracked_roles_with_changed_identity():
+    data, state = fixture()
+    other = 'recipe:other'
+    state.factory['entities'][other] = deepcopy(state.factory['entities'][ROLE])
+    state.factory['entities'][other]['unit_number'] = 99
+    history = warm(data, state)
+    for i in range(3, 6):
+        state.factory['entities'][other]['products_finished'] = 100 + i
+        observe(history, state, data, i)
+    assert capacity_evidence(state, data, ROLE)
+    assert capacity_evidence(state, data, other)
+    state.factory['entities'][other]['unit_number'] = state.factory['entities'][ROLE]['unit_number']
+    assert capacity_evidence(state, data, ROLE) is None
+    state.factory['entities'][other]['unit_number'] = 99
+    assert capacity_evidence(state, data, other) is None
+    assert ROLE not in history.rows and other not in history.rows
+    history.observe(state, data)
+    assert capacity_evidence(state, data, other) is None
+    for i in range(6, 8):
+        state.factory['entities'][other]['products_finished'] = 100 + i
+        observe(history, state, data, i)
+    assert capacity_evidence(state, data, ROLE)
+    assert capacity_evidence(state, data, other)
+
+
+@pytest.mark.parametrize('bad_input', [None, {'iron-ore': float('nan')}])
+def test_alias_invalidates_even_when_sample_is_unsupported(bad_input):
+    data, state = fixture()
+    history = warm(data, state)
+    producer = state.factory['entities'][ROLE]
+    state.factory['entities']['capacity:alias'] = deepcopy(producer)
+    producer['input'] = bad_input
+    assert capacity_evidence(state, data, ROLE) is None
+    producer['input'] = {'iron-ore': 30}
+    del state.factory['entities']['capacity:alias']
+    assert capacity_evidence(state, data, ROLE) is None
+    assert ROLE not in history.rows
+
+
+def test_alias_on_copy_invalidates_original_proof():
+    data, state = fixture()
+    history = warm(data, state)
+    copied = deepcopy(state)
+    copied.factory['entities']['capacity:alias'] = deepcopy(copied.factory['entities'][ROLE])
+    assert capacity_evidence(copied, data, ROLE) is None
+    assert capacity_evidence(state, data, ROLE) is None
+    assert ROLE not in history.rows
+
+
+def test_alias_is_detected_when_sampling_would_raise():
+    data, state = fixture()
+    history = warm(data, state)
+    state.factory['entities']['capacity:alias'] = deepcopy(state.factory['entities'][ROLE])
+    state.factory['output_buffers'] = {'sources': {ROLE: {'source_unit': 17, 'state': 'ready', 'chest_role': 'broken'}}}
+    state.factory['entities']['broken'] = {'output': None}
+    assert capacity_evidence(state, data, ROLE) is None
+    state.factory.pop('output_buffers')
+    del state.factory['entities']['capacity:alias']
+    assert capacity_evidence(state, data, ROLE) is None
+    assert ROLE not in history.rows
+
+
+def test_stale_copy_cannot_clear_newer_history():
+    data, state = fixture()
+    history = warm(data, state)
+    stale = deepcopy(state)
+    state.tick += 1
+    history.observe(state, data)
+    stale.factory['entities']['capacity:alias'] = deepcopy(stale.factory['entities'][ROLE])
+    assert capacity_evidence(stale, data, ROLE) is None
+    assert capacity_evidence(state, data, ROLE)
+    assert ROLE in history.rows

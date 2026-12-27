@@ -73,14 +73,28 @@ def _sample(snapshot, catalog, role: str, machine: dict) -> dict | None:
             'state': state, 'nominal_rate': speed / (recipe['energy'] * 60)}
 
 
+class _ProofValidity:
+    """Shared by copies of a snapshot, without retaining the history."""
+    def __init__(self):
+        self.invalid_roles = set()
+        self.current = True
+
+    def __deepcopy__(self, memo):
+        return self
+
+
 class CapacityHistory:
     def __init__(self) -> None:
         self.session = None
         self.last_tick = -1
         self.rows: dict[str, deque] = {}
         self.latest: dict[str, dict] = {}
+        self.proof = None
 
     def observe(self, snapshot, catalog) -> dict:
+        if self.proof is not None:
+            self.proof.current = False
+        self.proof = _ProofValidity()
         if snapshot.session_id != self.session or snapshot.tick < self.last_tick:
             self.rows.clear()
             self.latest.clear()
@@ -130,6 +144,7 @@ class CapacityHistory:
                     'basis': 'sampled_observations_not_continuous_utilization', 'producers': result}
         snapshot._capacity_evidence = evidence
         snapshot._capacity_history_ref = weakref.ref(self)
+        snapshot._capacity_proof = self.proof
         return deepcopy(evidence)
 
     @staticmethod
@@ -165,25 +180,40 @@ def capacity_evidence(snapshot, catalog, role: str) -> dict | None:
             or data.get('tick') != snapshot.tick):
         return None
     row = data.get('producers', {}).get(role, {})
+    proof = getattr(snapshot, '_capacity_proof', None)
+    if not isinstance(proof, _ProofValidity) or not proof.current:
+        return None
     try:
-        current = _sample(snapshot, catalog, role, snapshot.factory['entities'][role])
-        if current and sum(1 for key, machine in snapshot.factory['entities'].items()
-                           if key.startswith(('recipe:', 'capacity:'))
-                           and isinstance(machine, dict)
-                           and type(machine.get('unit_number')) is int
-                           and machine['unit_number'] == current['unit_number']) != 1:
-            # Invalidate both the attached proof and its originating history.
-            # A stale snapshot must not clear a newer session or tick.
-            row['eligible'] = False
-            row['reason'] = 'missing_or_unsupported_evidence'
+        entities = snapshot.factory['entities']
+        # Bound the counter to tracked identities while looking at every producer.
+        tracked = data.get('producers', {})
+        tracked_units = {machine.get('unit_number') for key, machine in entities.items()
+                         if key in tracked and isinstance(machine, dict)
+                         and type(machine.get('unit_number')) is int
+                         and machine['unit_number'] > 0}
+        units = Counter(machine.get('unit_number') for key, machine in entities.items()
+                        if key.startswith(('recipe:', 'capacity:'))
+                        and isinstance(machine, dict)
+                        and type(machine.get('unit_number')) is int
+                        and machine['unit_number'] in tracked_units)
+        affected = {key for key in tracked
+                    if isinstance(entities.get(key), dict)
+                    and type(entities[key].get('unit_number')) is int
+                    and units[entities[key]['unit_number']] > 1}
+        if affected:
+            proof.invalid_roles.update(affected)
+            for key in affected:
+                tracked[key].update(eligible=False, reason='missing_or_unsupported_evidence')
             history_ref = getattr(snapshot, '_capacity_history_ref', None)
             history = history_ref() if isinstance(history_ref, weakref.ReferenceType) else None
-            if history and history.session == snapshot.session_id and history.last_tick == snapshot.tick:
-                latest = history.latest.get(role, {})
-                if latest.get('unit_number') == current['unit_number']:
-                    history.rows.pop(role, None)
-                    history.latest.pop(role, None)
+            # An older snapshot must never erase a newer observation.
+            if history and history.proof is proof and history.session == snapshot.session_id and history.last_tick == snapshot.tick:
+                for key in affected:
+                    history.rows.pop(key, None)
+                    history.latest.pop(key, None)
+        if role in proof.invalid_roles:
             return None
+        current = _sample(snapshot, catalog, role, entities[role])
         if (not current or row.get('eligible') is not True or current['state'] != 'active'
                 or any(row.get(k) != current[k] for k in ('unit_number', 'name', 'recipe'))
                 or row.get('last_products_finished') != current['products_finished']
