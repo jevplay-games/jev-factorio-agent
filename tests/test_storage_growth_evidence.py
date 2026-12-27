@@ -166,3 +166,36 @@ def test_all_skipped_entries_without_bytes_are_valid(tmp_path):
     after["at"] = before["at"] + 10
     after["roots"]["root"].update(entries=2, cross_filesystem_skips=2)
     assert growth(before, after)["roots"]["root"]["allocated_delta"] == 0
+
+
+@pytest.mark.parametrize("side", [0, 1])
+@pytest.mark.parametrize("entries,skips,allocated,logical,max_errors", [
+    (0, 0, 0, 0, 1),
+    (2, 2, 0, 0, 1),
+    (3, 1, 0, 0, 3),
+    (3, 1, 512, 0, 2),
+    (3, 1, 0, 1, 2),
+])
+def test_scan_error_limit(samples, side, entries, skips, allocated, logical, max_errors):
+    _, before, after = samples
+    sample = (before, after)[side]
+    sample["complete"] = False
+    row = sample["roots"]["controller"]
+    row.update(complete=False, entries=entries, cross_filesystem_skips=skips,
+               allocated_bytes=allocated, logical_bytes=logical, errors=max_errors)
+    roots = growth(before, after)["roots"]
+    assert not roots["controller"]["comparable"]
+    assert roots["other"]["comparable"]
+
+    row["errors"] += 1
+    with pytest.raises(ValueError, match="errors"):
+        growth(before, after)
+
+
+@pytest.mark.parametrize("side", [0, 1])
+def test_duplicate_root_paths_rejected(samples, side):
+    _, before, after = samples
+    roots = (before, after)[side]["roots"]
+    roots["other"]["path"] = roots["controller"]["path"]
+    with pytest.raises(ValueError, match="Duplicate"):
+        growth(before, after)

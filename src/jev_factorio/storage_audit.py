@@ -97,11 +97,15 @@ def _validate_sample(sample: dict) -> None:
     if (not valid_time or type(sample.get("complete")) is not bool
             or not isinstance(roots, dict) or not roots):
         raise ValueError("Malformed snapshot")
+    seen_paths = set()
     for name, row in roots.items():
         if (not isinstance(name, str) or not name or not isinstance(row, dict)
                 or not isinstance(row.get("path"), str) or not row["path"]
                 or type(row.get("complete")) is not bool):
             raise ValueError("Malformed inventory root")
+        if row["path"] in seen_paths:
+            raise ValueError("Duplicate inventory root path")
+        seen_paths.add(row["path"])
         for field in ("device", "allocated_bytes", "logical_bytes", "entries",
                       "errors", "cross_filesystem_skips"):
             value = row.get(field)
@@ -109,11 +113,17 @@ def _validate_sample(sample: dict) -> None:
                 raise ValueError(f"Invalid root {field}")
         if row["allocated_bytes"] % 512:
             raise ValueError("Invalid root allocated_bytes: expected 512-byte blocks")
-        if row["cross_filesystem_skips"] > row["entries"]:
+        unskipped = row["entries"] - row["cross_filesystem_skips"]
+        if unskipped < 0:
             raise ValueError("Filesystem skips cannot exceed entries")
-        if (row["cross_filesystem_skips"] == row["entries"]
-                and (row["allocated_bytes"] or row["logical_bytes"])):
-            raise ValueError("No unskipped entries could contribute bytes")
+        # Bytes require at least one successfully counted regular file.
+        if row["allocated_bytes"] or row["logical_bytes"]:
+            if not unskipped:
+                raise ValueError("No unskipped entries could contribute bytes")
+            unskipped -= 1
+        # The root scan can fail once, plus one stat or directory scan per remaining entry.
+        if row["errors"] > 1 + unskipped:
+            raise ValueError("Too many scan errors for inventory entries")
         if row["complete"] and row["errors"]:
             raise ValueError("A scan with errors cannot be complete")
     if sample["complete"] != all(row["complete"] for row in roots.values()):
