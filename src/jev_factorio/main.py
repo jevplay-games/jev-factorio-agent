@@ -31,14 +31,36 @@ class _ReconcileOnlyDecisionClient:
 
 async def _run_async_controller_lifecycle(controller, close_state: dict, **run_options):
     """Run and close an async controller on its one owning event loop."""
+    run_error = None
     try:
-        return await controller.run_async(**run_options)
-    finally:
-        # The surrounding ExitStack owns a fallback close for failures before
-        # this coroutine starts. Once closure is attempted here, never retry it
-        # on a different event loop during stack unwinding.
-        close_state["attempted"] = True
-        await controller.aclose_async_provider()
+        result = await controller.run_async(**run_options)
+    except BaseException as error:
+        run_error = error
+
+    # The ExitStack fallback is only for failures before this coroutine starts.
+    # Once started, keep the one close operation on this loop even if the
+    # caller repeatedly cancels the lifecycle while it is draining.
+    close_state["attempted"] = True
+    close_task = asyncio.create_task(controller.aclose_async_provider())
+    while not close_task.done():
+        try:
+            await asyncio.shield(close_task)
+        except asyncio.CancelledError as error:
+            if not close_task.cancelled() and run_error is None:
+                run_error = error
+        except BaseException:
+            # Retrieve the failure below, after the close task has finished.
+            break
+
+    try:
+        close_task.result()
+    except BaseException as close_error:
+        if run_error is not None:
+            raise run_error from close_error
+        raise
+    if run_error is not None:
+        raise run_error
+    return result
 
 
 def make_backend(name: str, resume: bool = False, adopt_session: bool = False,
