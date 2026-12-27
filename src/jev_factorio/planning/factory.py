@@ -119,6 +119,10 @@ class FactoryPlanner:
         identity = json.dumps(site, sort_keys=True, separators=(",", ":"), allow_nan=False)
         return f"{item}:target:{target}:site:{identity}"
 
+    def _private_successor_output(self, role: str) -> bool:
+        from ..successors import private_output
+        return 'successors' in self.factory and private_output(role, self.snapshot)
+
     def _output_pickup(self, item, missing):
         from ..coal_supply import private_source_roles
         network_sources = private_source_roles(self.snapshot)
@@ -135,10 +139,8 @@ class FactoryPlanner:
                     continue
             if role in network_sources:
                 continue  # Do not strand a raw-material need behind an illegal pickup.
-            if 'successors' in self.factory:
-                from ..successors import private_output
-                if private_output(role, self.snapshot):
-                    continue  # Trial or preferred output needs the successor-aware planner.
+            if self._private_successor_output(role):
+                continue  # Trial or preferred output needs the successor-aware planner.
             available = machine.get("output", {}).get(item, 0)
             if available:
                 candidates.append((role, machine, min(200, useful_missing, available)))

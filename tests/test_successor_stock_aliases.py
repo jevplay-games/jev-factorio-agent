@@ -8,6 +8,7 @@ from jev_factorio.planning.demand import SupplyLedger
 from jev_factorio.planning.factory import FactoryPlanner
 from jev_factorio.planning.solid_funding import _acquire_bill
 from jev_factorio.planning.successors import SuccessorPlanner
+from input_routes_fixtures import SOURCE
 from test_input_route_integration import native_catalog
 from test_successors import GROWTH, flowing_state
 
@@ -90,3 +91,49 @@ def test_boolean_identities_never_alias_integers(private, ordinary, private_role
     state.factory['entities'][private_role]['unit_number'] = private
     state.factory['entities']['ordinary'] = {'unit_number': ordinary}
     assert not successors.private_output('ordinary', state)
+
+
+def test_exhausted_trial_aliases_cannot_replace_predecessor_batch_wait():
+    state, row = aliased_state()
+    row['trial_collected'] = 200
+    state.player_position = {'x': 10, 'y': 0}
+    entities = state.factory['entities']
+    for role in (GROWTH, 'aaa:furnace'):
+        entities[role]['output']['iron-plate'] = 9
+    entities[SOURCE].update(crafting=True, output={'iron-plate': 1}, input={'iron-ore': 20})
+
+    step = SuccessorPlanner(native_catalog(), state, 'rocket_launch')._need('iron-plate', 11).steps[0]
+    assert step.action == 'factory_wait'
+    assert step.effect == 'machine_output' and step.threshold == 10
+    assert step.verification == {'role': SOURCE}
+
+
+def test_capacity_pickup_skips_private_unit_but_accepts_distinct_producer():
+    state, row = aliased_state()
+    row['trial_collected'] = 200
+    role = 'capacity:iron-plate:2'
+    entities = state.factory['entities']
+    entities[role] = deepcopy(entities[GROWTH])
+    planner = SuccessorPlanner(native_catalog(), state, 'rocket_launch')
+    wait = planner._wait('machine_output', 'iron-plate', 10, SOURCE)
+    assert planner._capacity_work(wait) == wait
+
+    entities[role]['unit_number'] = 99999
+    step = planner._capacity_work(wait).steps[0]
+    assert step.action == 'factory_extract' and step.parameters['role'] == role
+
+
+def test_ordinary_buffer_cannot_collect_through_successor_chest_alias():
+    state, row = aliased_state()
+    row['trial_collected'] = 200
+    buffers = state.factory['output_buffers']['sources']
+    ordinary = buffers[SOURCE] = deepcopy(buffers[GROWTH])
+    ordinary.update(source=SOURCE, source_unit=500, layout='output:500', chest_role='aaa:chest')
+    ordinary['flow'].update(source_unit=500, layout='output:500')
+    ordinary['parts']['chest']['role'] = 'aaa:chest'
+    state.factory['entities'][SOURCE]['output'] = {'iron-plate': 10}
+
+    planner = SuccessorPlanner(native_catalog(), state, 'rocket_launch')
+    assert planner._ready_buffer_output('iron-plate', 10) is None
+    step = planner._need('iron-plate', 10).steps[0]
+    assert step.action == 'factory_extract' and step.parameters['role'] == SOURCE
