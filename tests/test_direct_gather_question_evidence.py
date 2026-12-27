@@ -1,0 +1,79 @@
+"""Current direct-gather explanations must match their retained demand proof."""
+from copy import deepcopy
+
+import pytest
+
+from jev_factorio import two_stage_decision as protocol
+from jev_factorio.judgments import question_batch
+from test_outpost_objective_binding import frontier
+from test_two_stage_decision import Client, SOURCE
+
+
+HINT = 'binds this bounded gather to the current immediate parent target'
+
+
+def check_packet(state, parent, gather, valid):
+    packet, questions, _ = question_batch(state, [parent, gather], max_bytes=48000)
+    local = packet['local_objective']
+    if valid:
+        assert (local.get('candidate_targets', {}).get(gather.id)
+                or local.get('primary_target')) == gather.materials['local_objective']
+    else:
+        assert gather.id not in local.get('candidate_targets', {})
+    for key in ('candidate', gather.id + '/useful_progress', gather.id + '/benefit'):
+        assert (HINT in questions[key]['instructions']) == valid
+    return packet, questions
+
+
+def test_valid_pair_keeps_distinct_parent_request_and_compiled_quantity():
+    _, _, state, parent, gather = frontier()
+    packet, _ = check_packet(state, parent, gather, True)
+    witness = packet['candidate_evidence'][gather.id]['direct_alternative_parent_demand_start_evidence']
+    assert witness['parent_proposed_request_amount'] == 20
+    assert witness['gather_quantity'] == 50
+
+
+@pytest.mark.parametrize('mutation', [
+    'parent_request', 'parent_step_resource', 'parent_step_layout', 'witness_resource',
+    'witness_layout', 'witness_request_amount', 'witness_path', 'raw_path',
+    'local_inventory', 'carried_inventory', 'parent_intent', 'synchronized_intent',
+])
+def test_changed_facts_remove_objective_and_explanation(mutation):
+    _, _, state, parent, gather = frontier()
+    row = state['candidate_evidence'][gather.id]
+    proof = row['direct_alternative_parent_demand_start_evidence']
+    if mutation == 'parent_request': parent.materials['proposed_outpost_request']['requested_amount'] += 1
+    elif mutation == 'parent_step_resource': parent.steps[0].parameters['resource'] = 'iron-ore'
+    elif mutation == 'parent_step_layout': parent.steps[0].parameters['layout'] = 'another-layout'
+    elif mutation == 'witness_resource': proof['parent_outpost_resource'] = 'iron-ore'
+    elif mutation == 'witness_layout': proof['parent_outpost_layout'] = 'another-layout'
+    elif mutation == 'witness_request_amount': proof['parent_proposed_request_amount'] += 1
+    elif mutation == 'witness_path': proof['current_direct_recipe_path'] = ['automation-science-pack', 'iron-plate', 'copper-ore']
+    elif mutation == 'raw_path': row['raw_prerequisite']['planner_item_path'] = ['automation-science-pack', 'iron-plate', 'copper-ore']
+    elif mutation == 'local_inventory': state['facts']['inventory']['automation-science-pack'] = 20
+    elif mutation == 'carried_inventory': state['facts']['inventory']['copper-ore'] = 1
+    elif mutation == 'parent_intent': parent.materials['work_intent']['scope'] = 'lookahead'
+    else:
+        parent.materials['work_intent']['scope'] = 'lookahead'
+        gather.materials['direct_alternative_to_proposed_outpost']['parent_purpose']['work_intent']['scope'] = 'lookahead'
+    check_packet(state, parent, gather, False)
+
+
+def test_assessed_parent_remains_evidence_only_and_explains_choice():
+    snapshot, _, state, parent, gather = frontier()
+    packet, questions = check_packet(state, parent, gather, True)
+    binding = {'session_id': snapshot.session_id, 'target': 'rocket_launch',
+               'source_revision': SOURCE, 'input_sha256': '1'*64, 'state_sha256': '2'*64,
+               'frontier_sha256': '3'*64, 'native_sha256': protocol.native_digest(snapshot),
+               'confidence_floor': .45, 'max_request_bytes': 48000}
+    record = protocol.prepare(binding=binding, context=packet, questions=questions,
+                              offered=[parent, gather], input_candidate_ids=[parent.id, gather.id])
+    record['assessment'] = Client(reject=parent.id).evaluate(*protocol.assessment_request(record))
+    record['phase'] = 'assessment_received'
+    before = deepcopy(record)
+    choice = protocol.choice_request(record)
+    assert set(choice['state']['candidate_plans']) == {gather.id}
+    assert parent.id not in choice['questions']['candidate']['criteria']
+    assert choice['state']['local_objective_parent_plans'] == {parent.id: parent.to_dict()}
+    assert HINT in choice['questions']['candidate']['instructions']
+    assert record == before

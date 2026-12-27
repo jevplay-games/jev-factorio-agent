@@ -981,7 +981,43 @@ def _qualified_direct_parent_objective(plan, row, parents, facts) -> bool:
         return False
     materials = parent.materials or {}
     witness = row['direct_alternative_parent_demand_start_evidence']
-    return (type(marker.get('schema')) is int and marker['schema'] == 2
+    request = materials.get('proposed_outpost_request')
+    inventory = facts.get('inventory')
+    parent_parameters = parent.steps[0].parameters
+    raw = row.get('raw_prerequisite')
+    path = witness.get('current_direct_recipe_path')
+    compiled = marker.get('compiled_gather_target')
+    intent = materials.get('work_intent')
+    return (isinstance(request, dict) and isinstance(inventory, dict)
+            and isinstance(parent_parameters, dict) and isinstance(raw, dict)
+            and isinstance(compiled, dict) and isinstance(intent, dict)
+            and intent.get('scope') == witness.get('parent_work_intent_scope') == 'immediate'
+            and type(intent.get('observed_tick')) is int and intent['observed_tick'] == facts['tick']
+            and isinstance(witness.get('parent_local_target_item'), str)
+            and bool(witness['parent_local_target_item'])
+            and isinstance(witness.get('gather_resource'), str)
+            and type(request.get('schema')) is int and request['schema'] == 1
+            and type(request.get('observed_tick')) is int and request['observed_tick'] == facts['tick']
+            and request.get('resource') == witness.get('parent_outpost_resource')
+            == witness.get('gather_resource') == marker.get('resource')
+            == parent_parameters.get('resource')
+            and isinstance(request.get('layout'), str) and bool(request['layout'])
+            and request['layout'] == witness.get('parent_outpost_layout') == parent_parameters.get('layout')
+            and type(request.get('requested_amount')) is int
+            and request['requested_amount'] == witness.get('parent_proposed_request_amount')
+            == marker.get('requested_amount')
+            and request.get('planner_item_path') == path == raw.get('planner_item_path')
+            and raw.get('direct_product') == path[-2]
+            and type(inventory.get(witness['parent_local_target_item'], 0)) is int
+            and 0 <= inventory.get(witness['parent_local_target_item'], 0) < witness['parent_local_target_inventory']
+            and type(inventory.get(witness['gather_resource'], 0)) is int
+            and inventory.get(witness['gather_resource'], 0) == witness['gather_inventory_now']
+            and compiled.get('resource') == witness['gather_resource']
+            and compiled.get('quantity') == witness['gather_quantity']
+            and compiled.get('inventory_target') == witness['gather_inventory_target']
+            and compiled.get('ready_work_raw_target') == witness.get('ready_work_raw_target')
+            and compiled.get('basis') == 'speculative_worker_current_raw_target'
+            and type(marker.get('schema')) is int and marker['schema'] == 2
             and type(purpose.get('schema')) is int and purpose['schema'] == 1
             and marker.get('investment_plan_id') == witness['parent_plan_id']
             and marker.get('observed_tick') == facts['tick']
@@ -1976,7 +2012,9 @@ def question_batch(state: dict, plans: list[Plan], max_bytes: int = 32000,
                 "local-target completion, outpost payback, electricity, or research "
                 "completion. Later steps need fresh native checks. A contrary "
                 "current fact can make usefulness unsupported or lower benefit."
-                if _qualified_direct_parent_demand(plan, row, purpose_plans, facts) else "")
+                if (_qualified_direct_parent_objective(plan, row, purpose_plans, facts)
+                    if bind_direct_parent else
+                    _qualified_direct_parent_demand(plan, row, purpose_plans, facts)) else "")
             if direct_parent_hint:
                 questions['candidate']['instructions'] += (
                     f" For {pointer}:" + direct_parent_hint)
