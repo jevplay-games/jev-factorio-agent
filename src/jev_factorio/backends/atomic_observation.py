@@ -402,8 +402,8 @@ def observe_atomic(native: Any, snapshot: GameSnapshot) -> GameSnapshot:
     backend._resources, backend._drill = resources, drill
     backend._bootstrap_output_pending = factory.get('bootstrap_output_pending', False)
     native._coherent_identity, native._coherent_tick = identity, tick
-    if player_index is not None:
-        native._coherent_player_index = player_index
+    # The crafting wrapper and backend still have to verify this snapshot.
+    snapshot._coherent_player_index = player_index
     native._coherent_drill = drill.unit_number if drill else None
     for name, value in counts.items():
         backend._observation_profile.cache[name] += value
