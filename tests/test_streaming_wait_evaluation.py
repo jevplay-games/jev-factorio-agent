@@ -21,6 +21,25 @@ def write_compact(path, rows):
     return lines
 
 
+@pytest.mark.parametrize(("version", "background", "message"), [
+    (True, None, "Unsupported evaluation schema"),
+    (1.0, None, "Unsupported evaluation schema"),
+    (1, {}, "unsupported background attempt"),
+])
+def test_schema_validation_precedes_legacy_action_count(tmp_path, capsys, version, background, message):
+    row = gameplay(1)
+    row.update(schema_version=version, verified=True, action=[], background_attempt=background)
+    path = tmp_path / "invalid-schema.jsonl"
+    path.write_text(json.dumps(row) + "\n")
+
+    with pytest.raises(ValueError, match=message):
+        evaluation.summarize(path)
+    with pytest.raises(SystemExit) as exc:
+        evaluation.cli([str(path)])
+    assert exc.value.code == 2
+    assert message in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("field", ["session_id", "world_kind", "target", "policy", "requested_model"])
 @pytest.mark.parametrize("invalid", [["mock"], {"kind": "mock"}])
 @pytest.mark.parametrize("late", [False, True])

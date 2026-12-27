@@ -44,9 +44,6 @@ class _AttemptCounts:
         self.legacy_verified_action_records = 0
 
     def add(self, record: dict) -> None:
-        if (record.get("schema_version", 1) == 1 and record.get("verified") is True
-                and record.get("action") not in {"observe", "verify", *WAIT_ACTIONS}):
-            self.legacy_verified_action_records += 1
         version = record.get("schema_version", 1)
         if type(version) is not int or version not in {1, 2}:
             raise ValueError("Unsupported evaluation schema")
@@ -54,6 +51,9 @@ class _AttemptCounts:
             self.legacy = True
             if record.get("background_attempt") is not None:
                 raise ValueError("Legacy evaluation schema has unsupported background attempt")
+            if (record.get("verified") is True
+                    and record.get("action") not in {"observe", "verify", *WAIT_ACTIONS}):
+                self.legacy_verified_action_records += 1
             return
         if "attempt" not in record or not isinstance(record.get("attempt_outcomes"), list):
             raise ValueError("Missing version 2 attempt evidence")
