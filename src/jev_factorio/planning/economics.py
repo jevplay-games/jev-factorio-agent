@@ -58,29 +58,52 @@ def investment_cost(catalog, name, researched):
 
 def remaining_products(snapshot, catalog):
     """Bounded shared science workload; no unsupported future recipe unlocks."""
-    factory = snapshot.factory
-    tech = catalog.technologies.get(factory.get('research', ''), {})
-    progress = factory.get('research_progress', 0)
-    if (not tech or tech.get('trigger') or type(progress) not in {int, float}
-            or not math.isfinite(progress) or not 0 <= progress <= 1):
-        return {}
-    lab = factory.get('entities', {}).get('utility:lab', {})
-    demand = {i['name']: max(0, math.ceil(min(MAX_RESEARCH_UNITS, tech['count'] * (1 - progress))
-                    * i['amount'] - lab.get('input', {}).get(i['name'], 0)))
-              for i in tech.get('ingredients', [])[:8]}
     try:
         from .demand import SupplyLedger
+        from .materials import quantities
+        factory = snapshot.factory
+        research = factory.get('research')
+        tech = catalog.technologies.get(research, {})
+        progress = factory.get('research_progress')
+        count = tech.get('count')
+        ingredients = tech.get('ingredients')
+        if (not isinstance(research, str) or not research or not tech
+                or research in (snapshot.researched or []) or tech.get('researched')
+                or tech.get('trigger') or type(progress) not in {int, float}
+                or not math.isfinite(progress) or not 0 <= progress < 1
+                or type(count) is not int or count <= 0 or not math.isfinite(count)
+                or not isinstance(ingredients, list) or not 1 <= len(ingredients) <= 8):
+            return {}
+        names = set()
+        for row in ingredients:
+            if not isinstance(row, dict):
+                return {}
+            name, amount = row.get('name'), row.get('amount')
+            if (not isinstance(name, str) or not name or name in names
+                    or row.get('type', 'item') != 'item'
+                    or type(amount) is not int or amount <= 0 or not math.isfinite(amount)):
+                return {}
+            names.add(name)
+        lab = factory.get('entities', {}).get('utility:lab', {})
+        inputs = lab.get('input', {})
+        if not isinstance(inputs, dict):
+            return {}
+        inputs = quantities(inputs)
+        units = min(MAX_RESEARCH_UNITS, count * (1 - progress))
+        demand = {row['name']: max(0, math.ceil(units * row['amount']
+                                                 - inputs.get(row['name'], 0)))
+                  for row in ingredients}
         bill = catalog.material_demands(demand, SupplyLedger.capture(snapshot, catalog).forecast_stock(),
                                         snapshot.researched or [])
-    except (ValueError, KeyError):
+        products = {}
+        for name, batches in bill.batches.items():
+            for product in catalog.recipes[name]['products']:
+                item = product['name']
+                products[item] = min(MAX_PRODUCT_HORIZON,
+                                    products.get(item, 0) + math.ceil(product['amount'] * batches))
+        return products
+    except (ValueError, KeyError, TypeError, AttributeError, ArithmeticError):
         return {}
-    products = {}
-    for name, batches in bill.batches.items():
-        for product in catalog.recipes[name]['products']:
-            item = product['name']
-            products[item] = min(MAX_PRODUCT_HORIZON,
-                                products.get(item, 0) + math.ceil(product['amount'] * batches))
-    return products
 
 
 class EconomicProduction:

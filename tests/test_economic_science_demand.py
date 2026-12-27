@@ -1,0 +1,91 @@
+"""Synthetic research forecasts and the capacity placement preflight."""
+from copy import deepcopy
+
+import pytest
+
+from jev_factorio.planning.capacity_evidence import capacity_evidence, expansion_ready
+from jev_factorio.planning.economics import remaining_products
+from test_capacity_evidence import ROLE, fixture, warm
+from test_economic_production import economic_catalog, economic_state
+from test_factory import recipe
+
+
+def invalid_case(data, state, case):
+    tech = data.technologies['study']
+    if case == 'missing_progress': state.factory.pop('research_progress')
+    elif case == 'completed': state.factory['research_progress'] = 1
+    elif case == 'researched': state.researched.append('study')
+    elif case == 'catalog_researched': tech['researched'] = True
+    elif case == 'ninth': tech['ingredients'].extend([{'name': f'pack-{i}', 'amount': 1} for i in range(7)] + [{'name': '', 'amount': 1}])
+    elif case == 'too_many': tech['ingredients'].extend([{'name': f'pack-{i}', 'amount': 1} for i in range(8)])
+    elif case == 'duplicate': tech['ingredients'].append(dict(tech['ingredients'][0]))
+    elif case == 'empty': tech['ingredients'] = []
+    elif case == 'fluid': tech['ingredients'][0]['type'] = 'fluid'
+    elif case == 'bad_row': tech['ingredients'].append(None)
+    elif case == 'count_zero': tech['count'] = 0
+    elif case == 'count_fraction': tech['count'] = 1.5
+    elif case == 'count_bool': tech['count'] = True
+    elif case == 'count_huge': tech['count'] = 10 ** 400
+    elif case == 'amount_zero': tech['ingredients'][0]['amount'] = 0
+    elif case == 'amount_fraction': tech['ingredients'][0]['amount'] = 0.5
+    elif case == 'amount_bool': tech['ingredients'][0]['amount'] = True
+    elif case == 'amount_huge': tech['ingredients'][0]['amount'] = 10 ** 400
+    elif case == 'progress_bool': state.factory['research_progress'] = True
+    elif case == 'progress_nan': state.factory['research_progress'] = float('nan')
+    elif case == 'progress_negative': state.factory['research_progress'] = -0.1
+    elif case == 'lab_negative': state.factory['entities']['utility:lab']['input'] = {'automation-science-pack': -1}
+    elif case == 'lab_nan': state.factory['entities']['utility:lab']['input'] = {'automation-science-pack': float('nan')}
+    elif case == 'lab_bool': state.factory['entities']['utility:lab']['input'] = {'automation-science-pack': True}
+    elif case == 'lab_bad_mapping': state.factory['entities']['utility:lab']['input'] = None
+
+
+INVALID = ['missing_progress', 'completed', 'researched', 'catalog_researched', 'ninth', 'too_many',
+           'duplicate', 'empty', 'fluid', 'bad_row', 'count_zero', 'count_fraction',
+           'count_bool', 'count_huge', 'amount_zero', 'amount_fraction', 'amount_bool',
+           'amount_huge', 'progress_bool', 'progress_nan', 'progress_negative',
+           'lab_negative', 'lab_nan', 'lab_bool', 'lab_bad_mapping']
+
+
+@pytest.mark.parametrize('case', INVALID)
+def test_invalid_research_cannot_support_forecast_or_capacity(case):
+    data, state = fixture()
+    warm(data, state)
+    assert capacity_evidence(state, data, ROLE) is not None
+    assert expansion_ready(state, data, ROLE)
+    invalid_case(data, state, case)
+    before = deepcopy(state.factory)
+    assert remaining_products(state, data) == {}
+    assert not expansion_ready(state, data, ROLE)
+    # No authoritative state is changed by a refused optional forecast.
+    assert repr(state.factory) == repr(before)
+
+
+def test_fractional_progress_multi_pack_and_shared_stock():
+    data, state = economic_catalog(), economic_state()
+    data.recipes['logistic-science-pack'] = recipe('logistic-science-pack', {'iron-plate': 2})
+    data.technologies['study']['ingredients'].append({'name': 'logistic-science-pack', 'amount': 2})
+    state.factory['research_progress'] = 0.95
+    state.factory['entities']['utility:lab']['input'] = {'automation-science-pack': 3, 'logistic-science-pack': 4}
+    state.inventory['iron-plate'] = 5
+    result = remaining_products(state, data)
+    assert result['automation-science-pack'] == 8
+    assert result['logistic-science-pack'] == 17
+    assert result['iron-plate'] == 37
+
+
+def test_fully_supplied_lab_needs_no_products_or_extra_placement():
+    data, state = fixture()
+    warm(data, state)
+    state.factory['entities']['utility:lab']['input'] = {'automation-science-pack': 200}
+    assert remaining_products(state, data) == {}
+    assert not expansion_ready(state, data, ROLE)
+
+
+def test_unsupported_arithmetic_in_expansion_is_optional(monkeypatch):
+    data, state = fixture()
+    warm(data, state)
+    def fail(*args, **kwargs):
+        raise OverflowError('unsupported arithmetic')
+    monkeypatch.setattr(type(data), 'material_demands', fail)
+    assert remaining_products(state, data) == {}
+    assert not expansion_ready(state, data, ROLE)
