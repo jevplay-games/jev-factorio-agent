@@ -2,7 +2,6 @@
 from copy import deepcopy
 import subprocess
 import sys
-from types import SimpleNamespace
 
 import pytest
 
@@ -37,20 +36,29 @@ def test_normal_fixture(completed_fixture):
 
 
 @pytest.mark.parametrize('contradiction', [
-    'missing_call', 'wrong_part', 'wrong_receipt', 'wrong_route', 'duplicate_call',
+    None, 'missing_call', 'wrong_part', 'wrong_receipt', 'wrong_route', 'duplicate_call',
     'no_prerequisite', 'late_prerequisite', 'unexpected_action', 'negative_inventory',
+    'cable_only', 'returned_inserters', 'premature_craft', 'extra_extract',
+    'wrong_source', 'zero_extract', 'unknown_recipe', 'negative_batches', 'invalid_start',
     'funding', 'commitment', 'failure', 'claimed_flow',
 ])
-def test_contradictory_evidence_is_rejected(monkeypatch, contradiction, completed_fixture):
-    _, memory, state, calls = completed_fixture
+def test_fixture_evidence_replay(monkeypatch, contradiction, completed_fixture):
+    result, memory, state, calls = completed_fixture
+    original = benchmark.kit_loop
 
     def modified(path):
-        backend = SimpleNamespace(state=deepcopy(state), calls=deepcopy(calls))
-        loop = SimpleNamespace(memory=deepcopy(memory))
+        loop, backend = original(path)
+        backend.calls = deepcopy(calls)
+        loop.memory = deepcopy(memory)
+        if contradiction == 'invalid_start':
+            backend.state.inventory['inserter'] = False
+
         class Wrapper:
             memory = loop.memory
+            catalog = loop.catalog
 
             def step(self):
+                backend.state = deepcopy(state)
                 return {'verified': True}
 
             def _observe(self):
@@ -65,12 +73,36 @@ def test_contradictory_evidence_is_rejected(monkeypatch, contradiction, complete
                 elif contradiction == 'late_prerequisite': calls.append(calls.pop(0))
                 elif contradiction == 'unexpected_action': calls.insert(0, ('idle', {}))
                 elif contradiction == 'negative_inventory': backend.state.inventory['coal'] = -1
+                elif contradiction == 'cable_only':
+                    calls[:] = [call for call in calls if call[0] == solid_routes.COMMAND
+                                or call[1].get('recipe') == 'copper-cable']
+                elif contradiction == 'returned_inserters':
+                    backend.state.inventory['inserter'] += 2
+                elif contradiction == 'premature_craft':
+                    calls[0], calls[1] = calls[1], calls[0]
+                elif contradiction in ('extra_extract', 'wrong_source', 'zero_extract'):
+                    extract = next(p for a, p in calls if a == 'factory_extract')
+                    if contradiction == 'extra_extract':
+                        extract['quantity'] += 1
+                        backend.state.inventory[extract['item']] += 1
+                    elif contradiction == 'zero_extract':
+                        calls.insert(0, ('factory_extract', dict(extract, quantity=0)))
+                    else:
+                        extract['role'] = 'missing'
+                elif contradiction == 'unknown_recipe':
+                    calls[0][1]['recipe'] = 'unknown'
+                elif contradiction == 'negative_batches':
+                    calls.insert(0, ('factory_craft', {'recipe': 'copper-cable', 'batches': -1}))
+                    calls[1][1]['batches'] += 1
                 elif contradiction == 'funding': loop.memory.solid_funding = {'unexpected': True}
                 elif contradiction == 'commitment': loop.memory.solid_commitments[ROUTE]['layout'] = 'other'
                 elif contradiction == 'failure': loop.memory.failures['unexpected'] = 1
         return Wrapper(), backend
 
     monkeypatch.setattr(benchmark, 'kit_loop', modified)
+    if contradiction is None:
+        assert benchmark.run_fixture() == result
+        return
     if contradiction == 'claimed_flow':
         monkeypatch.setattr(solid_routes, 'flow_complete', lambda *args: True)
     with pytest.raises(RuntimeError):
