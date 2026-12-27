@@ -25,59 +25,91 @@ def distribution(values: list[int]) -> dict:
 def run(samples: int = 100) -> dict:
     if not 10 <= samples <= 10000:
         raise ValueError('Samples must be between 10 and 10000')
-    counts = Counter()
-    wall, cpu = [], []
-    capture_times, encode_times, inclusive_times = [], [], []
-    original_capture, original_dumps, original_sync = checkpoint.asdict, checkpoint.json.dumps, checkpoint.os.fsync
+    original_capture, original_dumps = checkpoint.asdict, checkpoint.json.dumps
+    original_sync, original_compare = checkpoint.os.fsync, checkpoint._same_memory
+    active = None
 
     def capture(value):
-        counts['capture_calls'] += 1
+        active['counts']['capture_calls'] += 1
         return original_capture(value)
 
     def dumps(*args, **kwargs):
-        counts['serialization_calls'] += 1
+        active['counts']['serialization_calls'] += 1
         return original_dumps(*args, **kwargs)
 
     def sync(fd):
-        counts['fsync_calls'] += 1
+        active['counts']['fsync_calls'] += 1
         return original_sync(fd)
 
-    memory = CampaignMemory('checkpoint-fixture', 'rocket_launch')
-    memory.history = [{'kind': 'fixture', 'counter': n, 'payload': list(range(20))}
-                      for n in range(100)]
-    checkpoint.asdict, checkpoint.json.dumps, checkpoint.os.fsync = capture, dumps, sync
+    def fresh_capture(memory, captured):
+        # Force the slow path but leave the later exact-byte check intact.
+        return False
+
+    arms = {}
     try:
+        checkpoint.asdict, checkpoint.json.dumps, checkpoint.os.fsync = capture, dumps, sync
         with tempfile.TemporaryDirectory(prefix='checkpoint-fixture-') as directory:
-            destination = Path(directory) / 'checkpoint.json'
+            for name in ('reference', 'reuse'):
+                parent = Path(directory) / name
+                parent.mkdir()
+                memory = CampaignMemory('checkpoint-fixture', 'rocket_launch')
+                memory.history = [{'kind': 'fixture', 'counter': n, 'payload': list(range(20))}
+                                  for n in range(100)]
+                arms[name] = {'memory': memory, 'path': parent / 'checkpoint.json',
+                              'counts': Counter(), 'wall': [], 'cpu': [],
+                              'capture': [], 'encode': [], 'inclusive': []}
             for index in range(samples):
-                # A real authoritative change every tenth call; nine exact repeats.
-                memory.last_tick = index // 10
-                wall_start, cpu_start = time.perf_counter_ns(), time.process_time_ns()
-                memory.save(destination)
-                cpu.append(time.process_time_ns() - cpu_start)
-                wall.append(time.perf_counter_ns() - wall_start)
-                metrics = memory._checkpoint_metrics
-                counts[metrics['status']] += 1
-                if metrics['status'] == 'written':
-                    counts['bytes_written'] += metrics['bytes']
-                    capture_times.append(metrics['capture_ns'])
-                    encode_times.append(metrics['json_encode_ns'])
-                    inclusive_times.append(metrics['serialize_ns'])
-                for key in ('file_sync_calls', 'directory_sync_calls',
-                            'parent_directory_sync_calls', 'verification_read_calls',
-                            'verification_read_bytes'):
-                    counts[key] += metrics.get(key, 0)
-            final_digest = hashlib.sha256(destination.read_bytes()).hexdigest()
+                # Alternate order to reduce a systematic first-arm advantage.
+                order = ('reference', 'reuse') if index % 2 == 0 else ('reuse', 'reference')
+                for name in order:
+                    active = arms[name]
+                    memory = active['memory']
+                    memory.last_tick = index // 10
+                    checkpoint._same_memory = fresh_capture if name == 'reference' else original_compare
+                    wall_start, cpu_start = time.perf_counter_ns(), time.process_time_ns()
+                    memory.save(active['path'])
+                    active['cpu'].append(time.process_time_ns() - cpu_start)
+                    active['wall'].append(time.perf_counter_ns() - wall_start)
+                    metrics = memory._checkpoint_metrics
+                    counts = active['counts']
+                    counts[metrics['status']] += 1
+                    if metrics['status'] == 'written':
+                        counts['bytes_written'] += metrics['bytes']
+                    if metrics['capture_calls']:
+                        active['capture'].append(metrics['capture_ns'])
+                        active['encode'].append(metrics['json_encode_ns'])
+                        active['inclusive'].append(metrics['serialize_ns'])
+                    for key in ('file_sync_calls', 'directory_sync_calls',
+                                'parent_directory_sync_calls', 'verification_read_calls',
+                                'verification_read_bytes'):
+                        counts[key] += metrics.get(key, 0)
+                # Readback and comparison are outside both timed saves.
+                reference_bytes = arms['reference']['path'].read_bytes()
+                reuse_bytes = arms['reuse']['path'].read_bytes()
+                if reference_bytes != reuse_bytes:
+                    raise AssertionError(f'checkpoint bytes differ at transition {index}')
+            digest = hashlib.sha256(reference_bytes).hexdigest()
     finally:
-        checkpoint.asdict, checkpoint.json.dumps, checkpoint.os.fsync = original_capture, original_dumps, original_sync
-    return {'schema': 1, 'evidence_kind': 'linux_checkpoint_fixture_not_native_game',
-            'python': platform.python_version(), 'samples': samples,
-            'counts': dict(counts), 'wall': distribution(wall), 'process_cpu': distribution(cpu),
-            'phase_wall_ns_per_written_checkpoint': {
-                'capture': distribution(capture_times), 'json_encode': distribution(encode_times),
-                'legacy_inclusive_capture_and_json': distribution(inclusive_times)},
-            'final_checkpoint_sha256': final_digest, 'fsync_enabled': True,
-            'workload': '100 history entries; changed last_tick every ten calls; isolated file'}
+        checkpoint.asdict, checkpoint.json.dumps = original_capture, original_dumps
+        checkpoint.os.fsync, checkpoint._same_memory = original_sync, original_compare
+
+    results = {}
+    for name, arm in arms.items():
+        results[name] = {
+            'counts': dict(arm['counts']), 'wall': distribution(arm['wall']),
+            'process_cpu': distribution(arm['cpu']),
+            'phase_wall_ns_per_capture': {
+                'capture': distribution(arm['capture']),
+                'json_encode': distribution(arm['encode']),
+                'legacy_inclusive_capture_and_json': distribution(arm['inclusive'])},
+            'final_checkpoint_sha256': digest,
+        }
+    return {'schema': 2, 'evidence_kind': 'linux_checkpoint_fixture_not_native_game',
+            'python': platform.python_version(), 'samples': samples, 'arms': results,
+            'all_checkpoint_bytes_equal': True, 'fsync_enabled': True,
+            'workload': '100 history entries; changed last_tick every ten calls; separate files',
+            'reference': 'fresh capture and encoding; identical-byte write check retained',
+            'timing': 'save calls only; phase times are nested within wall time; readback excluded'}
 
 
 if __name__ == '__main__':
