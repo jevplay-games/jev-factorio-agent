@@ -35,9 +35,10 @@ def test_transient_paid_difference_is_detected(monkeypatch, field):
     from test_solid_route_integration import Loop
     original = Loop.step
     states = {}
+    injections = []
     def step(loop):
         key = id(loop)
-        n, saved = states.get(key, (0, None))
+        _, n, saved = states.get(key, (loop, 0, None))
         if saved is not None:
             if field == 'commands': loop.backend.calls.pop()
             else: loop.memory.solid_commitments.clear(); loop.memory.solid_commitments.update(saved)
@@ -50,11 +51,15 @@ def test_transient_paid_difference_is_detected(monkeypatch, field):
                 from copy import deepcopy
                 saved = deepcopy(loop.memory.solid_commitments)
                 loop.memory.solid_commitments['transient'] = {'paid': True}
-        states[key] = (n, saved)
+            injections.append(loop)
+        states[key] = (loop, n, saved)
         return result
     monkeypatch.setattr(Loop, 'step', step)
     with pytest.raises((ValueError, RuntimeError), match='[Pp]aid'):
         bench.benchmark(10)
+    assert len(injections) == 1
+    assert injections[0].log_file.parent.name.endswith('-on')
+    assert states[id(injections[0])][1:] == (3, None)
 
 
 def test_missing_prior_timing_is_rejected(monkeypatch):
