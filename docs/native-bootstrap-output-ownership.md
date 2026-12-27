@@ -42,6 +42,8 @@ binds current full normal-quality output and separately typed iron-ore actor
 capacity to the same tick/session/actor/force/surface. Existing coal capacity
 evidence remains intact. Pickup quantities are bounded by current stock, current
 headroom, current planner deficit and the ordinary 200-item transfer bound.
+The sidecar and pinned witness reject duplicate JSON object members at every
+depth. A rejected sidecar does not update the input's pending-work flag.
 Native preflight shares the existing approach lookup RPC, then pickup uses the
 retained native transfer callback, ordinary reachability and real receipt.
 

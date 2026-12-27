@@ -17,6 +17,15 @@ WITNESS_FIELDS = {"schema", "session_id", "actor_unit", "surface_index", "force_
     "origin", "authorization_sha256", "bound_at_tick", "asset_sha256"}
 
 
+def _unique_object(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError("Duplicate bootstrap output JSON member")
+        value[key] = item
+    return value
+
+
 def read_witness(attachment):
     """Read the immutable witness pinned by the separately signed launcher.
 
@@ -48,7 +57,7 @@ def read_witness(attachment):
             raise ValueError("Bootstrap ownership witness hash changed")
     finally:
         os.close(fd)
-    value = json.loads(raw)
+    value = json.loads(raw, object_pairs_hook=_unique_object)
     assets = attachment.get("native_installation", {}).get("assets", {})
     if (not isinstance(value, dict) or set(value) != WITNESS_FIELDS
             or value.get("schema") != WITNESS_SCHEMA
@@ -96,18 +105,18 @@ def decode(raw, result, attachment):
         return None
     if len(rows) != 1 or len(rows[0].encode()) > 32768:
         raise ValueError("Missing or ambiguous bootstrap output sidecar")
-    value = json.loads(rows[0])
+    value = json.loads(rows[0], object_pairs_hook=_unique_object)
     if (not isinstance(value, dict) or set(value) != {"schema", "tick", "session_id", "actor_unit", "output", "native_pending"}
             or type(value["schema"]) is not int or value["schema"] != 1
             or type(value["tick"]) is not int or type(value["actor_unit"]) is not int
             or type(value["native_pending"]) is not bool
             or any(value[k] != result[k] for k in ("tick", "session_id", "actor_unit"))):
         raise ValueError("Bootstrap output crossed observation identity")
-    result['factory']['bootstrap_output_pending'] = value['native_pending']
     row = value["output"]
     if row is False:
         if ROLE in result["factory"]["entities"]:
             raise ValueError("Unbound bootstrap output registration")
+        result['factory']['bootstrap_output_pending'] = value['native_pending']
         return None
     if not isinstance(row, dict):
         raise ValueError("Invalid bootstrap output sidecar")
@@ -115,4 +124,5 @@ def decode(raw, result, attachment):
         raise ValueError("Bootstrap output pending journal changed")
     if row.get("output") == []:
         row["output"] = {}
+    result['factory']['bootstrap_output_pending'] = value['native_pending']
     return row
