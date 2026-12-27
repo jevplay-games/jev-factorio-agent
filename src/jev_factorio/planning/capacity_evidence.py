@@ -185,21 +185,23 @@ def capacity_evidence(snapshot, catalog, role: str) -> dict | None:
         return None
     try:
         entities = snapshot.factory['entities']
-        # Bound the counter to tracked identities while looking at every producer.
+        # Include both proof and current identities, even if the role moved or
+        # disappeared. The counter remains bounded by twice the tracked roles.
         tracked = data.get('producers', {})
-        tracked_units = {machine.get('unit_number') for key, machine in entities.items()
-                         if key in tracked and isinstance(machine, dict)
-                         and type(machine.get('unit_number')) is int
-                         and machine['unit_number'] > 0}
+        identities = {}
+        for key, evidence in tracked.items():
+            machine = entities.get(key)
+            candidates = (evidence.get('unit_number') if isinstance(evidence, dict) else None,
+                          machine.get('unit_number') if isinstance(machine, dict) else None)
+            identities[key] = {unit for unit in candidates if type(unit) is int and unit > 0}
+        tracked_units = set().union(*identities.values())
         units = Counter(machine.get('unit_number') for key, machine in entities.items()
                         if key.startswith(('recipe:', 'capacity:'))
                         and isinstance(machine, dict)
                         and type(machine.get('unit_number')) is int
                         and machine['unit_number'] in tracked_units)
-        affected = {key for key in tracked
-                    if isinstance(entities.get(key), dict)
-                    and type(entities[key].get('unit_number')) is int
-                    and units[entities[key]['unit_number']] > 1}
+        affected = {key for key, numbers in identities.items()
+                    if any(units[number] > 1 for number in numbers)}
         if affected:
             proof.invalid_roles.update(affected)
             for key in affected:

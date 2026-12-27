@@ -142,6 +142,30 @@ def test_alias_on_copy_invalidates_original_proof():
     assert ROLE not in history.rows
 
 
+@pytest.mark.parametrize('prefix', ['recipe', 'capacity'])
+@pytest.mark.parametrize('replacement', [99, None])
+def test_moved_sampled_unit_aliased_on_copy_requires_new_window(prefix, replacement):
+    data, state = fixture()
+    history = warm(data, state)
+    assert expansion_ready(state, data, ROLE)
+    copied = deepcopy(state)
+    producer = copied.factory['entities'][ROLE]
+    for index in range(2):
+        copied.factory['entities'][f'{prefix}:moved{index}'] = deepcopy(producer)
+    if replacement is None:
+        del copied.factory['entities'][ROLE]
+    else:
+        producer['unit_number'] = replacement
+    assert capacity_evidence(copied, data, ROLE) is None
+    assert not expansion_ready(state, data, ROLE)
+    assert ROLE not in history.rows and ROLE not in history.latest
+    history.observe(state, data)
+    assert not expansion_ready(state, data, ROLE)
+    for index in (3, 4):
+        observe(history, state, data, index)
+    assert expansion_ready(state, data, ROLE)
+
+
 def test_alias_is_detected_when_sampling_would_raise():
     data, state = fixture()
     history = warm(data, state)
