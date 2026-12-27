@@ -10,11 +10,11 @@ import hashlib
 import json
 import math
 from dataclasses import dataclass
-from email.utils import parsedate_to_datetime
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from .provider_health import _retry_after_seconds
 from .provider_decision_wal import (
     MAY_HAVE_BEEN_SENT,
     NOT_SENT,
@@ -57,20 +57,9 @@ def _retry_after(error, now: float) -> tuple[dict | None, int | None]:
     headers = getattr(response, "headers", None)
     if headers is None:
         return None, status
-    raw = headers.get("Retry-After")
-    if raw is None:
+    seconds = _retry_after_seconds(headers.get("Retry-After"), now)
+    if seconds is None:
         return None, status
-    try:
-        seconds = float(raw)
-        if not math.isfinite(seconds):
-            return None, status
-        seconds = min(3600.0, max(0.0, seconds))
-    except (ValueError, TypeError):
-        try:
-            retry_at = parsedate_to_datetime(raw).timestamp()
-            seconds = min(3600.0, max(0.0, retry_at - now))
-        except (ValueError, TypeError, OverflowError):
-            return None, status
     return {"received_at": float(now), "retry_after_seconds": seconds}, status
 
 
