@@ -242,7 +242,10 @@ less inline than a path and SHA256 reference; changed small objects can also
 cost less inline than one node per field. Reconstruction still returns the
 complete original typed JSON record. The version, decoder grammar, checksums,
 source/session scope, 12-row and 512 KiB anchor windows, and reconstruction
-limits are unchanged. Model, action and research records retain their existing
+limits are unchanged. When nesting would make a typed node or its envelope exceed
+the JSON depth limit, the writer selects a legal alternative or writes a full
+record, which becomes the next eligible anchor. Invalid or excessively nested
+source records remain errors. Model, action and research records retain their existing
 full-record behavior. Size savings depend on the recorded workload and do not
 establish native latency or throughput improvement.
 
