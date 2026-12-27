@@ -7,6 +7,8 @@ from jev_factorio.planning.demand import SupplyLedger
 from jev_factorio.planning.service_visits import service_visit
 from test_demand_service import visit_fixture
 from test_phase2_automation import lab_fixture
+from test_output_buffer_integration import setup
+from jev_factorio.planning.output_buffers import OutputBufferPlanner
 
 
 def alias_source(state, row, *, coal=1):
@@ -112,3 +114,30 @@ def test_missing_selected_identity_disables_optional_fuel_without_losing_first()
     del state.factory['entities'][row['chest_role']]['unit_number']
     visit = service_visit(planner, first, max_steps=4)
     assert visit == first
+
+
+def test_unbuilt_buffer_does_not_block_direct_pickup_refuel():
+    state, data, row = setup(False)
+    state.factory['entities'][row['source']].update(
+        output={'iron-plate': 20}, fuel={'coal': 1})
+    planner = OutputBufferPlanner(data, state, 'rocket_launch')
+    first = planner._need('iron-plate', 20)
+    visit = service_visit(planner, first)
+    assert visit.steps[0] == first.steps[0]
+    assert [(s.parameters['role'], s.parameters['item'], s.parameters['quantity'])
+            for s in visit.steps] == [(row['source'], 'iron-plate', 20),
+                                     (row['source'], 'coal', 5)]
+
+
+@pytest.mark.parametrize('duplicate_role', ['source', 'inserter'])
+@pytest.mark.parametrize('conflict_first', [False, True])
+def test_conflicting_repeated_role_does_not_append_fuel(duplicate_role, conflict_first):
+    state, _, row, planner, first = visit_fixture()
+    role = row['source'] if duplicate_role == 'source' else row['parts']['inserter']['role']
+    row['parts']['duplicate'] = {'role': role, 'unit_number': 44}
+    if conflict_first:
+        row['parts'] = {'duplicate': row['parts']['duplicate'],
+                        **{key: part for key, part in row['parts'].items() if key != 'duplicate'}}
+    visit = service_visit(planner, first, max_steps=4)
+    assert visit.steps[0] == first.steps[0]
+    assert [s.parameters['item'] for s in visit.steps] == ['iron-plate', 'iron-ore']

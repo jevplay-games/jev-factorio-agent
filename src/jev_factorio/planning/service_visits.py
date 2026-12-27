@@ -38,6 +38,10 @@ def service_visit(planner, plan, *, max_steps: int = 3):
     for row in snapshot.factory.get('output_buffers', {}).get('sources', {}).values():
         group = {row['source'], row.get('chest_role', '')}
         group.update(p['role'] for p in row.get('parts', {}).values())
+        if (row.get('state') == 'proposed' and not row.get('parts')
+                and row.get('chest_role') not in entities
+                and row.get('chest_role') != row['source']):
+            group.discard(row.get('chest_role'))
         if role in group:
             cell, source = group - {''}, row['source']
             cell_row = row
@@ -106,14 +110,18 @@ def service_visit(planner, plan, *, max_steps: int = 3):
     # in the cell. Do not guess which inventory an optional refill would affect.
     burners = {}
     unknown_burner = False
-    declared_units = {part.get('role'): part.get('unit_number')
-                      for part in cell_row.get('parts', {}).values()}
+    declarations = [(part.get('role'), part.get('unit_number'))
+                    for part in cell_row.get('parts', {}).values()]
     if cell_row:
-        declared_units[cell_row['source']] = cell_row.get('source_unit')
+        declarations.append((cell_row['source'], cell_row.get('source_unit')))
+    for target, declared_unit in declarations:
+        if (type(declared_unit) is not int or declared_unit <= 0
+                or native_unit(target) != declared_unit):
+            unknown_burner = True
     for target in cell:
         machine = entities.get(target, {})
         unit = native_unit(target)
-        if unit is None or (target in declared_units and declared_units[target] != unit):
+        if unit is None:
             unknown_burner = True
             continue
         name = machine.get('name', '')
