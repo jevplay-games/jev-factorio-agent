@@ -41,6 +41,13 @@ def test_no_pressure_or_swap_is_supported(tmp_path):
     assert result['memory'] == {'MemTotal_kib': 100, 'MemAvailable_kib': 30}
 
 
+@pytest.mark.parametrize('pressure', [
+    '', '\n  \n', 'som avg10=0 avg60=0 avg300=0 total=0\n',
+])
+def test_present_pressure_without_recognized_rows_is_unavailable(tmp_path, pressure):
+    unavailable(host_pressure(tree(tmp_path, pressure=pressure)))
+
+
 @pytest.mark.parametrize('memory', [
     '', 'secret: 1 kB\n', 'MemTotal: 100 kB\n',
     MEMORY + 'MemTotal: 100 kB\n',

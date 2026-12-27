@@ -272,6 +272,8 @@ def host_pressure(root: Path = Path("/proc")) -> dict:
                     raise ValueError("Invalid pressure total")
                 row["total"] = int(values["total"])
                 rows[parts[0]] = row
+            if not rows:
+                raise ValueError("Missing pressure row")
             pressure[kind] = rows
         result.update(available=True, memory=memory, pressure=pressure)
     except (OSError, ValueError, OverflowError):
