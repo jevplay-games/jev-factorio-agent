@@ -58,7 +58,15 @@ def test_saved_observe_is_finalized_once_and_changed_inventory_allows_new_choice
     assert saved.two_stage_decision["phase"] == phase
     assert saved.two_stage_decision["choice"]["candidate"]["choice"] == "observe"
     assert saved.two_stage_decision["choice"]["candidate"]["confidence"] == 0.9
-    assert saved.blocked_recovery["attempts"][-1]["outcome"] == "pending"
+    attempts = deepcopy(saved.blocked_recovery["attempts"])
+    assert len(attempts) == 2
+    assert attempts[0]["outcome"] == "pending"
+    binding = saved.two_stage_decision["binding"]
+    rejection = attempts[-1]
+    assert rejection["source_revision"] == binding["source_revision"]
+    assert rejection["decision_input_sha256"] == binding["input_sha256"]
+    assert rejection["outcome"] == "pending"
+    rejection.update(outcome="rejected", reason="model abstention")
     assert backend.actions == []
 
     restarted_client = ScriptedClient("walk-coal")
@@ -68,12 +76,9 @@ def test_saved_observe_is_finalized_once_and_changed_inventory_allows_new_choice
     assert phases(restarted_client) == []
     assert backend.actions == []
     assert resumed.memory.two_stage_decision["outcome"] == "model_abstention"
-    rejection = deepcopy(resumed.memory.blocked_recovery["attempts"][-1])
-    assert rejection["outcome"] == "rejected"
-    assert rejection["reason"] == "model abstention"
+    assert resumed.memory.blocked_recovery["attempts"] == attempts
     assert resumed.memory.reason == "model abstention"
     assert resumed.memory.history[0] == {"kind": "retained", "marker": "original history"}
-    attempts = deepcopy(resumed.memory.blocked_recovery["attempts"])
 
     for _ in range(3):
         backend.tick += 100
