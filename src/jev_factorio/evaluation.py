@@ -51,9 +51,12 @@ class _AttemptCounts:
             self.legacy = True
             if record.get("background_attempt") is not None:
                 raise ValueError("Legacy evaluation schema has unsupported background attempt")
-            if (record.get("verified") is True
-                    and record.get("action") not in {"observe", "verify", *WAIT_ACTIONS}):
-                self.legacy_verified_action_records += 1
+            if record.get("verified") is True:
+                action = record.get("action")
+                if not isinstance(action, str):
+                    raise ValueError("Invalid verified legacy action")
+                if action not in {"observe", "verify", *WAIT_ACTIONS}:
+                    self.legacy_verified_action_records += 1
             return
         if "attempt" not in record or not isinstance(record.get("attempt_outcomes"), list):
             raise ValueError("Missing version 2 attempt evidence")
@@ -69,7 +72,10 @@ class _AttemptCounts:
                 raise ValueError("Unsupported background attempt schema")
             evidence.append((background_attempt, False))
         for attempt, complete in evidence:
-            validate_attempt(attempt, finished=complete)
+            try:
+                validate_attempt(attempt, finished=complete)
+            except TypeError as exc:
+                raise ValueError("Invalid attempt evidence") from exc
             key = attempt["id"]
             identity = {k: attempt[k] for k in (
                 "origin", "action", "plan_id", "step_index", "step_sha256", "started_tick",
@@ -171,16 +177,28 @@ def _summarize_legacy(path: Path) -> dict:
             attempts.add(record)
             production.add(record)
             if not observed_victory:
-                after = record["after_state"]
+                after = record.get("after_state")
+                if not isinstance(after, dict):
+                    raise ValueError("Invalid evaluation after_state")
                 observed_victory = (after.get("victory") is True
                                     and after.get("victory_source") == "native:base-game-rocket-launch")
             if record.get("model_call"):
                 calls += 1
-                usage = record.get("usage") or {}
-                input_tokens += usage.get("input_tokens", 0)
-                token_usage_complete &= type(usage.get("input_tokens")) is int
-                if record.get("resolved_model"):
-                    models.add(record["resolved_model"])
+                usage = record.get("usage")
+                if usage is None:
+                    usage = {}
+                if not isinstance(usage, dict):
+                    raise ValueError("Invalid model usage")
+                tokens = usage.get("input_tokens", 0)
+                if type(tokens) is not int or tokens < 0:
+                    raise ValueError("Invalid model usage input_tokens")
+                input_tokens += tokens
+                token_usage_complete &= "input_tokens" in usage
+                model = record.get("resolved_model")
+                if model is not None and not isinstance(model, str):
+                    raise ValueError("Invalid resolved_model")
+                if model:
+                    models.add(model)
             last = {key: record[key] for key in ("session_id", "world_kind", "target", "policy", "status")
                     if key in record}
             last["reason"] = record.get("reason")

@@ -158,3 +158,51 @@ def test_late_corruption_and_identity_conflicts_fail(monkeypatch, tmp_path, caps
         evaluation.cli([str(path)])
     assert exc.value.code == 2
     assert "line 16" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("fields", "message"), [
+    ({"verified": True, "action": []}, "action"),
+    ({"verified": True, "action": {}}, "action"),
+    ({"after_state": None}, "after_state"),
+    ({"model_call": True, "usage": ["invalid"]}, "usage"),
+    ({"model_call": True, "usage": {"input_tokens": None}}, "input_tokens"),
+    ({"model_call": True, "usage": {"input_tokens": "3"}}, "input_tokens"),
+    ({"model_call": True, "usage": {"input_tokens": True}}, "input_tokens"),
+    ({"model_call": True, "usage": {"input_tokens": -1}}, "input_tokens"),
+    ({"model_call": True, "resolved_model": ["mock"]}, "resolved_model"),
+])
+def test_malformed_first_row_is_a_controlled_error(tmp_path, capsys, fields, message):
+    first = dict(gameplay(1), schema_version=1, **fields)
+    second = dict(gameplay(2), schema_version=3)
+    if first["model_call"]:
+        second = dict(gameplay(2, session="other"), schema_version=1)
+    path = tmp_path / "invalid.jsonl"
+    path.write_text(json.dumps(first) + "\n" + json.dumps(second) + "\n")
+
+    with pytest.raises(ValueError, match=message):
+        evaluation.summarize(path)
+    with pytest.raises(SystemExit) as exc:
+        evaluation.cli([str(path)])
+    assert exc.value.code == 2
+    assert message in capsys.readouterr().err
+
+
+def test_missing_usage_preserves_known_tokens(tmp_path):
+    rows = [dict(gameplay(i), schema_version=1, model_call=True, usage=usage)
+            for i, usage in enumerate([None, {}, {"input_tokens": 3}])]
+    path = tmp_path / "partial.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    summary = evaluation.summarize(path)
+    assert summary["input_tokens"] == 3
+    assert summary["token_usage_complete"] is False
+
+
+def test_malformed_attempt_before_session_mismatch(monkeypatch, tmp_path):
+    backend = ReceiptBackend()
+    install_plan(monkeypatch, backend)
+    first = controller(tmp_path, backend).step()
+    first["attempt_outcomes"][0]["action"] = []
+    path = tmp_path / "invalid-attempt.jsonl"
+    path.write_text(json.dumps(first) + "\n" + json.dumps(gameplay(2, session="other")) + "\n")
+    with pytest.raises(ValueError, match="attempt"):
+        evaluation.summarize(path)
