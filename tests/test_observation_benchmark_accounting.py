@@ -4,6 +4,32 @@ import pytest
 from benchmarks import benchmark_observation_attribution as bench
 
 
+@pytest.mark.parametrize('clock', ['wall', 'cpu'])
+@pytest.mark.parametrize('row_name', ['helper', 'rpc'])
+def test_sum_preserving_nested_timing_corruption_is_rejected(clock, row_name):
+    rpc = {'count': 1, 'failed': 0, 'total_ns': 3, 'max_ns': 3,
+           'exclusive_ns': 3, 'process_cpu_ns': 3,
+           'exclusive_process_cpu_ns': 3, 'request_bytes': 10, 'response_bytes': 10}
+    helper = {'count': 1, 'failed': 0, 'total_ns': 10, 'max_ns': 10,
+              'exclusive_ns': 5, 'process_cpu_ns': 10,
+              'exclusive_process_cpu_ns': 5}
+    summary = {'partition_complete': True, 'calls': {'campaign_snapshot': rpc},
+               'subcalls': {'entities': helper}, 'total_ns': 12, 'process_cpu_ns': 12,
+               'decode_ns': 2,
+               'wall_partition_ns': {'rpc': 3, 'helpers': 5, 'decode': 2, 'unattributed': 2},
+               'process_cpu_partition_ns': {'rpc': 3, 'helpers': 5, 'decode': 2, 'unattributed': 2}}
+    bench._validate_profile(summary, 10)
+    row = helper if row_name == 'helper' else rpc
+    partition = summary['wall_partition_ns' if clock == 'wall' else 'process_cpu_partition_ns']
+    exclusive = 'exclusive_ns' if clock == 'wall' else 'exclusive_process_cpu_ns'
+    partition_key = 'helpers' if row_name == 'helper' else 'rpc'
+    row[exclusive] -= 1
+    partition[partition_key] -= 1
+    partition['unattributed'] += 1
+    with pytest.raises(ValueError, match='profil'):
+        bench._validate_profile(summary, 10)
+
+
 @pytest.mark.parametrize('damage', ['missing_rpc', 'request_bytes', 'response_bytes',
                                     'wall_partition', 'cpu_partition', 'incomplete'])
 def test_bad_profile_never_publishes_aggregates(monkeypatch, damage):

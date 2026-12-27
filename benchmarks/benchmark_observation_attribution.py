@@ -61,8 +61,11 @@ def _validate_profile(summary, payload_bytes):
             or not number(summary.get('decode_ns')) or wall['decode'] != summary['decode_ns']
             or cpu['rpc'] != rpc['exclusive_process_cpu_ns']
             or cpu['helpers'] != helper['exclusive_process_cpu_ns']
-            or helper['total_ns'] < rpc['total_ns'] + wall['decode']
-            or helper['process_cpu_ns'] < rpc['process_cpu_ns'] + cpu['decode']
+            or rpc['exclusive_ns'] != rpc['total_ns']
+            or rpc['exclusive_process_cpu_ns'] != rpc['process_cpu_ns']
+            or helper['total_ns'] != helper['exclusive_ns'] + rpc['total_ns'] + wall['decode']
+            or helper['process_cpu_ns'] != (helper['exclusive_process_cpu_ns']
+                                             + rpc['process_cpu_ns'] + cpu['decode'])
             or helper['total_ns'] > summary['total_ns']
             or helper['process_cpu_ns'] > summary['process_cpu_ns']):
         invalid()
