@@ -73,7 +73,11 @@ partially populated inventory and varying input/output ratios. These are
 **synthetic fixtures, not captured or sanitized production snapshots**.
 Each size used 31 alternating A/B then B/A pairs after two warmups per arm. The
 measurement is the entire `material_demands` call, including all per-call index
-construction. Catalog loading is excluded equally from both arms. Times use
+construction. Catalog loading is excluded equally from both arms. A separate
+reference result is captured before warmup; every warmup, timed call and profile
+result is compared against it with exact nested value types outside the measured
+interval. A mismatch aborts before the JSON report is created, including under
+optimized Python. Times use
 `perf_counter_ns`; raw samples, exact hashes and separate cProfile output are in
 the benchmark JSON emitted by the command above. Integration rerun on local
 Linux used Python 3.12.3. This is not the production VM/interpreter or its
