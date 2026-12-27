@@ -50,6 +50,28 @@ def test_invalid_single_target_yield_is_rejected_everywhere(setup, bad):
     assert requirements(state, data, trigger) == (None, None)
 
 
+@pytest.mark.parametrize('modifier', [
+    {'extra_count_fraction': 0.5}, {'extra_count_fraction': True},
+    {'independent_probability': 0.5}, {'independent_probability': True},
+    {'shared_probability': 1}, {'amount_min': 1}, {'amount_max': 1},
+    {'percent_spoiled': 0}, {'quality_min': 'normal'},
+    {'quality_max': 'normal'}, {'quality_change': 0},
+])
+def test_variable_or_unsupported_target_modifiers_are_rejected_everywhere(setup, modifier):
+    state, data, trigger = setup
+    data.recipes['iron-plate']['products'][0].update(modifier)
+    assert current_trigger(state, data, 'steam-power', 'offshore-pump') is None
+    assert requirements(state, data, trigger) == (None, None)
+
+
+def test_neutral_target_modifiers_are_accepted(setup):
+    state, data, trigger = setup
+    data.recipes['iron-plate']['products'][0].update(
+        probability=1, independent_probability=1, extra_count_fraction=0)
+    assert current_trigger(state, data, 'steam-power', 'offshore-pump') is not None
+    assert all(requirements(state, data, trigger))
+
+
 @pytest.mark.parametrize('yield_amount', [5e-324, 1e-310])
 def test_tiny_output_does_not_overflow_or_create_false_requirement(setup, yield_amount):
     state, data, trigger = setup

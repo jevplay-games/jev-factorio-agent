@@ -26,8 +26,16 @@ def _target_yield(recipe, item):
         return None
     row = matches[0]
     probability = row.get('probability', 1)
+    independent = row.get('independent_probability')
+    extra = row.get('extra_count_fraction')
     if (not _positive_number(row.get('amount'))
-            or type(probability) not in {int, float} or probability != 1):
+            or type(probability) not in {int, float} or probability != 1
+            or (independent is not None
+                and (type(independent) not in {int, float} or independent != 1))
+            or (extra is not None and (type(extra) not in {int, float} or extra != 0))
+            or any(row.get(key) is not None for key in (
+                'shared_probability', 'amount_min', 'amount_max', 'percent_spoiled',
+                'quality_min', 'quality_max', 'quality_change'))):
         return None
     return row['amount']
 
