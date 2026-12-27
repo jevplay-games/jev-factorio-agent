@@ -526,6 +526,21 @@ def _solid_source_matches(digest):
     return source.is_file() and hashlib.sha256(source.read_bytes()).hexdigest() == digest
 
 
+def migration_base_assets(modules: dict, native: dict, observation_sha256: str) -> dict:
+    """Keep the verified solid revision when migrating a versioned profile."""
+    expected = {name: PINNED_ASSETS[name] for name, enabled in modules.items()
+                if enabled and name in PINNED_ASSETS}
+    if 'observation_v2' in expected:
+        expected['observation_v2'] = observation_sha256
+    if 'solid_routes' in expected:
+        assets = native.get('assets')
+        digest = assets.get('solid_routes') if isinstance(assets, dict) else None
+        if not _solid_source_matches(digest):
+            raise RuntimeError('Installed solid route assets require reconciliation')
+        expected['solid_routes'] = digest
+    return expected
+
+
 def _retained_profile_asset_matches(name, value, profile):
     """Keep profile pins and recognize the reviewed launch and solid revisions."""
     if name == 'launch_readiness':

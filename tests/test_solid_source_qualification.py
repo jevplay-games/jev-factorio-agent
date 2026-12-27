@@ -4,10 +4,22 @@ from copy import deepcopy
 
 import pytest
 
+from jev_factorio.backends import (
+    native_observation_anchor_migration,
+    native_observation_water_origin_migration,
+    native_manual_cycle_migration,
+    native_connector_observation_migration,
+    native_closed_world_migration,
+)
 from jev_factorio.backends.native_attachment import (
     CALLBACKS_EXPR, PINNED_ASSETS, PINNED_SOURCE_COMMIT, PINNED_SOURCE_TREE,
     SOLID_ROUTES_CURRENT_SHA256, WATER_ORIGIN_OBSERVATION_PROFILE, readback, require_asset,
 )
+from test_native_observation_anchor_migration import installed_v2
+from test_native_observation_water_origin_migration import installed_v3
+from test_native_manual_cycle_migration import installed_v4
+from test_native_connector_observation_migration import installed_legacy_v5
+from test_native_closed_world_migration import installed_v5
 from test_native_optional_profiles import ROOT, _case, _install, _legacy_profile_runtime, _ReadbackClient
 from test_native_reattach import qualified
 
@@ -72,3 +84,24 @@ def test_unknown_digest_is_not_qualified():
     row['native_installation'] = {'profile': False, 'assets': {'solid_routes': '0' * 64}}
     with pytest.raises(RuntimeError, match='source differs'):
         require_asset(deepcopy(row), 'solid_routes')
+
+
+@pytest.mark.parametrize('installed,migration', [
+    (installed_v2, native_observation_anchor_migration),
+    (installed_v3, native_observation_water_origin_migration),
+    (installed_v4, native_manual_cycle_migration),
+    (installed_legacy_v5, native_connector_observation_migration),
+    (installed_v5, native_closed_world_migration),
+])
+@pytest.mark.parametrize('digest', [
+    PINNED_ASSETS['solid_routes'], SOLID_ROUTES_CURRENT_SHA256, '0' * 64,
+])
+def test_profile_migration_preserves_only_reviewed_solid_sources(installed, migration, digest):
+    row = installed()
+    row['native_installation']['assets']['solid_routes'] = digest
+    if digest == '0' * 64:
+        with pytest.raises(RuntimeError, match='assets require reconciliation'):
+            migration._manifest(row)
+    else:
+        proposed = migration._manifest(row)
+        assert proposed['assets']['solid_routes'] == digest
