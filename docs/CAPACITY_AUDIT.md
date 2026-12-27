@@ -247,7 +247,9 @@ same leaf was selected at both endpoints. With matching selection modes and a
 known unchanged boot, matching retained leaf directory identities give
 `observed_stable`; different identities give `changed`. A binding observed to
 change within either sample also gives `changed`, while a changed boot gives
-`epoch_changed`. Explicitly unbound selection is `explicit_unbound`. Missing or
+`epoch_changed`. A stable binding at one endpoint and an unbound selection at
+the other gives `changed` when the boot and explicit leaf identity match.
+Otherwise explicitly unbound selection is `explicit_unbound`. Missing or
 legacy bindings, incompatible selection modes, missing boot or leaf identity
 leave continuity `unknown` when no stronger evidence applies. No path, inode,
 boot epoch or arbitrary binding metadata is included in the report.

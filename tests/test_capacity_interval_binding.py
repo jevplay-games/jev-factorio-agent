@@ -71,6 +71,26 @@ def test_explicit_unbound_does_not_claim_target_continuity(tmp_path):
     assert report['capacity']['scope'] == 'explicit_cgroup_not_bound_to_target'
 
 
+@pytest.mark.parametrize('bound_first', [True, False])
+@pytest.mark.parametrize('evidence', ['matching', 'missing_boot', 'missing_identity', 'different_identity'])
+def test_explicit_leaf_transition_requires_matching_evidence(tmp_path, bound_first, evidence):
+    proc, cg, leaf = fixture_tree(tmp_path)
+    membership = proc / 'self' / 'cgroup'
+    membership.write_text('0::/vm/agent\n' if bound_first else '0::/other\n')
+    before = sample(proc, cg, leaf=leaf)
+    membership.write_text('0::/other\n' if bound_first else '0::/vm/agent\n')
+    after = sample(proc, cg, leaf=leaf)
+    if evidence == 'missing_boot':
+        before['proc_stat']['boot_epoch'] = None
+    elif evidence == 'missing_identity':
+        before['levels'][0]['identity'] = None
+    elif evidence == 'different_identity':
+        before['levels'][0]['identity'] = (999999, 999999)
+    report = audit.compare_samples(before, after)
+    assert report['interval_target_binding']['state'] == (
+        'changed' if evidence == 'matching' else 'explicit_unbound')
+
+
 @pytest.mark.parametrize('mutation', ['legacy', 'selection', 'missing_identity', 'missing_boot', 'changed_boot', 'changed_binding', 'metadata'])
 def test_unqualified_or_changed_interval_evidence(tmp_path, mutation):
     proc, cg, _ = fixture_tree(tmp_path)

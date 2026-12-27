@@ -298,6 +298,14 @@ def _binding_report(sample: dict) -> dict:
 
 
 def _interval_binding(before: dict, after: dict, boot_same) -> dict:
+    def leaf_identity(sample):
+        rows = [row for row in sample.get('levels', []) if row.get('level') == 0]
+        identity = rows[0].get('identity') if len(rows) == 1 else None
+        if (isinstance(identity, (tuple, list)) and len(identity) == 2
+                and all(type(value) is int and value >= 0 for value in identity)):
+            return tuple(identity)
+        return None
+
     first, last = _binding_report(before), _binding_report(after)
     states = (first['state'], last['state'])
     result = 'unknown'
@@ -308,14 +316,12 @@ def _interval_binding(before: dict, after: dict, boot_same) -> dict:
     elif first['selection'] == last['selection'] and first['selection'] != 'legacy':
         if 'explicit_unbound' in states:
             result = 'explicit_unbound'
+            if (set(states) == {'observed_stable', 'explicit_unbound'}
+                    and boot_same is True):
+                old, new = leaf_identity(before), leaf_identity(after)
+                if old is not None and old == new:
+                    result = 'changed'
         elif states == ('observed_stable', 'observed_stable') and boot_same is True:
-            def leaf_identity(sample):
-                rows = [row for row in sample.get('levels', []) if row.get('level') == 0]
-                identity = rows[0].get('identity') if len(rows) == 1 else None
-                if (isinstance(identity, (tuple, list)) and len(identity) == 2
-                        and all(type(value) is int and value >= 0 for value in identity)):
-                    return tuple(identity)
-                return None
             old, new = leaf_identity(before), leaf_identity(after)
             if old is not None and new is not None:
                 result = 'observed_stable' if old == new else 'changed'
