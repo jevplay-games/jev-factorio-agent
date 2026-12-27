@@ -84,7 +84,7 @@ def analyze(directory: Path) -> dict:
     except (ValueError, TypeError, KeyError, AttributeError):
         issues.append('preflight_time_not_fresh')
     failures = dict(initial.get('failures', {}))
-    times, runtimes, seen_observations = [], [], set()
+    times, runtimes = [], []
     phase_returns = {}
     produced_series, consumed_series, fair_series = [], [], []
     use_ids = set()
@@ -158,14 +158,11 @@ def analyze(directory: Path) -> dict:
                        or runtime.get('tick_paused') is not False, 'simulation_speed_or_pause_changed')
                 reject(runtime.get('session_id') != initial['session_id'], 'native_runtime_session_mismatch')
                 runtimes.append({k: runtime.get(k) for k in ('session_id', 'actor_unit', 'player_index', 'surface_index', 'force_index', 'mods')})
-            # Multiple observations at the same tick can differ after a paid mutation;
-            # do not collapse them by tick. Identity checks still examine every state.
-            stamp = sha256(canonical(state))
-            if stamp not in seen_observations:
-                seen_observations.add(stamp)
-                times.append(tick)
-                produced_series.append(factory.get('produced'))
-                consumed_series.append(factory.get('consumed'))
+            # Check every boundary in order, including repeated snapshots. Adjacent
+            # duplicates and distinct same-tick paid mutations remain valid.
+            times.append(tick)
+            produced_series.append(factory.get('produced'))
+            consumed_series.append(factory.get('consumed'))
             observed_goal = goal_observed(trial['goal'], state, row)
             if observed_goal and goal_tick is not None and tick > goal_tick and goal_confirmed_at_tick is None:
                 goal_confirmed_at_tick = tick
