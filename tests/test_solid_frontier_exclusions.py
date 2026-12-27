@@ -91,3 +91,59 @@ def test_duplicate_id_can_survive_duplicate_collapse(ordinary_frontier):
     d['eligible_plan_ids'].append(selected)
     d['duplicate_plan_ids'].append(selected)
     assert not funding_history_issues(initial, [record], final)
+
+
+def test_exhausted_ranked_alternative_is_rejected(ordinary_frontier):
+    initial, record, final = deepcopy(ordinary_frontier)
+    other = next(key for key in record['planning_diagnostics']['ranked_plan_ids']
+                 if key != record['decision']['plan_id'])
+    for budgets in (initial['failures'], record['failure_budgets'], final['failures']):
+        budgets[other] = 2
+    assert 'solid_funding_ordinary_frontier_unproven' in funding_history_issues(initial, [record], final)
+
+
+@pytest.mark.parametrize('count', [3, 4])
+def test_ordinary_rejection_count_must_match_budget(ordinary_frontier, count):
+    initial, record, final = deepcopy(ordinary_frontier)
+    record['planning_diagnostics']['failure_budget_rejections'][0]['failures'] = count
+    assert 'solid_funding_ordinary_frontier_unproven' in funding_history_issues(initial, [record], final)
+
+
+def test_first_eligible_cannot_be_a_duplicate(ordinary_frontier):
+    initial, record, final = deepcopy(ordinary_frontier)
+    d = record['planning_diagnostics']
+    for field in ('generated_plan_ids', 'eligible_plan_ids'):
+        d[field].remove('duplicate-gears')
+        d[field].insert(0, 'duplicate-gears')
+    assert 'solid_funding_ordinary_frontier_unproven' in funding_history_issues(initial, [record], final)
+
+
+def test_duplicates_follow_eligible_order(ordinary_frontier):
+    initial, record, final = deepcopy(ordinary_frontier)
+    d = record['planning_diagnostics']
+    d['generated_plan_ids'].append('another-duplicate')
+    d['eligible_plan_ids'].append('another-duplicate')
+    d['duplicate_plan_ids'].insert(0, 'another-duplicate')
+    assert 'solid_funding_ordinary_frontier_unproven' in funding_history_issues(initial, [record], final)
+
+
+@pytest.mark.parametrize('kind', ['connection', 'coal'])
+def test_aggregated_rejection_counts(ordinary_frontier, kind):
+    initial, record, final = deepcopy(ordinary_frontier)
+    d = record['planning_diagnostics']
+    if kind == 'connection':
+        rejected = 'factory:factory_connect:identity'
+        extra = 'factory:factory_connect:'
+    else:
+        site = '{"name":"coal","surface_index":1,"position":{"x":0,"y":0}}'
+        rejected = 'factory:factory_gather:coal:target:10:site:' + site
+        extra = 'factory:factory_gather:coal:target:20:site:' + site
+    d['generated_plan_ids'][-1] = rejected
+    d['failure_budget_rejections'][0].update(plan_id=rejected, failures=3)
+    for budgets in (initial['failures'], record['failure_budgets'], final['failures']):
+        del budgets['exhausted-craft']
+        budgets[rejected] = 1
+        budgets[extra] = 3 if kind == 'connection' else 2
+    assert not funding_history_issues(initial, [record], final)
+    d['failure_budget_rejections'][0]['failures'] = 4
+    assert 'solid_funding_ordinary_frontier_unproven' in funding_history_issues(initial, [record], final)

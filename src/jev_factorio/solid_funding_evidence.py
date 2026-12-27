@@ -12,6 +12,7 @@ import hashlib
 import json
 from dataclasses import asdict
 from collections import Counter
+from types import SimpleNamespace
 
 from .planning import solid_funding
 from .telemetry import fingerprint, validate_attempt
@@ -253,7 +254,8 @@ def _selection_matches(record: dict, plan_id: str, expected_source=None) -> bool
     return True
 
 
-def _ordinary_frontier_matches(record: dict, definition: dict) -> bool:
+def _ordinary_frontier_matches(record: dict, definition: dict, budgets: dict) -> bool:
+    from .planning import connection_identity, fuel_failure_budget
     diagnostics = record.get('planning_diagnostics')
     if (not isinstance(diagnostics, dict) or diagnostics.get('schema') != 1
             or type(diagnostics.get('schema')) is not int
@@ -269,6 +271,8 @@ def _ordinary_frontier_matches(record: dict, definition: dict) -> bool:
                 or any(not isinstance(value, str) or not value for value in values)):
             return False
     generated, eligible, duplicates, deferred, ranked = (diagnostics[field] for field in fields)
+    if any(_budget(budgets, value) is None or _budget(budgets, value) >= 2 for value in eligible):
+        return False
     rejections = diagnostics.get('failure_budget_rejections')
     if not isinstance(rejections, list):
         return False
@@ -281,12 +285,37 @@ def _ordinary_frontier_matches(record: dict, definition: dict) -> bool:
             return False
         if row['plan_id'] in rejected_counts and rejected_counts[row['plan_id']] != row['failures']:
             return False
+        plan_id = row['plan_id']
+        direct = _budget(budgets, plan_id)
+        if direct is None:
+            return False
+        # The capture lacks definitions for alternatives and per-record connection
+        # attribution. Consider both direct and possible aggregated counts.
+        possible = {direct}
+        prefix, separator, suffix = plan_id.rpartition(connection_identity.PREFIX)
+        if separator and suffix:
+            legacy = _budget(budgets, prefix + separator)
+            if legacy is None:
+                return False
+            possible.add(max(direct, legacy))
+        if fuel_failure_budget._site(plan_id) is not None and not fuel_failure_budget.REMAINDER.search(plan_id):
+            plan = SimpleNamespace(id=plan_id, materials={'fuel_service': True},
+                                   steps=[SimpleNamespace(action='factory_gather', parameters={'resource': 'coal'})])
+            coal = fuel_failure_budget.acquisition_failures(plan, budgets)
+            possible |= {max(count, coal) for count in possible}
+        if row['failures'] not in possible:
+            return False
         rejected_counts[row['plan_id']] = row['failures']
     # Budget counts are keyed by ID before filtering; every occurrence of a
     # rejected ID must be rejected, in generated order.
     if ([value for value in generated if value not in rejected_counts] != eligible
             or [value for value in generated if value in rejected_counts]
             != [row['plan_id'] for row in rejections]):
+        return False
+    # The first candidate cannot duplicate an earlier signature. All other
+    # discarded occurrences must form an ordered subsequence of the input.
+    occurrences = iter(eligible[1:])
+    if any(not any(candidate == value for candidate in occurrences) for value in duplicates):
         return False
     remaining = Counter(eligible)
     for value in duplicates:
@@ -1046,7 +1075,7 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
                         or not _tick(event.get('tick')) or event['tick'] != before_tick
                         or not _selection_matches(record, event.get('plan'), event.get('source'))):
                     issues.add('solid_funding_ordinary_selection_unproven')
-                if not isinstance(event.get('definition'), dict) or not _ordinary_frontier_matches(record, event['definition']):
+                if not isinstance(event.get('definition'), dict) or not _ordinary_frontier_matches(record, event['definition'], previous_budgets):
                     issues.add('solid_funding_ordinary_frontier_unproven')
                 ordinary_plan = deepcopy(event.get('definition'))
                 ordinary_index = 0
