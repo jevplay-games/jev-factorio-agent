@@ -279,7 +279,20 @@ class AgentLoop:
                     break
             if deadline is not None:
                 delay = min(delay, max(0, deadline - time.monotonic()))
-            await _async_interruptible_sleep(delay)
+            failed = False
+            try:
+                await _async_interruptible_sleep(delay)
+            except BaseException:
+                failed = True
+                raise
+            finally:
+                if isinstance(pending, dict):
+                    pending["sleep_calls"] += 1
+                    pending["sleep_failed"] += int(failed)
+                    try:
+                        pending["requested_sleep_ns"] += round(delay * 1e9)
+                    except (ValueError, OverflowError, TypeError):
+                        pending["sleep_valid"] = False
 
 
 async def _async_interruptible_sleep(delay: float) -> None:
