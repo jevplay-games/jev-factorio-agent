@@ -253,6 +253,12 @@ maximum observation gap. This narrow schema
 does not compare a legacy no-solid controller with a solid-enabled controller or
 permit arbitrary feature-flag changes. `unmatched` production trends are not
 accepted as controlled pairs.
+The invocation hash binds the private session, process, execution, run and segment
+identifiers independently of source metadata and treatment. Relabeling the source
+of a copied stream therefore cannot make it a separate invocation. The full
+identity, including source and treatment, must still stay consistent within each
+arm; capture and input bindings continue to cover the complete records and files.
+The invocation hash identifies a claimed invocation and does not authenticate it.
 The comparison carries an aggregate binding for gameplay, trial and both composed
 checkpoints in each arm; raw file-byte hashes remain available in file-based arm
 reports. These hashes identify inputs but do not authenticate their origin.
