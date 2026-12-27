@@ -2,6 +2,39 @@
 from __future__ import annotations
 
 import math
+from fractions import Fraction
+
+
+# Keep derived quantities within the existing trigger counter's integer domain;
+# larger calculations are not evidence that an actionable quantity is known.
+_MAX_UNITS = 2**31 - 1
+
+
+def _positive_number(value):
+    return (type(value) in {int, float} and 0 < value <= _MAX_UNITS
+            and (type(value) is int or math.isfinite(value)))
+
+
+def _target_yield(recipe, item):
+    """One deterministic item output is the only defensible target yield."""
+    products = recipe.get('products')
+    if not isinstance(products, list) or any(not isinstance(row, dict) for row in products):
+        return None
+    matches = [row for row in products
+               if row.get('type') == 'item' and row.get('name') == item]
+    if len(matches) != 1:
+        return None
+    row = matches[0]
+    probability = row.get('probability', 1)
+    if (not _positive_number(row.get('amount'))
+            or type(probability) not in {int, float} or probability != 1):
+        return None
+    return row['amount']
+
+
+def _bounded_ceil(value):
+    result = math.ceil(value)
+    return result if 1 <= result <= _MAX_UNITS else None
 
 
 def current_trigger(snapshot, catalog, technology, outer_recipe):
@@ -63,11 +96,7 @@ def current_trigger(snapshot, catalog, technology, outer_recipe):
         return None
     if (trigger_recipe.get('hidden') or not catalog.enabled(trigger_recipe, researched)
             or trigger_recipe.get('name') not in catalog.recipes
-            or not any(product.get('type') == 'item' and product.get('name') == item
-                       and type(product.get('amount')) in {int, float}
-                       and math.isfinite(product['amount']) and product['amount'] > 0
-                       and product.get('probability', 1) == 1
-                       for product in trigger_recipe.get('products', []))):
+            or _target_yield(trigger_recipe, item) is None):
         return None
     return {
         'schema': 1,
@@ -106,27 +135,26 @@ def trigger_input_requirement(snapshot, catalog, trigger, resource, path):
     recipe = catalog.recipes.get(recipe_name)
     if (not isinstance(recipe, dict) or recipe.get('name') != recipe_name
             or not catalog.enabled(recipe, snapshot.researched or [])
-            or not any(product.get('type') == 'item' and product.get('name') == item
-                       and product.get('probability', 1) == 1
-                       and type(product.get('amount')) in {int, float}
-                       and math.isfinite(product['amount']) and product['amount'] > 0
-                       for product in recipe.get('products', []))):
+            or _target_yield(recipe, item) is None):
         return None
-    ingredients = [entry for entry in recipe.get('ingredients', [])
+    rows = recipe.get('ingredients', [])
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        return None
+    ingredients = [entry for entry in rows
                    if entry.get('type') == 'item' and entry.get('name') == resource]
-    if not ingredients or any(type(row.get('amount')) not in {int, float}
-                              or not math.isfinite(row['amount']) or row['amount'] <= 0
-                              for row in ingredients):
+    if not ingredients or any(not _positive_number(row.get('amount')) for row in ingredients):
         return None
-    output = sum(product['amount'] for product in recipe['products']
-                 if product.get('type') == 'item' and product.get('name') == item
-                 and product.get('probability', 1) == 1)
-    ingredient = sum(row['amount'] for row in ingredients)
+    output = _target_yield(recipe, item)
+    ingredient = sum((Fraction(row['amount']) for row in ingredients), Fraction(0))
     batch_count = trigger.get('planner_trigger_batch_count')
     if type(batch_count) is not int or not 1 <= batch_count <= min(20, trigger['trigger_remaining_now']):
         return None
-    planned_batches = math.ceil(batch_count / output)
-    required = math.ceil(ingredient * planned_batches)
+    planned_batches = _bounded_ceil(Fraction(batch_count) / Fraction(output))
+    if planned_batches is None:
+        return None
+    required = _bounded_ceil(ingredient * planned_batches)
+    if required is None:
+        return None
     return {
         'schema': 1,
         'observed_tick': snapshot.tick,
@@ -197,32 +225,35 @@ def current_machine_input_requirement(snapshot, catalog, trigger, resource, path
             return None
     ingredient = ingredients[0].get('amount')
     buffered = machine['input'].get(resource, 0)
-    if (type(ingredient) not in {int, float} or not math.isfinite(ingredient)
-            or ingredient <= 0 or type(buffered) is not int or buffered < 0):
+    if (not _positive_number(ingredient) or type(buffered) is not int
+            or not 0 <= buffered <= _MAX_UNITS):
         return None
-    product = next((row for row in recipe['products']
-                    if row.get('type') == 'item'
-                    and row.get('name') == requirement['trigger_item']
-                    and row.get('probability', 1) == 1), None)
-    if (not isinstance(product, dict) or type(product.get('amount')) not in {int, float}
-            or not math.isfinite(product['amount']) or product['amount'] <= 0):
+    output = _target_yield(recipe, requirement['trigger_item'])
+    if output is None:
         return None
     requested_units = trigger.get('planner_trigger_batch_count')
     if type(requested_units) is not int or requested_units < 1:
         return None
-    batches = math.ceil(requested_units / product['amount'])
+    batches = _bounded_ceil(Fraction(requested_units) / Fraction(output))
+    if batches is None:
+        return None
     # Match the native planner's per-ingredient stack cap so evidence does not
     # claim a larger single machine fill than its selected batch can require.
     for row in recipe['ingredients']:
         if row.get('type') == 'item':
             amount = row.get('amount')
-            if type(amount) not in {int, float} or not math.isfinite(amount) or amount <= 0:
+            if not _positive_number(amount):
                 return None
             stack = catalog.stack_sizes.get(row.get('name'), 200)
-            if type(stack) is not int or stack < 1:
+            if type(stack) is not int or not 1 <= stack <= _MAX_UNITS:
                 return None
-            batches = min(batches, max(1, math.floor(stack / amount)))
-    planned_input = math.ceil(ingredient * batches)
+            stack_batches = Fraction(stack) / Fraction(amount)
+            if stack_batches > _MAX_UNITS:
+                return None
+            batches = min(batches, max(1, math.floor(stack_batches)))
+    planned_input = _bounded_ceil(Fraction(ingredient) * batches)
+    if planned_input is None:
+        return None
     in_flight = ingredient if machine['crafting'] else 0
     needed = max(0, planned_input - buffered - in_flight)
     if needed < 1:
