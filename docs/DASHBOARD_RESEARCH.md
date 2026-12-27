@@ -63,6 +63,10 @@ native compatibility or deployment acceptance.
 Recorded research history retains its last observed game version across
 incomplete observations and catalog replacement. A complete observation that
 identifies a different version starts fresh history instead of mixing versions.
+A new event run or replaced event feed clears research history and the previous
+run's incomplete-observation flag. Until current-run telemetry arrives, the
+sidecar can provide a catalog-only summary; an incomplete observation or a
+reconstruction gap in the new run suppresses it until coherent evidence arrives.
 
 When no ordinary topic is current, an eligible trigger on the goal path is
 shown with unknown progress. For telemetry, this requires a matching game

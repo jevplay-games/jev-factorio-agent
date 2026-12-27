@@ -153,27 +153,29 @@ def test_newer_empty_after_state_clears_served_snapshot_and_does_not_leak_secret
             assert view["research"]["source"] != "catalog"
             assert monitor.research_seen["automation"] == first_milestone_tick
 
-        # A new controller run clears the old state projection, but does not
-        # turn the old catalog's current topic into a fresh observation.
+        # A new controller run clears the old state and incomplete latch.
+        # Catalog state remains explicitly catalog-only, not live telemetry.
         with EventWriter(path) as run_reset_writer:
             run_reset_writer.emit("run_started", 2, controller="hierarchical")
             monitor.poll()
             after_run_reset = _http_snapshot(server)["view"]
             assert after_run_reset.get("state_observed_time") is None
-            assert after_run_reset["research"]["status"] == "observation incomplete"
-            assert after_run_reset["research"]["source"] == "unknown"
-            assert after_run_reset["research"]["current"] is None
+            assert after_run_reset["research"]["status"] == "ok"
+            assert after_run_reset["research"]["source"] == "catalog"
+            assert after_run_reset["research"]["version_identity"] == "catalog-only"
+            assert after_run_reset["research"]["current"]["name"] == "automation"
 
-        # A replacement/truncated event file also cannot revive that sidecar.
+        # Replacing the event feed also starts with catalog-only state.
         path.unlink()
         with EventWriter(path) as tail_reset_writer:
             tail_reset_writer.emit("run_started", 2, controller="hierarchical")
             monitor.poll()
             after_tail_reset = _http_snapshot(server)["view"]
             assert after_tail_reset.get("state_observed_time") is None
-            assert after_tail_reset["research"]["status"] == "observation incomplete"
-            assert after_tail_reset["research"]["source"] == "unknown"
-            assert after_tail_reset["research"]["current"] is None
+            assert after_tail_reset["research"]["status"] == "ok"
+            assert after_tail_reset["research"]["source"] == "catalog"
+            assert after_tail_reset["research"]["version_identity"] == "catalog-only"
+            assert after_tail_reset["research"]["current"]["name"] == "automation"
 
             recovered = state(103, "automation")
             tail_reset_writer.emit("decision_recorded", 7, record=project_record({
