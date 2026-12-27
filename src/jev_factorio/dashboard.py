@@ -832,11 +832,11 @@ class Monitor:
         # None until the first observation; research already done then has no known tick.
         self.research_seen: dict[str, int | None] | None = None
         self.research_seen_version: str | None = None
-        # Once an explicit gap is seen, a run/log reset alone cannot make an
-        # older sidecar current again; a coherent observation clears this latch.
+        # Incomplete evidence suppresses catalog state only within its run.
+        # A coherent observation clears the latch.
         self._research_observation_incomplete = False
 
-    def accept(self, event: dict) -> None:
+    def accept(self, event: dict, *, preceding_gap: bool = False) -> None:
         if (event.get("schema") != SCHEMA or not isinstance(event.get("run_id"), str)
                 or type(event.get("seq")) is not int or event["seq"] < 1
                 or type(event.get("stage")) is not int or not 1 <= event["stage"] <= 8
@@ -846,8 +846,12 @@ class Monitor:
             self.rejected += 1
             return
         if event["run_id"] != self.last_run:
+            # A damaged prefix of a newly opened feed is evidence of a gap,
+            # even before its first identifiable run arrives.
+            feed_gap = preceding_gap or (self.last_run is None and self.reconstruction_status == "gap")
             self.view, self.last_seq, self.research_seen = {}, 0, None
             self.research_seen_version = None
+            self._research_observation_incomplete = feed_gap
             self.events.clear()
             self.last_run = event["run_id"]
         if event["seq"] <= self.last_seq:
@@ -1028,11 +1032,14 @@ class Monitor:
                 self.events.clear()
                 self.view, self.last_run, self.last_seq, self.research_seen = {}, None, 0, None
                 self.research_seen_version = None
+                self._research_observation_incomplete = False
                 self._dashboard_decoder.reset()
                 self._legacy_decoder.reset()
                 self.reconstruction_status = "waiting_for_anchor"
+            preceding_gap = False
             for kind, row, raw_size in self.tail.last_items:
                 if kind == "invalid":
+                    preceding_gap = True
                     self._mark_reconstruction_gap()
                     continue
                 if kind == "blank":
@@ -1051,6 +1058,7 @@ class Monitor:
                         decoded_anchor = self._dashboard_decoder.last_was_anchor
                 except (ValueError, TypeError, KeyError, RecursionError):
                     self.rejected += 1
+                    preceding_gap = True
                     self._mark_reconstruction_gap()
                     continue
                 if decoded_anchor:
@@ -1080,7 +1088,8 @@ class Monitor:
                            "time": timestamp, "at": recorded_at, "kind": "decision_recorded", "stage": 7,
                            "data": {"record": project_record(row), "record_timestamp": bool(recorded_at),
                                     "_dashboard_legacy_after_state_absent": not has_after_state}}
-                self.accept(sanitize(row, self.secrets))
+                self.accept(sanitize(row, self.secrets), preceding_gap=preceding_gap)
+                preceding_gap = False
             self._read_supervisor()
             self._read_research()
             self.version += 1
