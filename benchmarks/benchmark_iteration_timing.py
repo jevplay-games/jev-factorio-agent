@@ -2,6 +2,7 @@
 from __future__ import annotations
 import argparse
 from contextlib import redirect_stdout
+from copy import deepcopy
 import hashlib
 import io
 import json
@@ -40,23 +41,33 @@ def benchmark(samples: int = 20) -> dict:
         with ResearchLog(directory/'research',RunConfiguration('mock','hierarchical','deterministic'),
                          repo_dir=ROOT,environ={}) as sink:
             loop._trace=CausalTrace(sink,'hierarchical');loop._trace.metrics=loop._performance
-            began,cbegan=time.perf_counter_ns(),time.process_time_ns()
+            wall=cpu=0
+            history=[]
             with redirect_stdout(io.StringIO()):
-                for _ in range(3):
+                for step in range(3):
+                    began,cbegan=time.perf_counter_ns(),time.process_time_ns()
                     result=loop.step()
-                    assert result['verified'] and loop.memory.pending is None
-            cpu,wall=time.process_time_ns()-cbegan,time.perf_counter_ns()-began
+                    cpu+=time.process_time_ns()-cbegan
+                    wall+=time.perf_counter_ns()-began
+                    if result.get('verified') is not True or loop.memory.pending is not None:
+                        raise RuntimeError(f'step {step + 1} failed verification or has pending state')
+                    history.append(deepcopy((backend.calls,loop.memory.solid_commitments)))
         os.fsync=fsync
-        assert verify_run(directory/'research')['complete']
+        if verify_run(directory/'research').get('complete') is not True:
+            raise RuntimeError('research verification incomplete')
         rows=[json.loads(line) for line in loop.log_file.read_text().splitlines()]
+        if len(rows)!=3:
+            raise RuntimeError('expected three gameplay records for timing validation')
         if name=='on':
-            assert len([r for r in rows if 'previous_iteration_timing' in r])==2
+            if 'previous_iteration_timing' in rows[0] or any('previous_iteration_timing' not in row for row in rows[1:]):
+                raise RuntimeError('missing or unexpected prior iteration timing')
             for row in rows[1:]:timing.validate_timing(row['previous_iteration_timing'])
         else:
-            assert all('previous_iteration_timing' not in r for r in rows)
-        invariant={'native_commands':backend.calls,'gameplay':backend.observe().for_jev(),
+            if any('previous_iteration_timing' in row for row in rows):
+                raise RuntimeError('unexpected prior iteration timing in off arm')
+        invariant=deepcopy({'paid_history':history,'native_commands':backend.calls,'gameplay':backend.observe().for_jev(),
             'paid_commitments':loop.memory.solid_commitments,'pending':loop.memory.pending,
-            'reservations':loop.memory.reservations,'failures':loop.memory.failures}
+            'reservations':loop.memory.reservations,'failures':loop.memory.failures})
         return wall,cpu,counts,loop.log_file.stat().st_size,invariant
     try:
         with tempfile.TemporaryDirectory(prefix='jev-timing-fixture-') as directory:
@@ -67,7 +78,8 @@ def benchmark(samples: int = 20) -> dict:
                     arms[name]['wall'].append(wall);arms[name]['cpu'].append(cpu)
                     arms[name]['syncs'].append(syncs);arms[name]['legacy_bytes'].append(size)
                     paired[name]=(syncs,invariant)
-                assert paired['off']==paired['on'],'Paid actions/state or sync barriers changed'
+                if paired['off']!=paired['on']:
+                    raise RuntimeError('Paid actions/state or sync barriers changed')
         return {'schema':1,'evidence_kind':'paired_synthetic_controller_and_real_local_writers',
             'samples_per_arm':samples,'iterations_per_sample':3,'order':'alternating_off_on_pairs',
             'paid_actions_state_and_sync_counts_equal':True,
@@ -79,6 +91,7 @@ def benchmark(samples: int = 20) -> dict:
                 'src/jev_factorio/research_log.py','src/jev_factorio/checkpoint_io.py',
                 'src/jev_factorio/operational_safety.py','benchmarks/benchmark_iteration_timing.py')},
             'limits':['No native game, provider or network latency.',
+                'Wall and CPU are sums of the three step calls; between-step evidence capture and validation are excluded.',
                 'On adds completed-prior timing bytes to legacy records; evidence bytes are not identical.',
                 'Checkpoint attempt IDs/timestamps differ; payment, pending, reservations and failures are compared.',
                 'The off arm is an offline benchmark override, not a live treatment switch.'],
