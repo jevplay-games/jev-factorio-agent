@@ -188,18 +188,41 @@ def profile_backend(backend):
     manager = getattr(instance, 'lua_script_manager', None)
     shared_manager_client = manager is not None and getattr(manager, 'rcon_client', None) is original
     profiled = ProfiledRcon(original, profile)
-    instance.rcon_client = profiled
-    if shared_manager_client:
-        manager.rcon_client = profiled
-    backend._observation_profile = profile
+    previous_profile = backend._observation_profile
+    instance_installed = manager_installed = profile_installed = False
+    primary_error = None
     try:
-        yield profile
-    finally:
-        instance.rcon_client = original
+        instance.rcon_client = profiled
+        instance_installed = True
         if shared_manager_client:
-            manager.rcon_client = original
-        backend._observation_profile = None
-        backend.last_observation_profile = profile.summary()
+            manager.rcon_client = profiled
+            manager_installed = True
+        backend._observation_profile = profile
+        profile_installed = True
+        yield profile
+    except BaseException as error:
+        primary_error = error
+        raise
+    finally:
+        cleanup_error = None
+
+        def attempt(operation):
+            nonlocal cleanup_error
+            try:
+                operation()
+            except BaseException as error:
+                if cleanup_error is None:
+                    cleanup_error = error
+
+        if instance_installed:
+            attempt(lambda: setattr(instance, 'rcon_client', original))
+        if manager_installed:
+            attempt(lambda: setattr(manager, 'rcon_client', original))
+        if profile_installed:
+            attempt(lambda: setattr(backend, '_observation_profile', previous_profile))
+            attempt(lambda: setattr(backend, 'last_observation_profile', profile.summary()))
+        if primary_error is None and cleanup_error is not None:
+            raise cleanup_error
 
 
 def parse_snapshot(raw: str, profile: ObservationProfile, *, schemas: tuple[int, ...] = (1,)) -> dict:
