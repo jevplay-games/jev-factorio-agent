@@ -156,8 +156,10 @@ claim precise bytes written during a partial write.
 
 The on/off benchmark alternates paired synthetic paid-route episodes through the
 real composed controller and real local checkpoint/research writers. It verifies
-identical native command sequences, paid commitments, pending/reservation/failure
-state and file/directory sync counts. New diagnostic bytes are expected, so it
+identical native command and paid commitment histories after every step, final
+pending/reservation/failure state and file/directory sync counts. Wall and CPU
+samples sum the three step calls; between-step evidence capture and validation
+are excluded. New diagnostic bytes are expected, so it
 does not claim identical legacy files. Tests distinguish busy Python computation
 from a sleeping fixture using broad CPU-versus-wall attribution assertions, not
 fragile tiny elapsed-time speed gates.
