@@ -38,12 +38,21 @@ class Controller:
             raise self.close_error
 
 
+async def record_cancellation(controller, state, recorded, **options):
+    try:
+        return await _run_async_controller_lifecycle(controller, state, **options)
+    except asyncio.CancelledError as error:
+        recorded.append(error)
+        raise
+
+
 @pytest.mark.parametrize('cancel_run', [False, True])
 def test_repeated_cancellation_waits_for_single_close(cancel_run):
     async def exercise():
         controller = Controller(wait_run=cancel_run)
         state = {'attempted': False}
-        task = asyncio.create_task(_run_async_controller_lifecycle(controller, state))
+        recorded = []
+        task = asyncio.create_task(record_cancellation(controller, state, recorded))
         await asyncio.wait_for(controller.run_entered.wait(), 1)
         if cancel_run:
             task.cancel('run cancelled')
@@ -54,9 +63,10 @@ def test_repeated_cancellation_waits_for_single_close(cancel_run):
             assert not task.done()
             assert not controller.completed
         controller.release_close.set()
-        with pytest.raises(asyncio.CancelledError) as caught:
+        with pytest.raises(asyncio.CancelledError):
             await task
-        assert caught.value.args == (('run cancelled' if cancel_run else 'cleanup cancelled'),)
+        assert len(recorded) == 1
+        assert recorded[0].args == (('run cancelled' if cancel_run else 'cleanup cancelled'),)
         assert controller.completed and controller.close_calls == 1
         assert controller.run_loop is controller.close_loop
         assert state['attempted']
@@ -71,7 +81,8 @@ def test_failure_precedence_and_close_diagnostics(run_failure, cancel_cleanup):
         run_error = ValueError('run failed') if run_failure else None
         close_error = RuntimeError('close failed')
         controller = Controller(run_error=run_error, close_error=close_error)
-        task = asyncio.create_task(_run_async_controller_lifecycle(controller, {'attempted': False}))
+        recorded = []
+        task = asyncio.create_task(record_cancellation(controller, {'attempted': False}, recorded))
         await asyncio.wait_for(controller.close_entered.wait(), 1)
         if cancel_cleanup:
             task.cancel('cleanup cancelled')
@@ -83,8 +94,12 @@ def test_failure_precedence_and_close_diagnostics(run_failure, cancel_cleanup):
             await task
         if run_failure:
             assert caught.value is run_error
-        if run_failure or cancel_cleanup:
+        if run_failure:
             assert caught.value.__cause__ is close_error
+        elif cancel_cleanup:
+            assert len(recorded) == 1
+            assert recorded[0].args == ('cleanup cancelled',)
+            assert recorded[0].__cause__ is close_error
         else:
             assert caught.value is close_error
         assert controller.completed and controller.close_calls == 1
@@ -111,7 +126,8 @@ def test_cancelled_run_retains_close_failure_as_cause():
     async def exercise():
         close_error = RuntimeError('close failed')
         controller = Controller(wait_run=True, close_error=close_error)
-        task = asyncio.create_task(_run_async_controller_lifecycle(controller, {'attempted': False}))
+        recorded = []
+        task = asyncio.create_task(record_cancellation(controller, {'attempted': False}, recorded))
         await asyncio.wait_for(controller.run_entered.wait(), 1)
         task.cancel('run cancelled')
         await asyncio.wait_for(controller.close_entered.wait(), 1)
@@ -119,11 +135,42 @@ def test_cancelled_run_retains_close_failure_as_cause():
         await asyncio.sleep(0)
         assert not task.done()
         controller.release_close.set()
-        with pytest.raises(asyncio.CancelledError) as caught:
+        with pytest.raises(asyncio.CancelledError):
             await task
-        assert caught.value.args == ('run cancelled',)
-        assert caught.value.__cause__ is close_error
+        assert len(recorded) == 1
+        assert recorded[0].args == ('run cancelled',)
+        assert recorded[0].__cause__ is close_error
         assert controller.completed and controller.close_calls == 1
         assert not [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+
+    asyncio.run(exercise())
+
+
+def test_recorded_cancellation_survives_replaced_task_exception():
+    async def exercise():
+        close_error = RuntimeError('close failed')
+        controller = Controller(wait_run=True, close_error=close_error)
+        recorded = []
+        task = asyncio.create_task(record_cancellation(controller, {'attempted': False}, recorded))
+        await asyncio.wait_for(controller.run_entered.wait(), 1)
+        task.cancel('run cancelled')
+        await asyncio.wait_for(controller.close_entered.wait(), 1)
+        controller.release_close.set()
+
+        # Model Python 3.10 replacing the exception at the task boundary.
+        async def await_with_replaced_exception():
+            try:
+                await task
+            except asyncio.CancelledError:
+                raise asyncio.CancelledError()
+
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await await_with_replaced_exception()
+        assert caught.value.args == ()
+        assert caught.value.__cause__ is None
+        assert isinstance(caught.value.__context__, asyncio.CancelledError)
+        assert len(recorded) == 1
+        assert recorded[0].args == ('run cancelled',)
+        assert recorded[0].__cause__ is close_error
 
     asyncio.run(exercise())
