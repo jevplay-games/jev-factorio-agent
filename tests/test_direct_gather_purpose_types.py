@@ -56,6 +56,29 @@ def test_equal_numeric_substitution_in_one_copy_is_not_current_purpose(where, fi
     assert repr(pair) == before
 
 
+@pytest.mark.parametrize('where,annotation,field', [
+    ('purpose', 'utility_power_prerequisite', 'consumer_unit'),
+    ('purpose', 'utility_power_prerequisite', 'observed_tick'),
+    ('purpose', 'economics', 'observed_tick'),
+    ('parent', 'economics', 'observed_tick'),
+])
+def test_float_in_one_late_annotation_withholds_witness(where, annotation, field):
+    state, data, _, plans = native_direct_parent_demand_plans(late_annotations=True)
+    parent, direct = plans
+    parent_materials = deepcopy(parent.materials)
+    direct_materials = deepcopy(direct.materials)
+    marker = direct_materials['direct_alternative_to_proposed_outpost']
+    source = parent_materials if where == 'parent' else marker['parent_purpose']
+    source[annotation][field] = float(source[annotation][field])
+    pair = [replace(parent, materials=parent_materials),
+            replace(direct, materials=direct_materials)]
+    before = repr(pair)
+    row = decision_support.candidate_evidence(state, data, pair)[direct.id]
+    assert row['direct_alternative_parent_demand_start_evidence'] is None
+    assert row['work_scope_provenance']['basis'] == 'current_parent_demand_not_verified'
+    assert repr(pair) == before
+
+
 @pytest.mark.parametrize('field', ['resource_inventory_now', 'target_inventory_after_this_step', 'observed_tick'])
 def test_invalid_gather_start_copy_withholds_witness(monkeypatch, field):
     state, data, _, plans = native_direct_parent_demand_plans()

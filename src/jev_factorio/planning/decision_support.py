@@ -2366,7 +2366,16 @@ def _direct_alternative_parent_demand_start_evidence(
     for key in ('utility_power_prerequisite', 'economics'):
         parent_value = parent_materials.get(key)
         if isinstance(parent_value, dict):
-            if purpose.get(key) != parent_value:
+            copied_value = purpose.get(key)
+            if not isinstance(copied_value, dict) or copied_value != parent_value:
+                return None
+            if key == 'utility_power_prerequisite':
+                # The native demand check validates the original utility annotation.
+                if (type(copied_value.get('consumer_unit')) is not int
+                        or type(copied_value.get('observed_tick')) is not int):
+                    return None
+            elif any('observed_tick' in value and type(value['observed_tick']) is not int
+                     for value in (parent_value, copied_value)):
                 return None
         elif key in purpose:
             return None
