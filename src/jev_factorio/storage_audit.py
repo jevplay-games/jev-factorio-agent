@@ -116,6 +116,8 @@ def _validate_sample(sample: dict) -> None:
                 or type(row.get("complete")) is not bool):
             raise ValueError("Malformed inventory root")
         path = _inventory_path(row.get("path"))
+        if os.name == "posix" and path == Path("/") and len(roots) > 1:
+            raise ValueError("Overlapping inventory root paths")
         if path in seen_paths:
             raise ValueError("Duplicate inventory root path")
         seen_paths.add(path)
@@ -123,6 +125,8 @@ def _validate_sample(sample: dict) -> None:
             target = _inventory_path(row["resolved_path"])
             if ".." in target.parts:
                 raise ValueError("Malformed resolved inventory root path")
+            if os.name == "posix" and path == Path("/") and target != path:
+                raise ValueError("Invalid resolved inventory root path")
             resolved.append(target)
         for field in ("device", "allocated_bytes", "logical_bytes", "entries",
                       "errors", "cross_filesystem_skips"):

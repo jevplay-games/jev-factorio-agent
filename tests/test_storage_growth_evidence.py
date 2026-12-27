@@ -1,5 +1,6 @@
 """Growth evidence validates snapshots without modifying inventory roots."""
 from copy import deepcopy
+import os
 
 import pytest
 
@@ -324,4 +325,37 @@ def test_malformed_resolved_path_rejected(samples, value):
     _, before, after = samples
     before["roots"]["other"]["resolved_path"] = value
     with pytest.raises(ValueError):
+        growth(before, after)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX root semantics")
+@pytest.mark.parametrize("side", [0, 1])
+@pytest.mark.parametrize("root_label", ["controller", "other"])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_posix_root_overlaps_every_other_supplied_path(samples, side, root_label, legacy):
+    _, before, after = samples
+    rows = (before, after)[side]["roots"]
+    other_label = "other" if root_label == "controller" else "controller"
+    rows[root_label]["path"] = "/"
+    rows[other_label]["path"] = "/data/deep/logs"
+    if legacy:
+        for row in rows.values():
+            del row["resolved_path"]
+    else:
+        rows[root_label]["resolved_path"] = "/different"
+        rows[other_label]["resolved_path"] = "/elsewhere"
+    with pytest.raises(ValueError, match="[Oo]verlap"):
+        growth(before, after)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX root semantics")
+@pytest.mark.parametrize("side", [0, 1])
+def test_posix_root_must_resolve_to_itself(samples, side):
+    _, before, after = samples
+    for sample in (before, after):
+        del sample["roots"]["other"]
+        sample["roots"]["controller"].update(path="/", resolved_path="/")
+    assert growth(before, after)["roots"]["controller"]["comparable"]
+    (before, after)[side]["roots"]["controller"]["resolved_path"] = "/elsewhere"
+    with pytest.raises(ValueError, match="resolved"):
         growth(before, after)
