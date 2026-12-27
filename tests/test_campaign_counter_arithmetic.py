@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from jev_factorio.campaign_progress import ProgressMonitor
+from jev_factorio.campaign_progress import ProgressMonitor, rate
 
 
 class Clock:
@@ -87,3 +87,21 @@ def test_large_rate_with_representable_result_and_bad_delivery():
     assert row['science_consumed_per_actor_minute'] == pytest.approx(1e308 / 30)
     assert row['verified_lab_delivery_delta'] is None
     assert row['science_delivered_per_actor_minute'] is None
+
+
+@pytest.mark.parametrize(('elapsed', 'expected'), [(10, 3e-323), (1800, None)])
+def test_subnormal_science_rates(elapsed, expected):
+    clock = Clock(); monitor = ProgressMonitor(window_seconds=1800, clock=clock); s = state()
+    update(monitor, s, {})
+    clock.value = elapsed; s.tick += 1
+    packs = {'automation-science-pack': 5e-324}
+    s.factory['consumed'] = packs.copy()
+    row = update(monitor, s, packs)
+    assert row['science_consumed_per_actor_minute'] == expected
+    assert row['science_delivered_per_actor_minute'] == expected
+    assert not row['no_science_consumption_alert']
+
+
+def test_subnormal_per_decision_rate_is_unknown_when_it_underflows():
+    assert rate(5e-324, 2) is None
+    assert rate(0, 2) == 0

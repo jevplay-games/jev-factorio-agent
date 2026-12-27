@@ -41,10 +41,11 @@ def rate(total, denominator, scale=1):
     if total is None or not denominator:
         return None
     try:
-        result = total / denominator * scale
+        scaled = total * scale
+        result = scaled / denominator if math.isfinite(scaled) else total / denominator * scale
     except OverflowError:
         return None
-    return result if math.isfinite(result) else None
+    return result if math.isfinite(result) and (result != 0 or total == 0) else None
 
 
 class ReplenishmentHistory:
