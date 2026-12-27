@@ -6,6 +6,7 @@ Only selected plans acquire intent; inspecting candidates is not a commitment.
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import replace
 import math
 
 from .planning import capital
@@ -42,7 +43,7 @@ def commit(loop, plan, snapshot):
         state = {'spec': deepcopy(spec), 'stage': marker['stage'], 'started_tick': snapshot.tick,
                  'deadline_tick': snapshot.tick + min(capital.MAX_INVESTMENT_TICKS,
                                                     max(7200, spec['investment_ticks'] * 4)),
-                 'unit_number': None, 'products_baseline': None}
+                 'unit_number': None, 'products_baseline': None, 'unpaid': True}
         loop.memory.capital_investment = state
         loop.memory.event('capital_committed', spec=deepcopy(spec), tick=snapshot.tick)
         loop._trace.emit('capital_committed', {'spec': spec, 'tick': snapshot.tick})
@@ -51,6 +52,36 @@ def commit(loop, plan, snapshot):
     if state['stage'] != marker['stage']:
         loop.memory.event('capital_stage', key=spec['key'], stage=marker['stage'], tick=snapshot.tick)
     state['stage'] = marker['stage']
+
+
+def fresh_unpaid_allowed(loop, plan, step, snapshot):
+    """Requalify only new, unspent intent, against the exact selected action."""
+    state = loop.memory.capital_investment
+    if not state or not state.get('unpaid') or not capital.matches(plan, state):
+        return True
+    # Ambiguous work owns its reconciliation, even for a provisional intent.
+    if _unresolved_work(loop.memory, snapshot):
+        return None
+    if not snapshot.factory.get('research'):
+        return False
+    try:
+        planner = getattr(loop, 'planner_type', ReadyWorkPlanner)(loop.catalog, snapshot, 'rocket_launch')
+        for candidate in capital.offers(planner):
+            spec = candidate.materials[capital.MARKER]['spec']
+            if spec['key'] != state['spec']['key'] or len(candidate.steps) != 1:
+                continue
+            proposed = candidate.steps[0]
+            if proposed.action == 'factory_craft' and step.action == 'factory_craft_job':
+                receipt = (step.parameters or {}).get('receipt')
+                if not isinstance(receipt, str) or not receipt:
+                    continue
+                proposed = replace(proposed, action='factory_craft_job', effect='craft_job_complete',
+                                   parameters={**proposed.parameters, 'receipt': receipt})
+            if proposed == step:
+                return True
+    except (ValueError, KeyError, TypeError):
+        return False
+    return False
 
 
 def observe(loop, snapshot):

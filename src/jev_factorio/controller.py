@@ -4705,6 +4705,14 @@ class HierarchicalLoop(AgentLoop):
             return self._record(snapshot, "verify", "Plan effects already observed", fresh, True)
         self.memory.step_index = index
         step = plan.steps[index]
+        from .capital_controller import fresh_unpaid_allowed, abandon as abandon_capital
+        admission = fresh_unpaid_allowed(self, plan, step, fresh)
+        if admission is None:
+            return self._record(snapshot, "observe", "Capital work awaits reconciliation", fresh)
+        if not admission:
+            abandon_capital(self, 'fresh_demand_changed')
+            self._fail_plan("Capital demand or payback changed before dispatch")
+            return self._record(snapshot, "observe", self.memory.reason, fresh)
         if not self._trace.call("precondition_checked",
                                 lambda: self._step_allowed(step, fresh)
                                 and self._investment_step_allowed(plan, step, fresh),
@@ -4726,6 +4734,13 @@ class HierarchicalLoop(AgentLoop):
             unit_number=unit if type(unit) is int and unit > 0 else None,
         )
         self._attempt_clock = (self.memory.attempt["id"], time.perf_counter())
+        # Once expenditure may be dispatched, retain its obligation on recovery.
+        from .planning import capital
+        investment = self.memory.capital_investment
+        if (investment and investment.get('unpaid') and capital.matches(plan, investment)
+                and (step.costs or step.action in {'factory_craft', 'factory_craft_job',
+                                                   'factory_place', 'factory_insert'})):
+            investment['unpaid'] = False
         # Write-ahead checkpoint: after a crash even a prepared command is
         # treated as potentially dispatched, never blindly replayed.
         self._save()
