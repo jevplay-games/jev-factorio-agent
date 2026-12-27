@@ -36,7 +36,7 @@ def test_valid_pair_keeps_distinct_parent_request_and_compiled_quantity():
 @pytest.mark.parametrize('mutation', [
     'parent_request', 'parent_step_resource', 'parent_step_layout', 'witness_resource',
     'witness_layout', 'witness_request_amount', 'witness_path', 'raw_path',
-    'local_inventory', 'carried_inventory', 'parent_intent', 'synchronized_intent',
+    'local_inventory', 'carried_inventory', 'gather_tick', 'parent_intent', 'synchronized_intent',
 ])
 def test_changed_facts_remove_objective_and_explanation(mutation):
     _, _, state, parent, gather = frontier()
@@ -52,6 +52,7 @@ def test_changed_facts_remove_objective_and_explanation(mutation):
     elif mutation == 'raw_path': row['raw_prerequisite']['planner_item_path'] = ['automation-science-pack', 'iron-plate', 'copper-ore']
     elif mutation == 'local_inventory': state['facts']['inventory']['automation-science-pack'] = 20
     elif mutation == 'carried_inventory': state['facts']['inventory']['copper-ore'] = 1
+    elif mutation == 'gather_tick': gather.materials['work_intent']['observed_tick'] -= 1
     elif mutation == 'parent_intent': parent.materials['work_intent']['scope'] = 'lookahead'
     else:
         parent.materials['work_intent']['scope'] = 'lookahead'
@@ -77,3 +78,27 @@ def test_assessed_parent_remains_evidence_only_and_explains_choice():
     assert choice['state']['local_objective_parent_plans'] == {parent.id: parent.to_dict()}
     assert HINT in choice['questions']['candidate']['instructions']
     assert record == before
+
+
+def test_scheduling_context_keeps_valid_direct_gather_target():
+    _, _, state, _, gather = frontier()
+    local = state['local_objective']
+    assert (local.get('candidate_targets', {}).get(gather.id)
+            or local['primary_target']) == gather.materials['local_objective']
+
+
+@pytest.mark.parametrize('version', [2, 3, 4])
+@pytest.mark.parametrize('packs', [0, 20])
+def test_stale_contract_only_keeps_historical_gather_hints(version, packs):
+    _, _, state, parent, gather = frontier()
+    contract = state['selection_contract']
+    contract['candidate_objective_binding'] = version
+    contract['observed_tick'] -= 1
+    state['facts']['inventory']['automation-science-pack'] = packs
+    packet, questions, _ = question_batch(state, [parent, gather], max_bytes=48000)
+    if version == 4:
+        local = packet['local_objective']
+        assert local['primary_target'] is None
+        assert gather.id not in local.get('candidate_targets', {})
+    for key in ('candidate', gather.id + '/useful_progress', gather.id + '/benefit'):
+        assert (HINT in questions[key]['instructions']) == (version < 4)

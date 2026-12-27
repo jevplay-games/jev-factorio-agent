@@ -1705,12 +1705,11 @@ def question_batch(state: dict, plans: list[Plan], max_bytes: int = 32000,
             facts, selected, evidence)
         # Version the projection in saved requests. Unmarked durable decisions
         # must still reconstruct their original questions exactly on restart.
-        bind_retained_targets = (
-            current_contract
-            and type(contract.get('candidate_objective_binding')) is int
-            and contract['candidate_objective_binding'] in (2, 3, 4))
-        bind_direct_parent = (bind_retained_targets
-                              and contract['candidate_objective_binding'] == 4)
+        binding = contract.get('candidate_objective_binding') if isinstance(contract, dict) else None
+        bind_retained_targets = current_contract and type(binding) is int and binding in (2, 3, 4)
+        # A stale version-four request must never fall back to historical demand hints.
+        requires_direct_parent = type(binding) is int and binding == 4
+        bind_direct_parent = current_contract and requires_direct_parent
         purpose_plans = list(selected)
         if bind_direct_parent and assessed_purpose_plans is not None:
             # Only the durable two-stage assessment supplies this argument.
@@ -1719,19 +1718,21 @@ def question_batch(state: dict, plans: list[Plan], max_bytes: int = 32000,
                               if p.id not in {candidate.id for candidate in selected}]
         context.pop('local_objective_parent_plans', None)
         candidate_targets = {}
+        direct_parent_targets = set()
         if current_contract and isinstance(source_goal, str):
             for plan in selected:
+                direct_parent = bind_direct_parent and _qualified_direct_parent_objective(
+                    plan, evidence.get(plan.id, {}), purpose_plans, facts)
                 target_document = candidate_target_objective(
                     plan, evidence.get(plan.id), tick, source_goal,
                     allow_power_promotion=(bind_retained_targets
                                            and contract['candidate_objective_binding'] in (3, 4)),
                     respect_power_intent=power_intent_scope,
-                    qualified_direct_parent=(bind_direct_parent
-                        and _qualified_direct_parent_objective(
-                            plan, evidence.get(plan.id, {}), purpose_plans, facts)))
+                    qualified_direct_parent=direct_parent)
                 if target_document is not None:
                     candidate_targets[plan.id] = target_document
-                    if bind_direct_parent:
+                    if direct_parent:
+                        direct_parent_targets.add(plan.id)
                         witness = evidence.get(plan.id, {}).get(
                             'direct_alternative_parent_demand_start_evidence')
                         parent_id = witness.get('parent_plan_id') if isinstance(witness, dict) else None
@@ -1748,7 +1749,8 @@ def question_batch(state: dict, plans: list[Plan], max_bytes: int = 32000,
             for target in candidate_targets.values()
         }
         candidate_target_mode = (
-            qualified_shared_parent is None and (had_candidate_targets or bind_retained_targets)
+            qualified_shared_parent is None
+            and (had_candidate_targets or bind_retained_targets or requires_direct_parent)
             and (not candidate_targets or len(candidate_targets) != len(selected)
                  or len(target_identities) != 1))
         if isinstance(local, dict):
@@ -2012,8 +2014,7 @@ def question_batch(state: dict, plans: list[Plan], max_bytes: int = 32000,
                 "local-target completion, outpost payback, electricity, or research "
                 "completion. Later steps need fresh native checks. A contrary "
                 "current fact can make usefulness unsupported or lower benefit."
-                if (_qualified_direct_parent_objective(plan, row, purpose_plans, facts)
-                    if bind_direct_parent else
+                if (plan.id in direct_parent_targets if requires_direct_parent else
                     _qualified_direct_parent_demand(plan, row, purpose_plans, facts)) else "")
             if direct_parent_hint:
                 questions['candidate']['instructions'] += (

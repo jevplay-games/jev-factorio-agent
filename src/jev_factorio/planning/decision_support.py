@@ -4476,7 +4476,8 @@ def scheduling_context(snapshot, catalog, plans, goal: str) -> dict:
             plan, evidence.get(plan.id), snapshot.tick, goal, allow_power_promotion=True,
             qualified_direct_parent=_qualified_direct_parent_objective(
                 plan, evidence.get(plan.id, {}), plans,
-                {'tick': snapshot.tick, 'session_id': snapshot.session_id}))
+                {'tick': snapshot.tick, 'session_id': snapshot.session_id,
+                 'inventory': snapshot.inventory}))
         if target is not None:
             candidate_targets[plan.id] = target
     target_identities = {
