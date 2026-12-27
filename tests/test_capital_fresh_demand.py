@@ -217,3 +217,108 @@ def test_new_native_queue_preserves_unpaid_intent(tmp_path):
     assert loop.memory.capital_investment['unpaid'] is True
     assert loop.memory.active_plan is not None
     assert not any(e['kind'] == 'capital_abandoned' for e in loop.memory.history)
+
+@pytest.mark.parametrize('rejection', ['storage', 'maintenance', 'cancelled', 'ambiguous'])
+def test_pre_entry_rejection_restores_unpaid_on_restart(tmp_path, rejection, monkeypatch):
+    from threading import Event
+    from jev_factorio.controller import DispatchCancelledBeforeEntry
+    from jev_factorio.operational_safety import StoragePressure, MaintenanceAdmissionClosed
+
+    data, state = scenario()
+    backend = ChangingBackend(data, state)
+    path = tmp_path / 'campaign.json'
+    loop = make_loop(backend, path, primary=lambda s: wait(data, s))
+    cancelled = Event()
+    cancelled.set()
+    monkeypatch.setattr(loop, '_async_execution_context', lambda: {
+        'cancelled': cancelled, 'dispatch_entered': rejection == 'ambiguous'})
+
+    def reject(*args, **kwargs):
+        if rejection in {'cancelled', 'ambiguous'}:
+            loop.memory.attempt['dispatch_phases']['dispatch'] = {
+                'status': 'failed', 'error_code': ('cancelled_before_entry'
+                                                   if rejection == 'cancelled' else 'unknown')}
+            raise DispatchCancelledBeforeEntry
+        raise {'storage': StoragePressure, 'maintenance': MaintenanceAdmissionClosed}[rejection]()
+
+    monkeypatch.setattr(loop._trace, 'dispatch', reject)
+    loop.step()
+    assert not backend.calls
+    assert loop.memory.capital_investment['unpaid'] is (rejection != 'ambiguous')
+    remove_research(state)
+    resumed = make_loop(backend, path, resume=True, primary=lambda s: wait(data, s))
+    resumed.step()
+    assert not backend.calls
+    if rejection == 'ambiguous':
+        assert resumed.memory.capital_investment['unpaid'] is False
+        assert resumed.memory.pending
+    else:
+        assert resumed.memory.capital_investment is None
+
+
+@pytest.mark.parametrize('change,dispatch', [('tick', True), ('quantity', False), ('source', False)])
+def test_transfer_admission_tracks_action_not_clock(tmp_path, change, dispatch):
+    from test_factory import machine
+    data, state = scenario()
+    state.inventory['iron-plate'] = 0
+    state.factory['entities']['recipe:iron-plate'] = machine(
+        output={'iron-plate': 10}, unit_number=73)
+
+    def advance(s):
+        s.tick += 1
+        for capability in ('input_routes', 'output_buffers', 'mining_outposts'):
+            if capability in s.factory:
+                s.factory[capability]['tick'] = s.tick
+        if change == 'quantity':
+            s.factory['entities']['recipe:iron-plate']['output']['iron-plate'] = 8
+        elif change == 'source':
+            s.factory['entities']['recipe:iron-plate']['output']['iron-plate'] = 0
+
+    backend = ChangingBackend(data, state, advance)
+    loop = make_loop(backend, tmp_path / 'campaign.json', primary=lambda s: wait(data, s))
+    loop.step()
+    if dispatch:
+        assert backend.calls[0][0] == 'factory_extract'
+        assert backend.calls[0][1]['receipt'] == '1000:factory_extract:recipe:iron-plate:iron-plate'
+    else:
+        assert backend.calls == []
+        assert loop.memory.capital_investment is None
+
+
+def test_transfer_receipt_normalization_is_strict():
+    from dataclasses import replace
+    from jev_factorio.capital_controller import _same_planned_step
+    from jev_factorio.planning.ready_work import ReadyWorkPlanner
+
+    data, state = scenario()
+    selected = ReadyWorkPlanner(data, state, 'rocket_launch')._transfer(
+        'recipe:iron-plate', 'iron-plate', 10, extracting=True).steps[0]
+    def change(**parameters):
+        return replace(selected, parameters={**selected.parameters, **parameters})
+    assert _same_planned_step(selected, change(receipt='1001:factory_extract:recipe:iron-plate:iron-plate'))
+    assert not _same_planned_step(selected, change(quantity=9, receipt='1001:factory_extract:recipe:iron-plate:iron-plate'))
+    assert not _same_planned_step(selected, change(role='other', receipt='1001:factory_extract:other:iron-plate'))
+    assert not _same_planned_step(selected, change(receipt='abc:factory_extract:recipe:iron-plate:iron-plate'))
+    assert not _same_planned_step(selected, change(receipt=':factory_extract:recipe:iron-plate:iron-plate'))
+
+
+def test_rejection_after_payment_keeps_paid_marker(tmp_path, monkeypatch):
+    from jev_factorio.operational_safety import StoragePressure
+    from test_capital_investments import offer
+
+    data, state = scenario()
+    backend = ChangingBackend(data, state)
+    path = tmp_path / 'campaign.json'
+    loop = make_loop(backend, path, primary=lambda s: wait(data, s))
+    loop.step()
+    assert loop.memory.capital_investment['unpaid'] is False
+    backend.advance()
+    resumed = make_loop(backend, path, resume=True, primary=lambda s: offer(data, s))
+    def reject(*args, **kwargs):
+        raise StoragePressure()
+    monkeypatch.setattr(resumed._trace, 'dispatch', reject)
+    resumed.step()
+    assert resumed.memory.capital_investment['unpaid'] is False
+    from jev_factorio.memory import CampaignMemory
+    reloaded = CampaignMemory.load(path, state.session_id, 'rocket_launch')
+    assert reloaded.capital_investment['unpaid'] is False

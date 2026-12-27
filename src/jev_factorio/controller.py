@@ -4737,9 +4737,10 @@ class HierarchicalLoop(AgentLoop):
         # Once expenditure may be dispatched, retain its obligation on recovery.
         from .planning import capital
         investment = self.memory.capital_investment
-        if (investment and investment.get('unpaid') and capital.matches(plan, investment)
+        cleared_unpaid = bool(investment and investment.get('unpaid') and capital.matches(plan, investment)
                 and (step.costs or step.action in {'factory_craft', 'factory_craft_job',
-                                                   'factory_place', 'factory_insert'})):
+                                                   'factory_place', 'factory_insert'}))
+        if cleared_unpaid:
             investment['unpaid'] = False
         # Write-ahead checkpoint: after a crash even a prepared command is
         # treated as potentially dispatched, never blindly replayed.
@@ -4785,6 +4786,8 @@ class HierarchicalLoop(AgentLoop):
             self.memory.event(reason, attempt_id=self.memory.attempt["id"], tick=fresh.tick)
             self._finish_attempt(fresh, reason)
             self.memory.pending = None
+            if cleared_unpaid:
+                investment['unpaid'] = True
             self._trace.clear_pending()
             return self._record(snapshot, "observe", reason, fresh)
         except DispatchCancelledBeforeEntry:
@@ -4813,6 +4816,8 @@ class HierarchicalLoop(AgentLoop):
                               plan_id=plan.id, step_index=index, tick=fresh.tick)
             self._finish_attempt(fresh, "cancelled_before_dispatch")
             self.memory.pending = None
+            if cleared_unpaid:
+                investment['unpaid'] = True
             self._trace.clear_pending()
             self._save()
             return self._record(

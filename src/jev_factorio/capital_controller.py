@@ -77,11 +77,30 @@ def fresh_unpaid_allowed(loop, plan, step, snapshot):
                     continue
                 proposed = replace(proposed, action='factory_craft_job', effect='craft_job_complete',
                                    parameters={**proposed.parameters, 'receipt': receipt})
-            if proposed == step:
+            if _same_planned_step(proposed, step):
                 return True
     except (ValueError, KeyError, TypeError):
         return False
     return False
+
+
+def _same_planned_step(proposed, selected):
+    """Ignore only the tick in receipts of the factory transfer planner."""
+    if proposed.action in {'factory_extract', 'factory_insert'} and proposed.action == selected.action:
+        def normalized(step):
+            parameters = step.parameters or {}
+            receipt = parameters.get('receipt')
+            suffix = f":{step.action}:{parameters.get('role')}:{parameters.get('item')}"
+            if not isinstance(receipt, str) or not receipt.endswith(suffix):
+                return None
+            tick = receipt[:-len(suffix)]
+            if not tick or not tick.isascii() or not tick.isdecimal():
+                return None
+            return replace(step, parameters={**parameters, 'receipt': suffix})
+        first, second = normalized(proposed), normalized(selected)
+        if first is not None and second is not None:
+            return first == second
+    return proposed == selected
 
 
 def observe(loop, snapshot):
