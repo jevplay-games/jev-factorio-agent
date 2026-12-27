@@ -745,6 +745,7 @@ class Tail:
         self.pending = b""
         self.dropping = False
         self.last_sizes: list[int] = []
+        self.last_items: list[tuple[str, dict | None, int]] = []
         self.status = "waiting"
         self.invalid = 0
         self.reset = False
@@ -753,6 +754,7 @@ class Tail:
     def poll(self) -> list[dict]:
         self.reset = False
         self.last_sizes = []
+        self.last_items = []
         try:
             with open_regular(self.path) as stream:
                 info = os.fstat(stream.fileno())
@@ -781,6 +783,7 @@ class Tail:
                 self.dropping = False
                 continue
             if not line.strip():
+                self.last_items.append(("blank", None, len(line) + 1))
                 continue
             try:
                 if len(line) > MAX_LINE:
@@ -790,12 +793,15 @@ class Tail:
                     raise ValueError("non-object")
                 records.append(value)
                 self.last_sizes.append(len(line) + 1)
+                self.last_items.append(("row", value, len(line) + 1))
             except (ValueError, UnicodeError, RecursionError):
                 self.invalid += 1
+                self.last_items.append(("invalid", None, len(line) + 1))
         if len(self.pending) > MAX_LINE:
             self.pending = b""
             self.dropping = True
             self.invalid += 1
+            self.last_items.append(("invalid", None, 0))
         return records
 
 
@@ -823,7 +829,6 @@ class Monitor:
         self._dashboard_decoder = WaitRecordDecoder("dashboard")
         self._legacy_decoder = WaitRecordDecoder("gameplay")
         self.reconstruction_status = "waiting_for_anchor"
-        self._tail_invalid_seen = 0
         # None until the first observation; research already done then has no known tick.
         self.research_seen: dict[str, int | None] | None = None
         self.research_seen_version: str | None = None
@@ -1018,10 +1023,7 @@ class Monitor:
 
     def poll(self) -> None:
         with self.lock:
-            previous_invalid = self.tail.invalid
-            rows = self.tail.poll()
-            invalid_added = self.tail.invalid > previous_invalid
-            self._tail_invalid_seen = self.tail.invalid
+            self.tail.poll()
             if self.tail.reset:
                 self.events.clear()
                 self.view, self.last_run, self.last_seq, self.research_seen = {}, None, 0, None
@@ -1029,11 +1031,15 @@ class Monitor:
                 self._dashboard_decoder.reset()
                 self._legacy_decoder.reset()
                 self.reconstruction_status = "waiting_for_anchor"
-            if invalid_added:
-                # A skipped malformed line could have been the required full
-                # anchor. Require the next full decision record to re-sync.
-                self._mark_reconstruction_gap()
-            for row, raw_size in zip(rows, self.tail.last_sizes):
+            for kind, row, raw_size in self.tail.last_items:
+                if kind == "invalid":
+                    self._mark_reconstruction_gap()
+                    continue
+                if kind == "blank":
+                    decoder = self._legacy_decoder if self.legacy else self._dashboard_decoder
+                    decoder.skip(raw_size)
+                    continue
+                assert row is not None
                 try:
                     if self.legacy:
                         row = self._legacy_decoder.decode(row, raw_size, anchor_candidate=True)
