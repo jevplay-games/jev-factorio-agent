@@ -255,6 +255,8 @@ def validate_timing(value: object) -> dict:
     requests=value['native_io']['command_calls']+value['native_io']['batch_calls']
     if any(value['native_io'][k]>requests for k in ('failed_calls','unknown_request_size_calls','unknown_response_size_calls')):
         raise ValueError('Invalid native operation counts')
+    if not requests and any(value['native_io'][k] for k in ('request_bytes', 'response_bytes')):
+        raise ValueError('Native bytes without operations')
     if value['partition_complete']:
         if value['thread_clock'] != 'thread_time_ns':
             raise ValueError('Thread clock unavailable')
@@ -269,6 +271,14 @@ def validate_timing(value: object) -> dict:
                 raise ValueError('Invalid timing nesting')
         if 'iteration' not in phases or phases['iteration']['calls'] != 1:
             raise ValueError('Missing iteration root')
+        if phases['iteration']['failed'] != int(value['status'] == 'error'):
+            raise ValueError('Iteration status does not reconcile')
+        native_rows = [phases.get(name, {'calls': 0, 'failed': 0})
+                       for name in ('native_command', 'native_batch')]
+        if (any(row['calls'] != value['native_io'][key]
+                for row, key in zip(native_rows, ('command_calls', 'batch_calls')))
+                or sum(row['failed'] for row in native_rows) != value['native_io']['failed_calls']):
+            raise ValueError('Native operations do not reconcile')
         for clock,total in value['totals_ns'].items():
             if phases['iteration'][clock+'_inclusive_ns'] != total:
                 raise ValueError('Invalid iteration root total')
