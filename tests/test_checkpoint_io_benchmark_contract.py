@@ -23,13 +23,25 @@ def memory_type(monkeypatch):
 
 @pytest.mark.parametrize('repeats', [1, 4])
 def test_valid_report(repeats):
+    check_valid_report(repeats)
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Native reports already omit directory syncs')
+def test_file_only_report(monkeypatch):
+    with monkeypatch.context() as patch:
+        patch.setattr(os, 'name', 'nonposix')
+        check_valid_report(4)
+
+
+def check_valid_report(repeats):
     report = benchmark_module.benchmark(repeats)
     assert report['synthetic_only'] is True
     repeated, changed = report['cases']
     for case, is_changed, count in [(repeated, False, 1), (changed, True, repeats)]:
         assert case['changed_every_save'] is is_changed
         assert case['save_calls'] == repeats
-        assert case['fsync_calls'] == {'file': count, 'directory': count}
+        directory_count = count if os.name == 'posix' else 0
+        assert case['fsync_calls'] == {'file': count, 'directory': directory_count}
         assert case['elapsed_ns'] > 0
         assert case['checkpoint_bytes'] > 0
         assert len(case['final_sha256']) == 64
