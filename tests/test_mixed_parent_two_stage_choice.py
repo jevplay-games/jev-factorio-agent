@@ -101,7 +101,7 @@ def test_qualified_mixed_frontier_survives_two_stage_choice(chosen_index):
     assert transfer['paid_quantity_to_transfer'] == 13
     assert transfer['recipe_dependency_chain']['local_target'] == rows[kit]['local_target']
     assert transfer['recipe_dependency_chain']['edges'][-1]['product'] == 'iron-plate'
-    assert 'recipe_input_transfer_start_evidence' not in rows[pickup]
+    assert rows[pickup]['recipe_input_transfer_start_evidence'] is None
     assert 'recipe_dependency_chain' in rows[pickup]['bootstrap_output_pickup_start_evidence']
     assert set(request['questions']['candidate']['criteria']) == {kit, pickup, 'observe'}
     assert set(state['candidate_plans']) == {kit, pickup}
@@ -116,3 +116,30 @@ def test_stale_parent_proof_does_not_produce_a_qualified_comparison():
     assert 'shared_parent_comparison' not in request['state']
     assert request['state']['local_objective']['kind'] != 'qualified_shared_parent_branches'
     assert set(request['questions']['candidate']['criteria']) == {p.id for p in plans} | {'observe'}
+
+
+@pytest.mark.parametrize('retained_index', [0, 1])
+def test_choice_rebuilds_evidence_for_only_the_qualified_branch(retained_index):
+    plans, _, _, record = prepare_frontier()
+    retained, rejected = plans[retained_index].id, plans[1 - retained_index].id
+    record['assessment'] = MockJevClient().evaluate(*protocol.assessment_request(record))
+    record['assessment'][rejected + '/needs_observation']['noul'] = 0.8
+    original = deepcopy(record)
+    request = protocol.choice_request(record)
+    assert record == original
+    state = request['state']
+    assert set(request['questions']['candidate']['criteria']) == {retained, 'observe'}
+    assert set(state['candidate_evidence']) == set(state['candidate_plans']) == {retained}
+    assert 'shared_parent_comparison' not in state
+    assert 'shared_plan_materials' not in state
+    assert state['local_objective']['kind'] != 'qualified_shared_parent_branches'
+    assert state['local_objective']['primary_target'] == state['candidate_evidence'][retained]['local_target']
+
+
+def test_rehashed_compact_request_still_requires_exact_reconstruction():
+    _, _, _, record = prepare_frontier()
+    prepared = record['prepared']
+    prepared['context']['shared_parent_comparison']['observed_tick'] += 1
+    record['prepared_sha256'] = protocol.digest({'binding': record['binding'], 'prepared': prepared})
+    with pytest.raises(ValueError, match='complete candidate evidence'):
+        protocol.validate(record, record['binding']['session_id'], 'rocket_launch')
