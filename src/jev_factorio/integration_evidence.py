@@ -32,7 +32,7 @@ from .solid_funding_evidence import funding_history_issues
 from .planning import capital
 from .telemetry import validate_phase
 
-SCHEMA = 'jev-factorio.integration-evidence.v1'
+SCHEMA = 'jev-factorio.integration-evidence.v2'
 TRIAL_SCHEMA = 'jev-factorio.integration-trial.v1'
 TRIAL_SCHEMA_V2 = 'jev-factorio.integration-trial.v2'
 TRIAL_SCHEMA_V3 = 'jev-factorio.integration-trial.v3'

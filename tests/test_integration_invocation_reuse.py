@@ -44,6 +44,24 @@ def test_relabelled_source_does_not_hide_reused_invocation(tmp_path):
     assert 'baseline-process' not in json.dumps([first, second, result, file_result])
 
 
+@pytest.mark.parametrize('legacy_arms', [(0,), (1,), (0, 1)])
+def test_legacy_reports_cannot_be_compared_with_new_hashes(legacy_arms):
+    baseline, _ = paired()
+    treatment = deepcopy(baseline)
+    treatment[1]['arm'] = 'treatment'
+    change_source(treatment)
+    arms = (baseline, treatment)
+    reports = [report.analyze_rows(*arm) for arm in arms]
+    assert reports[0]['evidence_sha256'] != reports[1]['evidence_sha256']
+    assert reports[0]['invocation_sha256'] == reports[1]['invocation_sha256']
+    for index in legacy_arms:
+        reports[index]['schema'] = 'jev-factorio.integration-evidence.v1'
+        reports[index]['invocation_sha256'] = report.sha256(
+            report.canonical(report._identity(arms[index][0][0])))
+    with pytest.raises(ValueError, match='Report is not bound'):
+        report.compare(*reports, baseline[1], treatment[1])
+
+
 def test_distinct_invocation_can_compare_different_source():
     arms = paired(stalled_baseline=True)
     change_source(arms[1])
