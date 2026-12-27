@@ -63,10 +63,12 @@ local ok,reason=pcall(function()
     need(script.active_mods.base=="2.0.77" and size(script.active_mods,8)==1,"native_version")
     local rt=jev_fle_runtime
     need(rt and rt.campaign and rt.solid_routes and rt.native_installation
-        and rt.native_installation.assets and rt.native_installation.assets.solid_routes==
+        and rt.native_installation.assets and (rt.native_installation.assets.solid_routes==
         "88b8f605e439a1f16783b9f9cc1e222f002f6be6e9b27494dbc309dce55b5809"
+        or rt.native_installation.assets.solid_routes==
+        "52c0d7e3a9b9761ea7b436d74ce2d3a8c80c1cc2b843a9af1927d2adb97a2020")
         and (rt.native_installation.profile=="e759-observation-v2-water-origin-v4"
-             or rt.native_installation.profile=="e759-observation-v2-water-origin-v4-manual-cycle-v5")
+             or rt.native_installation.profile=="e759-observation-v2-water-origin-v4-manual-cycle-v5-connector-observer-v1")
         and rt.solid_routes.protocol==1 and rt.solid_routes.implementation_revision==4
         and rt.solid_routes.contract_family=="straight-solid-corridor-v1","installed_source")
     local c,r=rt.campaign,rt.solid_routes

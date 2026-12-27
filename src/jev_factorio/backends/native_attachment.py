@@ -39,6 +39,9 @@ PINNED_ASSETS = {
     'coal_supply': '3ec3b94b03c86cf963328ef9a6f75551ab285968ccfd50d2e2a25c72e89a242e',
     'successors': '7cd7999d3a4fee0faeb157c81487091b05366d919e17f34ae51a3061274d90ae',
 }
+# Reviewed revisions: the historical file is kept solely for source
+# qualification, never installed over a running closure.
+SOLID_ROUTES_CURRENT_SHA256 = '52c0d7e3a9b9761ea7b436d74ce2d3a8c80c1cc2b843a9af1927d2adb97a2020'
 OPTIONAL_ASSETS = {'coal_manual_journal_v1', 'coal_manual_cycle_v2',
                    'connector_observer_bridge_v1', BOOTSTRAP_MODULE}
 
@@ -513,11 +516,23 @@ def _asset_source(name, profile=False):
     return files('jev_factorio').joinpath('lua/' + name + '.lua')
 
 
+def _solid_source_matches(digest):
+    if digest == PINNED_ASSETS['solid_routes']:
+        source = files('jev_factorio').joinpath('lua/solid_routes_legacy_e759.lua')
+    elif digest == SOLID_ROUTES_CURRENT_SHA256:
+        source = _asset_source('solid_routes')
+    else:
+        return False
+    return source.is_file() and hashlib.sha256(source.read_bytes()).hexdigest() == digest
+
+
 def _retained_profile_asset_matches(name, value, profile):
-    """Keep the original profile pins while recognizing only the new launch asset."""
+    """Keep profile pins and recognize the reviewed launch and solid revisions."""
     if name == 'launch_readiness':
         return (type(value) is str
                 and value in {PINNED_ASSETS[name], launch_readiness_sha256()})
+    if name == 'solid_routes':
+        return _solid_source_matches(value)
     if profile in {LEGACY_OBSERVATION_PROFILE, EXPANDED_OBSERVATION_PROFILE,
                    WATER_ORIGIN_OBSERVATION_PROFILE}:
         expected = {
@@ -934,6 +949,10 @@ def readback(client, *, receipt_path=None, connector_witness_path=None,
                      or result['connector_observer_bridge_qualified'] is not True)):
             raise RuntimeError('Connector ownership observer bridge requires reconciliation')
         for name, expected in native['assets'].items():
+            if name == 'solid_routes':
+                if not _solid_source_matches(expected):
+                    raise RuntimeError('Native Lua source differs from installed manifest')
+                continue
             source = _asset_source(name, profile)
             if profile in {LEGACY_OBSERVATION_PROFILE, EXPANDED_OBSERVATION_PROFILE,
                            WATER_ORIGIN_OBSERVATION_PROFILE, MANUAL_CYCLE_PROFILE,
@@ -995,9 +1014,13 @@ def require_asset(attachment, name):
         raise RuntimeError('Required native capability was not installed in this session')
     manifest = attachment.get('native_installation')
     profile = manifest.get('profile') if isinstance(manifest, dict) else False
-    asset = _asset_source(name, profile).read_bytes()
     expected = (manifest['assets'].get(name) if isinstance(manifest, dict)
                 else PINNED_ASSETS.get(name))
+    if name == 'solid_routes':
+        if not _solid_source_matches(expected):
+            raise RuntimeError('Native Lua source differs from the verified installed revision')
+        return True
+    asset = _asset_source(name, profile).read_bytes()
     if (isinstance(manifest, dict) and type(profile) is str
             and profile in _RETAINED_PROFILES
             and name in PINNED_ASSETS
