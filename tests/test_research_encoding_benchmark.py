@@ -62,14 +62,17 @@ def test_mismatched_sync_counts_fail(monkeypatch, kind):
     def extra_sync(self, *args, **kwargs):
         if self.run_dir.name == 'reference_v1':
             path = self.run_dir if kind == 'directory' else self.run_dir / 'events.jsonl'
-            fd = os.open(path, os.O_RDONLY)
+            fd = os.open(path, os.O_RDONLY if kind == 'directory' else os.O_RDWR)
             try:
+                if kind == 'file':
+                    # Exercise Windows' write-access requirement without changing the log.
+                    os.write(fd, b'')
                 os.fsync(fd)
             finally:
                 os.close(fd)
         return finish(self, *args, **kwargs)
     monkeypatch.setattr(bench.log.ResearchLog, 'finish', extra_sync)
-    with pytest.raises((ValueError, RuntimeError)):
+    with pytest.raises(RuntimeError, match='Matched writer sync counts differ'):
         bench.benchmark(20)
 
 
