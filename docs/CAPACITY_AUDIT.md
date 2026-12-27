@@ -237,3 +237,24 @@ deleted memberships: <https://docs.kernel.org/admin-guide/cgroup-v2.html>.
 No process migration is performed by these tests; only disposable fixture files
 are changed at known read boundaries. Repeat the actual controller/host audit
 through the existing operational owner for #97/#92 acceptance.
+
+## Membership across a comparison interval
+
+`target_binding` and `capacity.scope` describe the final sample. The separate
+`interval_target_binding` assesses the bounded endpoint evidence from both
+samples. Two individually stable membership reads do not establish that the
+same leaf was selected at both endpoints. With matching selection modes and a
+known unchanged boot, matching retained leaf directory identities give
+`observed_stable`; different identities give `changed`. A binding observed to
+change within either sample also gives `changed`, while a changed boot gives
+`epoch_changed`. Explicitly unbound selection is `explicit_unbound`. Missing or
+legacy bindings, incompatible selection modes, missing boot or leaf identity
+leave continuity `unknown` when no stronger evidence applies. No path, inode,
+boot epoch or arbitrary binding metadata is included in the report.
+
+This assessment does not modify the final capacity view or invalidate separately
+qualified ancestor counter deltas. Those deltas describe each cgroup level, not
+controller-specific activity. Endpoint checks are sequential, not atomic: they
+cannot detect a move and return between reads, prove unchanged settings or
+protect against PID reuse. They are not host identity attestation or a native
+acceptance result.
