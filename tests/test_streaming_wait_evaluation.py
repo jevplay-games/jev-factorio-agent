@@ -1,0 +1,120 @@
+import copy
+import json
+import weakref
+
+import pytest
+
+from attempt_helpers import ReceiptBackend, controller, install_plan
+from jev_factorio import evaluation, wait_record_codec as codec
+from test_wait_record_codec import gameplay
+
+
+def write_compact(path, rows):
+    encoder = codec.Encoder("gameplay")
+    lines = []
+    for row in rows:
+        prepared = encoder.prepare(row, wait=True)
+        line = codec.encode_line(prepared)
+        encoder.commit(prepared, len(line))
+        lines.append(line)
+    path.write_bytes(b"".join(lines))
+    return lines
+
+
+def test_compact_summary_cli_and_row_lifetimes(monkeypatch, tmp_path, capsys):
+    backend = ReceiptBackend()
+    install_plan(monkeypatch, backend)
+    actual = controller(tmp_path, backend).step()
+    row = gameplay(1)
+    row.update(attempt=None, attempt_outcomes=actual["attempt_outcomes"],
+               requested_model="mock", model_call=True, usage={"input_tokens": 3},
+               resolved_model="z")
+    row["state"]["factory"]["produced"] = {"iron": 4}
+    row["after_state"]["factory"]["produced"] = {"iron": 4}
+    rows = []
+    for i in range(30):
+        item = copy.deepcopy(row)
+        item["state"]["tick"] = item["after_state"]["tick"] = i
+        item["model_call"] = i % 2 == 0
+        item["after_state"]["factory"]["produced"]["iron"] = 4 + i
+        item["state"]["factory"]["produced"]["iron"] = 4 + max(0, i - 1)
+        rows.append(item)
+    path = tmp_path / "compact.jsonl"
+    lines = write_compact(path, rows)
+    assert sum(codec.MARKER in json.loads(line) for line in lines) > 20
+    assert sum(codec.MARKER not in json.loads(line) for line in lines) >= 2
+    assert evaluation.read_records(path) == rows
+
+    class Tracked(dict):
+        pass
+
+    original = codec.iter_stream
+    refs = []
+
+    def tracked(*args, **kwargs):
+        for record in original(*args, **kwargs):
+            wrapped = Tracked(record)
+            refs.append(weakref.ref(wrapped))
+            assert sum(ref() is not None for ref in refs) <= 3
+            yield wrapped
+
+    monkeypatch.setattr(codec, "iter_stream", tracked)
+    summary = evaluation.summarize(path)
+    assert summary["records"] == 30
+    assert summary["model_calls"] == 15
+    assert summary["input_tokens"] == 45
+    assert summary["identified_attempts"] == 1
+    assert summary["verified_actions"] == 1
+    assert summary["observed_production_delta"] == {"iron": 29}
+    assert summary["models"] == ["z"]
+    capsys.readouterr()
+    evaluation.cli([str(path)])
+    assert json.loads(capsys.readouterr().out) == [summary]
+    assert all(ref() is None for ref in refs)
+
+
+def test_missing_or_decreasing_counters_still_validate_later_rows(tmp_path):
+    first = gameplay(1)
+    first.update(attempt=None, attempt_outcomes=[])
+    first["state"]["factory"]["produced"] = {"iron": 5}
+    first["after_state"]["factory"]["produced"] = {"iron": 4}
+    missing = copy.deepcopy(first)
+    missing["state"]["factory"].pop("produced")
+    path = tmp_path / "missing.jsonl"
+    write_compact(path, [first, missing])
+    assert evaluation.summarize(path)["observed_production_delta"] is None
+    corrupt = copy.deepcopy(first)
+    corrupt["after_state"]["factory"]["produced"] = {"iron": True}
+    write_compact(path, [first, missing, corrupt])
+    with pytest.raises(ValueError, match="Invalid production counter"):
+        evaluation.summarize(path)
+
+
+def test_late_corruption_and_identity_conflicts_fail(monkeypatch, tmp_path, capsys):
+    backend = ReceiptBackend()
+    install_plan(monkeypatch, backend)
+    actual = controller(tmp_path, backend).step()
+    row = gameplay(1)
+    row.update(attempt=None, attempt_outcomes=actual["attempt_outcomes"])
+    path = tmp_path / "bad.jsonl"
+    conflict = copy.deepcopy(row)
+    conflict["attempt_outcomes"][0]["plan_id"] += "-different"
+    write_compact(path, [row] * 15 + [conflict])
+    with pytest.raises(ValueError, match="Conflicting attempt identity"):
+        evaluation.summarize(path)
+    changed = copy.deepcopy(row)
+    changed["requested_model"] = "other"
+    write_compact(path, [row] * 15 + [changed])
+    with pytest.raises(ValueError, match="mix"):
+        evaluation.summarize(path)
+    lines = write_compact(path, [row] * 16)
+    bad = json.loads(lines[-1])
+    assert codec.MARKER in bad
+    bad[codec.MARKER]["record_sha256"] = "0" * 64
+    path.write_bytes(b"".join(lines[:-1]) + json.dumps(bad).encode() + b"\n")
+    with pytest.raises(ValueError, match="line 16"):
+        evaluation.summarize(path)
+    with pytest.raises(SystemExit) as exc:
+        evaluation.cli([str(path)])
+    assert exc.value.code == 2
+    assert "line 16" in capsys.readouterr().err
