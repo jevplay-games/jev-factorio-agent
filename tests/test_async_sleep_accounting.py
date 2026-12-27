@@ -1,5 +1,6 @@
 """Async waits retain known counts without measuring cross-thread gaps."""
 import asyncio
+import math
 import threading
 from types import SimpleNamespace
 
@@ -149,3 +150,55 @@ def test_disabled_profiling_adds_no_timing_state(controlled):
     assert controlled == [3, 3]
     assert not hasattr(loop, '_timing_pending')
     assert not hasattr(loop, '_timing_index')
+
+
+def test_disabling_profiling_does_not_change_previous_iteration(controlled):
+    loop = Controller()
+    async def scenario():
+        await loop.run_async(steps=1)
+        before = final(loop)
+        loop.profile_latency = False
+        await loop.run_async(steps=1)
+        assert final(loop) == before
+    asyncio.run(scenario())
+    check_gap(final(loop), 1, 0, 3_000_000_000)
+
+
+def test_oversized_tick_rejected_before_step(controlled):
+    loop = Controller()
+    loop.tick_seconds = 10_000_000_000
+    with pytest.raises(ValueError, match='signed 64-bit nanoseconds'):
+        asyncio.run(loop.run_async(steps=1))
+    assert not loop.previous and not controlled
+
+
+def test_oversized_dynamic_delay_rejected_before_sleep(controlled):
+    loop = Controller()
+    loop.persistent_recovery_wait_seconds = lambda: 10_000_000_000
+    with pytest.raises(ValueError, match='signed 64-bit nanoseconds'):
+        asyncio.run(loop.run_async(steps=1))
+    assert not controlled
+    check_gap(final(loop), 0, 0, 0)
+
+
+def test_cancelled_sleep_at_largest_representable_float_delay(controlled, monkeypatch):
+    delay = math.nextafter(2**63 / 1e9, 0.0)
+    assert round(delay * 1e9) <= 2**63 - 1
+    assert round(math.nextafter(delay, math.inf) * 1e9) > 2**63 - 1
+    loop = Controller()
+    loop.tick_seconds = delay
+    monkeypatch.setattr(scheduling, 'poll_delay', lambda loop: delay)
+    async def scenario():
+        entered = asyncio.Event()
+        async def sleep(value):
+            assert value == delay
+            entered.set()
+            await asyncio.Event().wait()
+        monkeypatch.setattr(loop_module, '_async_interruptible_sleep', sleep)
+        task = asyncio.create_task(loop.run_async(steps=1))
+        await entered.wait()
+        task.cancel('interrupted')
+        with pytest.raises(asyncio.CancelledError, match='interrupted'):
+            await task
+    asyncio.run(scenario())
+    check_gap(final(loop), 1, 1, round(delay * 1e9))

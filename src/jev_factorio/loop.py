@@ -52,6 +52,17 @@ class _DefaultSteps:
 _DEFAULT_STEPS = _DefaultSteps()
 
 
+def _async_sleep_nanoseconds(delay: float) -> int:
+    """Reject waits that cannot be represented in the timing schema."""
+    try:
+        value = round(delay * 1e9)
+    except (ValueError, OverflowError, TypeError):
+        raise ValueError("async sleep delay must fit in signed 64-bit nanoseconds") from None
+    if delay < 0 or not 0 <= value <= 2**63 - 1:
+        raise ValueError("async sleep delay must fit in signed 64-bit nanoseconds")
+    return value
+
+
 def fallback_policy(snapshot: GameSnapshot) -> str:
     """Deterministic policy for low-confidence ticks (and the mock demo)."""
     inventory = snapshot.inventory
@@ -210,7 +221,9 @@ class AgentLoop:
         returns or propagates cancellation. This method preserves the normal
         step/deadline/retry/terminal/owner-gate decisions while using
         ``asyncio.sleep`` between steps. Existing synchronous ``run`` remains
-        unchanged.
+        unchanged. Async tick and final wait delays must round to nonnegative
+        signed 64-bit nanoseconds; unrepresentable delays raise ValueError
+        before the step (for the tick) or before the wait (for other delays).
         """
         if getattr(self, "async_decisions", False) is not True:
             raise ValueError("run_async requires explicitly enabled async decisions")
@@ -233,6 +246,7 @@ class AgentLoop:
         if steps is None and duration_seconds is None and not until_complete:
             raise ValueError("A step or duration limit is required")
 
+        _async_sleep_nanoseconds(self.tick_seconds)
         deadline = _duration_deadline(duration_seconds)
         completed = 0
         while until_complete or steps is None or completed < steps:
@@ -244,6 +258,7 @@ class AgentLoop:
 
             delay = self.tick_seconds
             step_succeeded = False
+            previous_pending = getattr(self, "_timing_pending", None)
             try:
                 record = await step_async()
                 completed += 1
@@ -267,6 +282,8 @@ class AgentLoop:
                 # synchronous timing ledger's thread clock, so leave this gap
                 # explicitly unknown instead of mislabeling it as other work.
                 pending = getattr(self, "_timing_pending", None)
+                if pending is previous_pending:
+                    pending = None
                 if isinstance(pending, dict):
                     pending["sleep_valid"] = False
 
@@ -279,6 +296,9 @@ class AgentLoop:
                     break
             if deadline is not None:
                 delay = min(delay, max(0, deadline - time.monotonic()))
+            requested_ns = _async_sleep_nanoseconds(delay)
+            if isinstance(pending, dict) and pending["requested_sleep_ns"] + requested_ns > 2**63 - 1:
+                raise ValueError("async sleep total must fit in signed 64-bit nanoseconds")
             failed = False
             try:
                 await _async_interruptible_sleep(delay)
@@ -289,10 +309,7 @@ class AgentLoop:
                 if isinstance(pending, dict):
                     pending["sleep_calls"] += 1
                     pending["sleep_failed"] += int(failed)
-                    try:
-                        pending["requested_sleep_ns"] += round(delay * 1e9)
-                    except (ValueError, OverflowError, TypeError):
-                        pending["sleep_valid"] = False
+                    pending["requested_sleep_ns"] += requested_ns
 
 
 async def _async_interruptible_sleep(delay: float) -> None:
