@@ -112,6 +112,16 @@ def test_missing_fields_and_both_inputs_are_validated(samples):
                 growth(*pair)
 
 
+@pytest.mark.parametrize("side", [0, 1])
+@pytest.mark.parametrize("allocated", [1, 511, 513])
+def test_non_block_aligned_allocated_bytes_rejected(samples, side, allocated):
+    _, before, after = samples
+    pair = [before, after]
+    pair[side]["roots"]["controller"]["allocated_bytes"] = allocated
+    with pytest.raises(ValueError, match="allocated_bytes"):
+        growth(*pair)
+
+
 def test_rate_overflow_is_rejected(samples):
     _, before, after = samples
     before["at"], after["at"] = 0, 1e-320

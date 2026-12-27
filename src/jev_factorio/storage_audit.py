@@ -107,6 +107,8 @@ def _validate_sample(sample: dict) -> None:
             value = row.get(field)
             if type(value) is not int or value < 0:
                 raise ValueError(f"Invalid root {field}")
+        if row["allocated_bytes"] % 512:
+            raise ValueError("Invalid root allocated_bytes: expected 512-byte blocks")
         if row["cross_filesystem_skips"] > row["entries"]:
             raise ValueError("Filesystem skips cannot exceed entries")
         if (row["cross_filesystem_skips"] == row["entries"]
