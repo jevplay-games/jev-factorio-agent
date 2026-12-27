@@ -353,16 +353,54 @@ def test_posix_root_overlaps_every_other_supplied_path(samples, side, root_label
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX root semantics")
 @pytest.mark.parametrize("side", [0, 1])
-@pytest.mark.parametrize("path", ["/", "/data"])
-def test_posix_root_must_resolve_to_itself(samples, side, path):
+@pytest.mark.parametrize("path,target", [
+    ("/", "/"), ("/data", "/data"), ("/..", "/"), ("/../../data", "/data"),
+])
+def test_posix_root_must_resolve_to_itself(samples, side, path, target):
     _, before, after = samples
     for sample in (before, after):
         del sample["roots"]["other"]
-        sample["roots"]["controller"].update(path=path, resolved_path=path)
+        sample["roots"]["controller"].update(path=path, resolved_path=target)
     assert growth(before, after)["roots"]["controller"]["comparable"]
-    (before, after)[side]["roots"]["controller"]["resolved_path"] = "/elsewhere" + path
+    (before, after)[side]["roots"]["controller"]["resolved_path"] = "/elsewhere" + target
     with pytest.raises(ValueError, match="resolved"):
         growth(before, after)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX root semantics")
+@pytest.mark.parametrize("side", [0, 1])
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("path,target", [
+    ("/..", "/archive"),
+    ("/../data", "/archive/data"),
+    ("/../../data/logs", "/archive/logs"),
+])
+def test_leading_parents_cannot_hide_overlapping_roots(samples, side, legacy, path, target):
+    _, before, after = samples
+    rows = (before, after)[side]["roots"]
+    rows["controller"].update(path="/data", resolved_path="/data")
+    rows["other"].update(path=path, resolved_path=target)
+    if legacy:
+        for row in rows.values():
+            del row["resolved_path"]
+    with pytest.raises(ValueError, match="Duplicate|Overlapping"):
+        growth(before, after)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX symlink semantics")
+def test_parent_after_symlink_uses_scan_time_target(tmp_path):
+    data = tmp_path / "data"
+    data.mkdir()
+    archive = tmp_path / "archive"
+    (archive / "nested").mkdir(parents=True)
+    link = data / "link"
+    link.symlink_to(archive / "nested", target_is_directory=True)
+    roots = {"data": data, "archive": link / ".."}
+    before = snapshot(roots)
+    after = snapshot(roots)
+    after["at"] = before["at"] + 1
+    assert before["roots"]["archive"]["resolved_path"] == str(archive.resolve())
+    assert all(row["comparable"] for row in growth(before, after)["roots"].values())
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX path semantics")
@@ -383,6 +421,7 @@ def test_intermediate_link_cannot_change_leaf(samples, side):
     ("//first/data", "/first/data/logs"),
     ("/first/data/logs", "//first/data"),
     ("//", "/first/data/logs"),
+    ("/first/data", "//../../first/data"),
 ])
 def test_linux_supplied_path_aliases_rejected(samples, side, legacy, paths):
     _, before, after = samples

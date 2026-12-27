@@ -13,6 +13,7 @@ import os
 import stat
 import sys
 import time
+from itertools import dropwhile
 from pathlib import Path
 
 from .operational_safety import atomic_json, storage_sample
@@ -117,9 +118,10 @@ def _validate_sample(sample: dict) -> None:
                 or type(row.get("complete")) is not bool):
             raise ValueError("Malformed inventory root")
         path = _inventory_path(row.get("path"))
-        # pathlib preserves a // anchor, but Linux treats it as /.
-        if sys.platform == "linux" and path.anchor == "//":
-            path = Path("/", *path.parts[1:])
+        # Linux treats // as /. At the root, .. stays at the root.
+        # Keep later .. components because they may follow a symlink.
+        if path.anchor == "/" or (sys.platform == "linux" and path.anchor == "//"):
+            path = Path("/", *dropwhile(lambda part: part == "..", path.parts[1:]))
         if os.name == "posix" and path == Path("/") and len(roots) > 1:
             raise ValueError("Overlapping inventory root paths")
         if path in seen_paths:
