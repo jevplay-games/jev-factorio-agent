@@ -319,3 +319,46 @@ def test_successor_project_holds_and_qualified_receipts(tmp_path, status):
     raw = save(path, value)
     load_checkpoint_bytes(raw, value['session_id'], value['target'], checkpoint_path=path)
     unchanged(path, raw, value, allowed=status == 'qualified')
+
+
+@pytest.mark.parametrize('section, changes', [
+    ('use', {}),
+    ('qualification', {}),
+    ('project', {'source_unit': 999}),
+    ('project', {'predecessor_unit': 17}),
+    ('receipt', {'input_layout': 'another-layout'}),
+    ('use', {'source_unit': 999}),
+    ('use', {'input_layout': 'another-layout'}),
+    ('use', {'finished': 2}),
+    ('use', {'outputs': {}}),
+    ('use', {'quantity': 2}),
+    ('use', {'completed_tick': 108001}),
+    ('qualification', {'source_unit': 999}),
+    ('qualification', {'input_layout': 'another-layout'}),
+    ('qualification', {'use_job_id': 'another-job'}),
+    ('qualification', {'positive_samples': 2}),
+    ('qualification', {'produced': 2}),
+    ('qualification', {'first_tick': 301}),
+    ('qualification', {'last_progress_tick': 34499}),
+    ('qualification', {'max_observation_gap': 1801}),
+    ('qualification', {'last_tick': 108001, 'last_progress_tick': 108001}),
+    ('project', {'started_tick': 301, 'deadline_tick': 216301}),
+])
+def test_qualified_successor_requires_consistent_proof(tmp_path, section, changes):
+    from test_acceptance_regression_gates import successor_boundary, GROWTH
+
+    value, _ = successor_boundary()
+    value['status'] = 'completed'
+    receipt = value['successor_receipts'][GROWTH]
+    if section == 'project':
+        value['successor_projects'][GROWTH].update(changes)
+    elif section == 'receipt':
+        receipt.update(changes)
+    elif changes:
+        receipt[section].update(changes)
+    else:
+        receipt[section].clear()
+    path = tmp_path / 'successor.json'
+    raw = save(path, value)
+    load_checkpoint_bytes(raw, value['session_id'], value['target'], checkpoint_path=path)
+    unchanged(path, raw, value, allowed=False)

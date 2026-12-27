@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from . import coal_supply, input_routes, mining_outposts, output_buffers, solid_routes
+from . import coal_supply, input_routes, mining_outposts, output_buffers, solid_routes, successors
 from .memory import CampaignMemory, load_checkpoint_bytes
 from .supervisor import Supervisor
 
@@ -40,9 +40,16 @@ def _check_construction(memory: CampaignMemory) -> None:
     for source, project in getattr(memory, 'successor_projects', {}).items():
         receipt = memory.successor_receipts.get(source)
         if (project['status'] != 'qualified' or not receipt
+                or project['source_unit'] == project['predecessor_unit']
                 or not _input_built(receipt['input'])
                 or receipt['output'].keys() != output_buffers.PARTS.keys()):
             raise CompletionRefused("Successor project remains unresolved")
+        successors.validate_proofs(
+            receipt['use'], receipt['qualification'], source_unit=project['source_unit'],
+            started_tick=project['started_tick'], tick=memory.last_tick, required=True,
+        )
+        if receipt['use']['input_layout'] != receipt['input_layout']:
+            raise CompletionRefused("Successor proof belongs to another input route")
 
 
 def check_completion(checkpoint_path: Path, decision_bytes: bytes,

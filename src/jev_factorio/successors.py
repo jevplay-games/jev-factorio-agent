@@ -21,6 +21,31 @@ def text(value):
     return isinstance(value, str) and 0 < len(value) <= 128
 
 
+def validate_proofs(use: dict, proof: dict, *, source_unit: int, started_tick: int,
+                    tick: int, required: bool) -> None:
+    """Check downstream use and production evidence for a single source."""
+    if use and (not text(use.get('job_id')) or use.get('recipe') not in USE_RECIPES
+                or not integer(use.get('quantity'), 3, TRIAL_LIMIT * 200)
+                or use.get('source_unit') != source_unit or type(use.get('source_unit')) is not int
+                or not text(use.get('input_layout')) or not integer(use.get('completed_tick'))
+                or not started_tick <= use['completed_tick'] <= tick
+                or not integer(use.get('requested'), 1, 200) or type(use.get('finished')) is not int
+                or use['finished'] != use['requested'] or not isinstance(use.get('outputs'), dict)
+                or not use['outputs'] or any(not text(k) or not integer(v, 1) for k, v in use['outputs'].items())):
+        raise ValueError('Invalid downstream craft witness')
+    if proof and (not use or any(not integer(proof.get(key)) for key in
+            ('first_tick', 'last_tick', 'positive_samples', 'produced', 'source_unit', 'last_progress_tick', 'max_observation_gap'))
+            or proof['source_unit'] != source_unit or proof.get('input_layout') != use['input_layout']
+            or proof.get('use_job_id') != use['job_id'] or proof['positive_samples'] < 3
+            or proof['produced'] < 3 or proof['last_tick'] - proof['first_tick'] < 36000
+            or not proof['first_tick'] <= proof['last_progress_tick'] <= proof['last_tick']
+            or proof['last_tick'] - proof['last_progress_tick'] > 1800 or proof['max_observation_gap'] > 1800
+            or not started_tick <= proof['first_tick'] <= proof['last_tick'] <= tick):
+        raise ValueError('Invalid successor qualification')
+    if required and not proof:
+        raise ValueError('Preferred successor lacks qualification')
+
+
 def sources(snapshot) -> dict:
     data = snapshot.factory.get('successors')
     if (not isinstance(data, dict) or not integer(data.get('protocol'), 1, 1)
@@ -55,28 +80,9 @@ def sources(snapshot) -> dict:
                 raise ValueError('Successor owned producer changed')
         elif row['paid'] or row['phase'] != 'reserved':
             raise ValueError('Unpaid successor cannot progress')
-        use = row['use']
-        if use and (not text(use.get('job_id')) or use.get('recipe') not in USE_RECIPES
-                    or not integer(use.get('quantity'), 3, TRIAL_LIMIT * 200)
-                    or use.get('source_unit') != row['source_unit'] or type(use.get('source_unit')) is not int
-                    or not text(use.get('input_layout')) or not integer(use.get('completed_tick'))
-                    or not row['started_tick'] <= use['completed_tick'] <= snapshot.tick
-                    or not integer(use.get('requested'), 1, 200) or type(use.get('finished')) is not int
-                    or use['finished'] != use['requested'] or not isinstance(use.get('outputs'), dict)
-                    or not use['outputs'] or any(not text(k) or not integer(v, 1) for k, v in use['outputs'].items())):
-            raise ValueError('Invalid downstream craft witness')
-        proof = row['qualification']
-        if proof and (not use or any(not integer(proof.get(key)) for key in
-                ('first_tick', 'last_tick', 'positive_samples', 'produced', 'source_unit', 'last_progress_tick', 'max_observation_gap'))
-                or proof['source_unit'] != row['source_unit'] or proof.get('input_layout') != use['input_layout']
-                or proof.get('use_job_id') != use['job_id'] or proof['positive_samples'] < 3
-                or proof['produced'] < 3 or proof['last_tick'] - proof['first_tick'] < 36000
-                or not proof['first_tick'] <= proof['last_progress_tick'] <= proof['last_tick']
-                or proof['last_tick'] - proof['last_progress_tick'] > 1800 or proof['max_observation_gap'] > 1800
-                or not row['started_tick'] <= proof['first_tick'] <= proof['last_tick'] <= snapshot.tick):
-            raise ValueError('Invalid successor qualification')
-        if row['phase'] == 'preferred' and not proof:
-            raise ValueError('Preferred successor lacks qualification')
+        validate_proofs(row['use'], row['qualification'], source_unit=row['source_unit'],
+                        started_tick=row['started_tick'], tick=snapshot.tick,
+                        required=row['phase'] == 'preferred')
     return data['sources']
 
 

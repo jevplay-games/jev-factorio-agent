@@ -30,8 +30,11 @@ disposition is terminal. Coal and solid funding and capital investments must
 be released or reconciled. Funding can clear after the first paid component.
 The preflight checks retained solid routes, coal sources and their corridors,
 mining outposts, input routes and output buffers for missing parts. Successor
-projects must be qualified with complete input and output receipts. Fully
-built ownership receipts may remain. These checks establish construction
+projects must be qualified with complete input and output receipts. The
+preflight checks downstream use and production evidence against the saved
+source, input layout, craft job, project start and checkpoint tick. It applies
+the same qualification thresholds as live observations. Fully built ownership
+receipts may remain. These checks establish construction
 from saved parts and cannot verify live material flow. The preflight does
 not authorize a child, a retry, or a state change.
 
