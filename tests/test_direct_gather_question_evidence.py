@@ -102,3 +102,36 @@ def test_stale_contract_only_keeps_historical_gather_hints(version, packs):
         assert gather.id not in local.get('candidate_targets', {})
     for key in ('candidate', gather.id + '/useful_progress', gather.id + '/benefit'):
         assert (HINT in questions[key]['instructions']) == (version < 4)
+
+
+@pytest.mark.parametrize('mutation', [
+    'plan_path', 'plan_tick', 'plan_ingredient', 'plan_product', 'plan_recipe',
+    'row_recipe', 'intent_scope', 'row_scope',
+])
+@pytest.mark.parametrize('projection', ['questions', 'scheduling'])
+def test_direct_parent_changes_clear_targets_in_questions_and_scheduling(mutation, projection, monkeypatch):
+    from jev_factorio.planning import decision_support
+
+    snapshot, loop, state, parent, gather = frontier()
+    row = state['candidate_evidence'][gather.id]
+    raw = gather.materials['raw_prerequisite']
+    if mutation == 'plan_path': raw['planner_item_path'][1] = 'iron-plate'
+    elif mutation == 'plan_tick': raw['observed_tick'] -= 1
+    elif mutation == 'plan_ingredient': raw['ingredient'] = 'iron-ore'
+    elif mutation == 'plan_product': raw['direct_product'] = 'iron-plate'
+    elif mutation == 'plan_recipe': raw['recipe'] = 'iron-plate'
+    elif mutation == 'row_recipe': row['raw_prerequisite']['direct_recipe'] = 'iron-plate'
+    elif mutation == 'intent_scope': gather.materials['work_intent']['scope'] = 'immediate'
+    else: row['work_scope'] = 'lookahead'
+
+    if projection == 'questions':
+        packet, _ = check_packet(state, parent, gather, False)
+        assert packet['local_objective']['primary_target'] is None
+        return
+
+    monkeypatch.setattr(decision_support, 'candidate_evidence',
+                        lambda *args: deepcopy(state['candidate_evidence']))
+    scheduled = decision_support.scheduling_context(
+        snapshot, loop.catalog, [parent, gather], 'rocket_launch')['local_objective']
+    assert scheduled['primary_target'] is None
+    assert gather.id not in scheduled.get('candidate_targets', {})

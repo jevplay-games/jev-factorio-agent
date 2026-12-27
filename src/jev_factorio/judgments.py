@@ -985,11 +985,20 @@ def _qualified_direct_parent_objective(plan, row, parents, facts) -> bool:
     inventory = facts.get('inventory')
     parent_parameters = parent.steps[0].parameters
     raw = row.get('raw_prerequisite')
+    plan_raw = (plan.materials or {}).get('raw_prerequisite')
     path = witness.get('current_direct_recipe_path')
     compiled = marker.get('compiled_gather_target')
     intent = materials.get('work_intent')
     return (isinstance(request, dict) and isinstance(inventory, dict)
             and isinstance(parent_parameters, dict) and isinstance(raw, dict)
+            and isinstance(plan_raw, dict)
+            and type(plan_raw.get('observed_tick')) is int
+            and plan_raw['observed_tick'] == facts['tick']
+            and plan_raw.get('ingredient') == plan.steps[0].item == path[-1]
+            and plan_raw.get('direct_product') == raw.get('direct_product') == path[-2]
+            and isinstance(plan_raw.get('recipe'), str) and bool(plan_raw['recipe'])
+            and plan_raw['recipe'] == raw.get('direct_recipe')
+            and plan_raw.get('planner_item_path') == path
             and isinstance(compiled, dict) and isinstance(intent, dict)
             and intent.get('scope') == witness.get('parent_work_intent_scope') == 'immediate'
             and type(intent.get('observed_tick')) is int and intent['observed_tick'] == facts['tick']
@@ -1728,7 +1737,8 @@ def question_batch(state: dict, plans: list[Plan], max_bytes: int = 32000,
                     allow_power_promotion=(bind_retained_targets
                                            and contract['candidate_objective_binding'] in (3, 4)),
                     respect_power_intent=power_intent_scope,
-                    qualified_direct_parent=direct_parent)
+                    qualified_direct_parent=direct_parent,
+                    require_direct_parent=requires_direct_parent)
                 if target_document is not None:
                     candidate_targets[plan.id] = target_document
                     if direct_parent:
