@@ -29,6 +29,9 @@ def check_completion(checkpoint_path: Path, decision_bytes: bytes,
         checkpoint = json.loads(decision_bytes)
         if memory.status != "completed":
             raise CompletionRefused("Checkpoint is not completed")
+        # Even a terminal disposition can precede provider acknowledgment.
+        if memory.async_decision is not None:
+            raise CompletionRefused("Async decision still requires reconciliation")
         if Supervisor.has_unresolved_work(checkpoint, path):
             raise CompletionRefused("Checkpoint has unresolved work")
         if path.read_bytes() != decision_bytes:

@@ -24,7 +24,9 @@ attachment, single-writer lock, identity and cutoff checks in force. Hold the
 lock through validation and the report: the read-only preflight checks the file
 before and after validation but cannot prevent changes by an uncooperative
 writer. It authenticates archive evidence relative to the real checkpoint path
-and refuses unfinished inner or outer work. It does not authorize a child, a
+and refuses unfinished inner or outer work. Reconciliation must clear any
+retained `async_decision` pointer before completion, even if the recorded
+disposition is terminal. The preflight does not authorize a child, a
 retry, or a state change.
 
 The private wrapper and its generator are absent here. This is a handoff, not an

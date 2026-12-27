@@ -1,3 +1,4 @@
+import asyncio
 import json
 from dataclasses import asdict
 import pytest
@@ -53,6 +54,38 @@ def test_idle_and_status_identity_and_bad_bytes(tmp_path):
     path.unlink()
     with pytest.raises(CompletionRefused):
         check(path, b'{', value)
+
+
+def test_async_response_awaiting_reconciliation(tmp_path):
+    from test_async_controller import _controller, _InjectedCrash, _interrupt_before_plan_checkpoint
+
+    loop, _, _ = _controller(tmp_path)
+    _interrupt_before_plan_checkpoint(loop)
+    with pytest.raises(_InjectedCrash):
+        asyncio.run(loop.step_async())
+
+    path = tmp_path / 'campaign.json'
+    value = json.loads(path.read_bytes())
+    value['status'] = 'completed'
+    raw = save(path, value)
+    loaded = load_checkpoint_bytes(raw, value['session_id'], value['target'], checkpoint_path=path)
+    assert loaded.active_plan is None
+    assert loaded.async_decision['disposition'] == 'pending'
+    unchanged(path, raw, value, allowed=False)
+
+
+@pytest.mark.parametrize('disposition', ['pending', 'no_action'])
+def test_idle_checkpoint_with_retained_async_pointer_and_no_archive(tmp_path, disposition):
+    path = tmp_path / 'checkpoint.json'
+    value = asdict(CampaignMemory('session', 'rocket_launch', status='completed'))
+    value['async_decision'] = {
+        'schema': 1, 'archive_id': 'a' * 64, 'archive_sha256': 'b' * 64,
+        'request_id': '12345678-1234-4234-8234-123456789abc',
+        'disposition': disposition, 'selected_plan_id': None, 'selected_plan_sha256': None,
+    }
+    raw = save(path, value)
+    load_checkpoint_bytes(raw, 'session', 'rocket_launch', checkpoint_path=path)
+    unchanged(path, raw, value, allowed=False)
 
 
 def test_real_assessment_pending_only_status_changed(tmp_path, monkeypatch):
