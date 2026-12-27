@@ -202,6 +202,15 @@ def _mapping(value: Any, label: str, maximum: int = 4096) -> dict:
     return value
 
 
+def _unique_members(pairs: list[tuple[str, Any]]) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('Duplicate capacity response member')
+        result[key] = value
+    return result
+
+
 def _payload(raw: str) -> dict | None:
     if not isinstance(raw, str) or len(raw.encode('utf-8')) > 8 * 1024 * 1024:
         raise ValueError('Invalid bounded receiver capacity response')
@@ -212,7 +221,10 @@ def _payload(raw: str) -> dict | None:
     if len(rows) != 1:
         raise ValueError('Ambiguous native receiver capacity response')
     with span('native_decode'):
-        value = json.loads(rows[0])
+        try:
+            value = json.loads(rows[0], object_pairs_hook=_unique_members)
+        except RecursionError as exc:
+            raise ValueError('Invalid bounded receiver capacity response') from exc
     required = {'schema', 'tick', 'session_id', 'actor_unit', 'surface_index',
                 'force_index', 'actor_inventory', 'complete', 'eligible_count',
                 'item_count', 'receivers'}
