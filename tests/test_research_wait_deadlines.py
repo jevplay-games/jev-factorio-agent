@@ -1,10 +1,12 @@
 """Refill wakeups remain separate from native progress verification."""
 from types import SimpleNamespace
+import asyncio
 
 import pytest
 
 from jev_factorio.planning.ready_work import ReadyWorkPlanner
 from jev_factorio.planning.scheduling import poll_delay, research_schedule
+from jev_factorio.loop import AgentLoop
 from test_deadline_scheduling import scenario
 
 
@@ -27,6 +29,35 @@ def loop_for(state, wait, base=0.1, dispatch='returned'):
     memory = SimpleNamespace(status='running', last_tick=state.tick,
         pending={'dispatch': dispatch, 'action': 'factory_wait'}, active_plan=wait.to_dict())
     return SimpleNamespace(tick_seconds=base, factory_scheduling='ready-work', memory=memory)
+
+
+@pytest.mark.parametrize('remaining', [60, 1])
+@pytest.mark.parametrize('async_mode', [False, True])
+def test_loop_sleeps_before_future_refill_with_default_interval(
+        deadline_case, monkeypatch, remaining, async_mode):
+    state, data = deadline_case
+    wait = make_wait(state, data)
+    assert wait.materials['scheduling']['next_check_tick'] == state.tick + 60
+    loop = AgentLoop(None, jev=object())
+    loop.factory_scheduling = 'ready-work'
+    loop.memory = loop_for(state, wait).memory
+    loop.memory.last_tick = state.tick + 60 - remaining
+    sleeps = []
+    loop.step = lambda: {}
+    if async_mode:
+        loop.async_decisions = True
+        async def step_async():
+            return {}
+        async def sleep(delay):
+            sleeps.append(delay)
+        loop.step_async = step_async
+        monkeypatch.setattr('jev_factorio.loop._async_interruptible_sleep', sleep)
+        asyncio.run(loop.run_async(steps=2))
+    else:
+        monkeypatch.setattr('jev_factorio.loop.loop_sleep',
+                            lambda loop, delay, sleep: sleeps.append(delay))
+        loop.run(steps=2)
+    assert sleeps == pytest.approx([remaining / 240] * 2)
 
 
 @pytest.mark.parametrize(('threshold', 'expected'), [(0.5, 0.5), (0.01, 120 / 8000)])

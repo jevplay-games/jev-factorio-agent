@@ -367,4 +367,6 @@ def poll_delay(loop) -> float:
     if schedule.get('kind') != 'research' or type(next_tick) is not int:
         return base
     remaining = max(0, next_tick - memory.last_tick)
-    return max(base, min(15.0, remaining / 240))
+    if not remaining:
+        return base
+    return min(15.0, remaining / 240)
