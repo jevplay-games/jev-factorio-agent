@@ -261,9 +261,44 @@ def _ordinary_frontier_matches(record: dict, definition: dict) -> bool:
             or not _same(diagnostics.get('observed_tick'), record['state']['tick'])):
         return False
     key = definition.get('id')
-    for field in ('generated_plan_ids', 'eligible_plan_ids'):
-        if not isinstance(diagnostics.get(field), list) or key not in diagnostics[field]:
+    fields = ('generated_plan_ids', 'eligible_plan_ids', 'duplicate_plan_ids',
+              'deferred_plan_ids', 'ranked_plan_ids')
+    for field in fields:
+        values = diagnostics.get(field)
+        if (not isinstance(values, list)
+                or any(not isinstance(value, str) or not value for value in values)):
             return False
+    generated, eligible, duplicates, deferred, ranked = (diagnostics[field] for field in fields)
+    rejections = diagnostics.get('failure_budget_rejections')
+    if not isinstance(rejections, list):
+        return False
+    rejected_counts = {}
+    for row in rejections:
+        if (not isinstance(row, dict) or set(row) != {'plan_id', 'reason', 'failures'}
+                or not isinstance(row['plan_id'], str) or not row['plan_id']
+                or row['reason'] != 'plan_failure_budget'
+                or not _tick(row['failures']) or row['failures'] < 2):
+            return False
+        if row['plan_id'] in rejected_counts and rejected_counts[row['plan_id']] != row['failures']:
+            return False
+        rejected_counts[row['plan_id']] = row['failures']
+    # Budget counts are keyed by ID before filtering; every occurrence of a
+    # rejected ID must be rejected, in generated order.
+    if ([value for value in generated if value not in rejected_counts] != eligible
+            or [value for value in generated if value in rejected_counts]
+            != [row['plan_id'] for row in rejections]):
+        return False
+    remaining = Counter(eligible)
+    for value in duplicates:
+        if remaining[value] <= 0:
+            return False
+        remaining[value] -= 1
+    for value in deferred:
+        if remaining[value] <= 0:
+            return False
+        remaining[value] -= 1
+    if (key not in eligible or any(value in deferred or remaining[value] <= 0 for value in ranked)):
+        return False
     frontier = diagnostics.get('candidate_frontier')
     if not isinstance(frontier, list) or not frontier:
         return False
