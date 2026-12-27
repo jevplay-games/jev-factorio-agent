@@ -106,7 +106,7 @@ class FuelHistory:
                 span = samples[-1][0] - samples[0][0]
                 drops = sum(left[1] > right[1] for left, right in zip(samples, list(samples)[1:]))
                 if span >= MIN_SPAN_TICKS and drops >= 2 and fuel > 0:
-                    depletion = samples[0][1] - fuel
+                    depletion = samples[0][1] - samples[-1][1]
                     # The consumer accepts at most one coal per tick. Compare
                     # integers before division so oversized evidence cannot
                     # overflow while converting to a float.

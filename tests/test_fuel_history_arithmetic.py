@@ -43,6 +43,16 @@ def reserve(state, data, role):
     return plan.materials['fuel_service']['reserve']
 
 
+def test_skipped_positive_drop_keeps_accepted_window_rate(setup_consumer):
+    state, data, role, history = setup_consumer
+    for tick, stock in ((0, 6), (300, 5), (600, 4)):
+        observe(state, role, history, tick, stock)
+    assert rate(state, role) == pytest.approx(2 / 600)
+    observe(state, role, history, 660, 1)
+    assert rate(state, role) == pytest.approx(2 / 600)
+    assert reserve(state, data, role) > 0
+
+
 @pytest.mark.parametrize('coordinate', ['x', 'y'])
 @pytest.mark.parametrize('value', [HUGE, -HUGE])
 def test_unrepresentable_coordinate_resets_history_and_clean_samples_recover(setup_consumer, coordinate, value):
