@@ -1,0 +1,93 @@
+"""Aliases beyond the sampling bound must not justify another machine."""
+from copy import deepcopy
+
+import pytest
+
+from jev_factorio.planning.capacity_evidence import (
+    MAX_PRODUCERS, MAX_SAMPLES, capacity_evidence, expansion_ready,
+)
+from test_capacity_evidence import ROLE, fixture, observe, warm
+from test_factory import machine
+
+
+def overflow(state):
+    # All fillers sort after ROLE; the final alias sorts beyond the cutoff.
+    for i in range(MAX_PRODUCERS):
+        state.factory['entities'][f'recipe:z{i:03}'] = machine(unit_number=1000 + i)
+
+
+@pytest.mark.parametrize('prefix', ['recipe', 'capacity'])
+def test_overflow_alias_invalidates_observed_window_and_recovers(prefix):
+    data, state = fixture()
+    history = warm(data, state)
+    assert expansion_ready(state, data, ROLE)
+    overflow(state)
+    # A capacity alias sorts earlier than recipe roles, so use a capacity
+    # source in that case and fillers that sort between source and alias.
+    if prefix == 'capacity':
+        state.factory['entities']['capacity:a'] = state.factory['entities'].pop(ROLE)
+        role = 'capacity:a'
+        for i in range(MAX_PRODUCERS):
+            state.factory['entities'][f'capacity:b{i:03}'] = machine(unit_number=2000+i)
+        history = type(history)()
+        for i in range(3):
+            state.tick = 10 + i * 600
+            state.factory['entities'][role]['products_finished'] = 100 + i
+            history.observe(state, data)
+        assert expansion_ready(state, data, role)
+    else:
+        role = ROLE
+    alias = f'{prefix}:zzzz'
+    state.factory['entities'][alias] = deepcopy(state.factory['entities'][role])
+    result = history.observe(state, data)
+    assert not result['producers'][role]['eligible']
+    assert not expansion_ready(state, data, role)
+    assert role not in history.rows
+    del state.factory['entities'][alias]
+    history.observe(state, data)
+    assert not expansion_ready(state, data, role)
+    for i in (1, 2):
+        state.tick += 600
+        state.factory['entities'][role]['products_finished'] += 1
+        history.observe(state, data)
+    assert expansion_ready(state, data, role)
+    assert len(history.rows) <= MAX_PRODUCERS
+    assert all(len(row) <= MAX_SAMPLES for row in history.rows.values())
+
+
+def test_same_tick_revalidation_clears_only_affected_history():
+    data, state = fixture()
+    other = 'recipe:other'
+    state.factory['entities'][other] = deepcopy(state.factory['entities'][ROLE])
+    state.factory['entities'][other]['unit_number'] = 99
+    history = warm(data, state)
+    # Advance the second producer in step with the first and warm both.
+    for i in range(3, 6):
+        state.factory['entities'][other]['products_finished'] = 100 + i
+        observe(history, state, data, i)
+    assert capacity_evidence(state, data, other)
+    assert expansion_ready(state, data, ROLE)
+    overflow(state)
+    alias = 'recipe:zzzz'
+    state.factory['entities'][alias] = deepcopy(state.factory['entities'][ROLE])
+    assert not expansion_ready(state, data, ROLE)
+    assert capacity_evidence(state, data, other)
+    del state.factory['entities'][alias]
+    assert not expansion_ready(state, data, ROLE)
+    history.observe(state, data)
+    assert not expansion_ready(state, data, ROLE)
+    assert capacity_evidence(state, data, other)
+    for i in range(6, 8):
+        state.factory['entities'][other]['products_finished'] = 100 + i
+        observe(history, state, data, i)
+    assert expansion_ready(state, data, ROLE)
+    assert capacity_evidence(state, data, other)
+
+
+def test_unique_overflow_does_not_disqualify_sampled_unit():
+    data, state = fixture()
+    history = warm(data, state)
+    overflow(state)
+    history.observe(state, data)
+    assert expansion_ready(state, data, ROLE)
+    assert len(history.rows) <= MAX_PRODUCERS

@@ -7,6 +7,7 @@ The private snapshot attribute is derived planner context, not native telemetry.
 from __future__ import annotations
 
 import math
+import weakref
 from collections import Counter, deque
 from copy import deepcopy
 
@@ -86,8 +87,16 @@ class CapacityHistory:
         self.session, self.last_tick = snapshot.session_id, snapshot.tick
         entities = snapshot.factory.get('entities', {})
         roles = sorted(role for role in entities if role.startswith(('recipe:', 'capacity:')))[:MAX_PRODUCERS]
-        units = Counter(entities[role].get('unit_number') for role in roles
-                        if isinstance(entities[role], dict) and type(entities[role].get('unit_number')) is int)
+        # Count only sampled units, but scan every producer role for aliases.
+        # The retained counter remains bounded by the number of sampled roles.
+        sampled_units = {entities[role].get('unit_number') for role in roles
+                         if isinstance(entities[role], dict)
+                         and type(entities[role].get('unit_number')) is int}
+        units = Counter(machine.get('unit_number') for role, machine in entities.items()
+                        if role.startswith(('recipe:', 'capacity:'))
+                        and isinstance(machine, dict)
+                        and type(machine.get('unit_number')) is int
+                        and machine['unit_number'] in sampled_units)
         result = {}
         for role in roles:
             machine = entities[role]
@@ -120,6 +129,7 @@ class CapacityHistory:
         evidence = {'schema': 1, 'session_id': snapshot.session_id, 'tick': snapshot.tick,
                     'basis': 'sampled_observations_not_continuous_utilization', 'producers': result}
         snapshot._capacity_evidence = evidence
+        snapshot._capacity_history_ref = weakref.ref(self)
         return deepcopy(evidence)
 
     @staticmethod
@@ -157,6 +167,23 @@ def capacity_evidence(snapshot, catalog, role: str) -> dict | None:
     row = data.get('producers', {}).get(role, {})
     try:
         current = _sample(snapshot, catalog, role, snapshot.factory['entities'][role])
+        if current and sum(1 for key, machine in snapshot.factory['entities'].items()
+                           if key.startswith(('recipe:', 'capacity:'))
+                           and isinstance(machine, dict)
+                           and type(machine.get('unit_number')) is int
+                           and machine['unit_number'] == current['unit_number']) != 1:
+            # Invalidate both the attached proof and its originating history.
+            # A stale snapshot must not clear a newer session or tick.
+            row['eligible'] = False
+            row['reason'] = 'missing_or_unsupported_evidence'
+            history_ref = getattr(snapshot, '_capacity_history_ref', None)
+            history = history_ref() if isinstance(history_ref, weakref.ReferenceType) else None
+            if history and history.session == snapshot.session_id and history.last_tick == snapshot.tick:
+                latest = history.latest.get(role, {})
+                if latest.get('unit_number') == current['unit_number']:
+                    history.rows.pop(role, None)
+                    history.latest.pop(role, None)
+            return None
         if (not current or row.get('eligible') is not True or current['state'] != 'active'
                 or any(row.get(k) != current[k] for k in ('unit_number', 'name', 'recipe'))
                 or row.get('last_products_finished') != current['products_finished']
