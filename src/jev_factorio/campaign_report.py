@@ -110,6 +110,16 @@ class _DigestingReader:
         return raw
 
 
+def _valid_runtime(snapshot: object, session_id: str) -> bool:
+    factory = snapshot.get("factory") if isinstance(snapshot, dict) else None
+    runtime = factory.get("acceptance_runtime") if isinstance(factory, dict) else None
+    return (type(runtime) is dict
+            and type(runtime.get("speed")) in {int, float}
+            and runtime["speed"] == 1
+            and runtime.get("tick_paused") is False
+            and runtime.get("session_id") == session_id)
+
+
 def analyze(path: Path) -> dict:
     """Reject mixed treatments/epochs and malformed records instead of averaging."""
     samples = defaultdict(list)
@@ -151,12 +161,9 @@ def analyze(path: Path) -> dict:
             for key in ("produced", "consumed"):
                 if current[key] is None:
                     unknown.add(key)
-            runtime = factory.get("acceptance_runtime", {})
-            if (type(runtime) is not dict
-                    or type(runtime.get("speed")) not in {int, float}
-                    or runtime.get("speed") != 1 or runtime.get("tick_paused") is not False
-                    or runtime.get("session_id") != row["session_id"]):
-                unknown.add("normal_speed_native_runtime")
+            for key in ("state", "after_state"):
+                if key in row and not _valid_runtime(row[key], row["session_id"]):
+                    unknown.add("normal_speed_native_runtime")
             for event in row.get("phases", []):
                 value = event.get("seconds")
                 if (event.get("stage") in phase_names and event.get("status") == "returned"

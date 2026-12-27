@@ -1,25 +1,38 @@
 """Runtime evidence must hold throughout each matched measurement arm."""
+from copy import deepcopy
+
 import pytest
 
 from jev_factorio.campaign_report import analyze, compare
 from test_campaign_report import records, write
 
 
+@pytest.mark.parametrize('snapshots,checked', [
+    (('after_state',), 'after_state'),
+    (('state',), 'state'),
+    (('state', 'after_state'), 'state'),
+    (('state', 'after_state'), 'after_state'),
+])
 @pytest.mark.parametrize('case,value,eligible', [
     ('speed', True, False), ('speed', None, False), ('speed', '1', False),
-    ('speed', [1], False), ('speed', 0, False), ('speed', 1, True),
+    ('speed', [1], False), ('speed', 0, False), ('speed', 2, False), ('speed', 1, True),
     ('speed', 1.0, True), ('runtime', True, False), ('runtime', None, False),
     ('runtime', 'runtime', False), ('runtime', [], False),
     ('missing_runtime', None, False), ('session_id', 'other', False),
     ('tick_paused', True, False), ('tick_paused', 0, False),
     ('missing_pause', None, False), ('missing_speed', None, False),
 ])
-def test_middle_runtime_observation_controls_measurement_and_comparison(tmp_path, case, value, eligible):
+def test_middle_runtime_observation_controls_measurement_and_comparison(
+        tmp_path, snapshots, checked, case, value, eligible):
     baseline_rows = records()
     treatment_rows = records()
     for row in treatment_rows:
         row['campaign_treatment']['lead_time_supply'] = False
-    factory = treatment_rows[1]['after_state']['factory']
+        if 'state' in snapshots:
+            row['state'] = deepcopy(row['after_state'])
+        if 'after_state' not in snapshots:
+            del row['after_state']
+    factory = treatment_rows[1][checked]['factory']
     if case == 'runtime':
         factory['acceptance_runtime'] = value
     elif case == 'missing_runtime':
