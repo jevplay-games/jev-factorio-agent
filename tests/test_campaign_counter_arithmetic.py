@@ -1,5 +1,6 @@
 """Numeric boundary regressions for rolling progress evidence."""
 import json
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -105,3 +106,32 @@ def test_subnormal_science_rates(elapsed, expected):
 def test_subnormal_per_decision_rate_is_unknown_when_it_underflows():
     assert rate(5e-324, 2) is None
     assert rate(0, 2) == 0
+
+
+@pytest.mark.parametrize(('packs', 'expected'), [
+    ({'automation-science-pack': 2**53 + 1, 'logistic-science-pack': 1}, 2**53 + 2),
+    ({'automation-science-pack': int(sys.float_info.max) + 2**969,
+      'logistic-science-pack': 2**969}, None),
+    ({'automation-science-pack': 2**53 + 1, 'logistic-science-pack': 1.0}, 2**53 + 2),
+])
+def test_science_totals_preserve_exact_counts_and_detect_overflow(packs, expected):
+    clock = Clock(); monitor = ProgressMonitor(clock=clock); s = state()
+    update(monitor, s, {})
+    clock.value = 60; s.tick += 1
+    s.factory['consumed'] = packs.copy()
+    row = update(monitor, s, packs)
+    assert row['science_consumed_per_decision'] == expected
+    assert row['science_consumed_per_actor_minute'] == expected
+    assert row['science_delivered_per_actor_minute'] == expected
+    assert not row['no_science_consumption_alert']
+
+
+def test_maximum_finite_science_rate_over_one_minute():
+    clock = Clock(); monitor = ProgressMonitor(clock=clock); s = state()
+    update(monitor, s, {})
+    clock.value = 60; s.tick += 1
+    packs = {'automation-science-pack': sys.float_info.max}
+    s.factory['consumed'] = packs.copy()
+    row = update(monitor, s, packs)
+    assert row['science_consumed_per_actor_minute'] == sys.float_info.max
+    assert row['science_delivered_per_actor_minute'] == sys.float_info.max

@@ -5,6 +5,7 @@ import math
 import time
 from collections import Counter, deque
 from copy import deepcopy
+from fractions import Fraction
 
 SCIENCE = {"automation-science-pack", "logistic-science-pack", "chemical-science-pack",
            "military-science-pack", "production-science-pack", "utility-science-pack", "space-science-pack"}
@@ -31,19 +32,19 @@ def science_total(delta):
     if delta is None:
         return None
     try:
-        total = math.fsum(v for k, v in delta.items() if k in SCIENCE)
+        total = sum((Fraction(v) for k, v in delta.items() if k in SCIENCE), Fraction())
+        float(total)  # Check the total's representable range before calculating rates.
     except OverflowError:
         return None
-    return total if math.isfinite(total) else None
+    return total
 
 
 def rate(total, denominator, scale=1):
     if total is None or not denominator:
         return None
     try:
-        scaled = total * scale
-        result = scaled / denominator if math.isfinite(scaled) else total / denominator * scale
-    except OverflowError:
+        result = float(Fraction(total) * scale / Fraction(denominator))
+    except (OverflowError, ValueError):
         return None
     return result if math.isfinite(result) and (result != 0 or total == 0) else None
 
