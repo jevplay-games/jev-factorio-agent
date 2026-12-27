@@ -49,13 +49,13 @@ def test_disjoint_routes_allow_service_and_completion():
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-@pytest.mark.parametrize("collision", ["receipt", "role", "drill_unit", "source_unit",
+@pytest.mark.parametrize("collision", ["role", "drill_unit", "source_unit",
                                        "part_to_source", "source_to_part"])
 def test_cross_route_aliases_reject_service_and_completion(collision, reverse):
     state = pair()
     rows = state.factory["input_routes"]["sources"]
     a, b = rows[SOURCE], rows[OTHER]
-    if collision in {"receipt", "role"}:
+    if collision == "role":
         b["parts"]["drill"][collision] = a["parts"]["drill"][collision]
     elif collision == "drill_unit":
         b["parts"]["drill"]["unit_number"] = a["parts"]["drill"]["unit_number"]
@@ -108,5 +108,37 @@ def test_partially_paid_route_keeps_disjoint_ownership_and_construction():
     assert routes.permits("factory_insert", service(row(state)), state)
     assert not routes.flow_complete(OTHER, second["layout"], state)
     second["parts"]["inserter"]["receipt"] = row(state)["parts"]["drill"]["receipt"]
+    assert routes.allowed(request, state)
+    assert routes.flow_complete(SOURCE, LAYOUT, state)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_legacy_cross_route_receipts_preserve_service_and_completion(reverse):
+    state = pair()
+    rows = state.factory["input_routes"]["sources"]
+    a, b = rows[SOURCE], rows[OTHER]
+    b["parts"]["drill"]["receipt"] = a["parts"]["drill"]["receipt"]
+    if reverse:
+        state.factory["input_routes"]["sources"] = dict(reversed(list(rows.items())))
+    before = deepcopy(state)
+    for route in (a, b):
+        assert routes.permits("factory_insert", service(route), state)
+        assert routes.component_complete(component(route), state)
+        assert routes.flow_complete(route["source"], route["layout"], state)
+    assert state == before
+
+
+@pytest.mark.parametrize("owner", [SOURCE, OTHER])
+def test_new_build_rejects_receipt_used_by_any_route(owner):
+    state = pair()
+    rows = state.factory["input_routes"]["sources"]
+    target = rows[OTHER]
+    for name in list(target["parts"])[1:]:
+        del target["parts"][name]
+    target.update(state="building", topology=False, flow={})
+    state.inventory.update({"transport-belt": 23, "burner-mining-drill": 1})
+    request = dict(source=OTHER, layout=target["layout"], part=target["steps"][1]["part"],
+                   receipt=rows[owner]["parts"]["inserter"]["receipt"], reserve_belts=20)
     assert not routes.allowed(request, state)
-    assert not routes.flow_complete(SOURCE, LAYOUT, state)
+    request["receipt"] = "fresh-receipt"
+    assert routes.allowed(request, state)
