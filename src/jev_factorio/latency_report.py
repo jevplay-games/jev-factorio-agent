@@ -17,8 +17,8 @@ import re
 import statistics
 
 from .observation import LABELS
-from .performance import (CALLS, CHECKPOINT_STATUSES, CHECKPOINT_TIMINGS,
-                          CHECKPOINT_IO_OPERATIONS)
+from .performance import (CHECKPOINT_STATUSES, CHECKPOINT_TIMINGS,
+                          CHECKPOINT_IO_OPERATIONS, _validate_call_table)
 from .iteration_timing import validate_timing, CLOCKS
 from .telemetry import STAGES, validate_phase
 
@@ -329,10 +329,16 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                 if metrics is not None:
                     if not isinstance(metrics, dict) or type(metrics.get('schema')) is not int or metrics['schema'] != 1:
                         raise ValueError('Unsupported performance schema')
+                    # Older checkpoint-only records may omit either call table.
+                    # Validate both supplied tables before collecting samples.
                     for group in ('calls', 'cpu_calls'):
                         table = metrics.get(group, {})
-                        if not isinstance(table, dict) or set(table) - CALLS:
-                            raise ValueError('Unknown performance label')
+                        _validate_call_table(table, cpu=group == 'cpu_calls')
+                        for entry in table.values():
+                            if entry['total_ns'] > entry['count'] * entry['max_ns']:
+                                raise ValueError('Impossible timed-call total')
+                    for group in ('calls', 'cpu_calls'):
+                        table = metrics.get(group, {})
                         for name, entry in table.items():
                             samples['per_record_' + group + ':' + name].append(nonnegative(entry['total_ns']))
                             counts['per_record_' + group + ':' + name + ':count'] += nonnegative(entry['count'])
