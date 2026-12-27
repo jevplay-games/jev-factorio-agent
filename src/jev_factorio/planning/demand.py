@@ -12,6 +12,14 @@ from dataclasses import dataclass, field
 from .materials import quantities
 
 
+def _quantities(values: dict[str, float]) -> dict[str, float]:
+    """Translate unrepresentable numbers into the normal validation error."""
+    try:
+        return quantities(values)
+    except OverflowError as exc:
+        raise ValueError('Unrepresentable material quantity') from exc
+
+
 @dataclass(frozen=True)
 class _QueuedProduction:
     """One supported recipe's input-backed forecast, before identity deduplication."""
@@ -26,18 +34,32 @@ def _queued_production(machine: dict, catalog) -> _QueuedProduction | None:
     recipe = catalog.recipes.get(machine.get('recipe', ''), {})
     ingredients, products = recipe.get('ingredients', []), recipe.get('products', [])
     if (not ingredients or len(products) != 1 or products[0].get('type') != 'item'
+            or type(products[0].get('probability', 1)) not in {int, float}
             or products[0].get('probability', 1) != 1
-            or any(i.get('type') != 'item' or i.get('amount', 0) <= 0 for i in ingredients)):
+            or any(i.get('type') != 'item' for i in ingredients)):
         return None
     names = [ingredient['name'] for ingredient in ingredients]
     if len(set(names)) != len(names):
         raise ValueError('Ambiguous queued recipe ingredients')
-    product, output = products[0]['name'], products[0]['amount']
-    quantities({product: output})
-    queued = min(math.floor(machine.get('input', {}).get(i['name'], 0) / i['amount'])
-                 for i in ingredients)
-    return _QueuedProduction(product, output, queued,
-                             tuple((i['name'], i['amount']) for i in ingredients))
+    product = products[0]['name']
+    output = _quantities({product: products[0].get('amount', 0)})[product]
+    amounts = _quantities({i['name']: i.get('amount', 0) for i in ingredients})
+    if output <= 0 or any(amount <= 0 for amount in amounts.values()):
+        raise ValueError('Queued recipe quantities must be positive')
+    stock = _quantities(machine.get('input', {}))
+    ratios = [stock.get(name, 0) / amount for name, amount in amounts.items()]
+    if not all(math.isfinite(ratio) for ratio in ratios):
+        raise ValueError('Unrepresentable queued batches')
+    queued = min(math.floor(ratio) for ratio in ratios)
+    try:
+        totals = [queued * output, *(queued * amount for amount in amounts.values())]
+        if machine.get('crafting') is True:
+            totals.append(totals[0] + output)
+    except OverflowError as exc:
+        raise ValueError('Unrepresentable queued production') from exc
+    if not all(math.isfinite(total) for total in totals):
+        raise ValueError('Unrepresentable queued production')
+    return _QueuedProduction(product, output, queued, tuple(amounts.items()))
 
 
 def uncommitted_input(machine: dict, catalog, item: str, *, require_supported: bool = False) -> float:
@@ -48,7 +70,7 @@ def uncommitted_input(machine: dict, catalog, item: str, *, require_supported: b
     batch consumes inputs before the observed input inventory and is therefore
     not subtracted again. This is a forecast credit, never spendable actor stock.
     """
-    stock = quantities(machine.get('input', {})).get(item, 0)
+    stock = _quantities(machine.get('input', {})).get(item, 0)
     queued = _queued_production(machine, catalog)
     if queued is None and require_supported:
         raise ValueError('Unsupported queued destination recipe')
@@ -71,10 +93,10 @@ class SupplyLedger:
     @classmethod
     def capture(cls, snapshot, catalog, *, reserved=None, job=None) -> SupplyLedger:
         from ..launch_readiness import reserved as payload_reserve
-        commitments = quantities(reserved or {})
+        commitments = _quantities(reserved or {})
         for item, amount in payload_reserve(snapshot).items():
             commitments[item] = commitments.get(item, 0) + amount
-        ledger = cls(carried=quantities(snapshot.inventory), reserved=commitments)
+        ledger = cls(carried=_quantities(snapshot.inventory), reserved=commitments)
         for item, count in ledger.reserved.items():
             if count > ledger.carried.get(item, 0):
                 raise ValueError('Reservation exceeds carried supply')
@@ -86,7 +108,7 @@ class SupplyLedger:
         # Aliases for one native inventory must not multiply forecast supply.
         buckets = {}
         def credit(category, identity, item, count):
-            count = quantities({item: count})[item]
+            count = _quantities({item: count})[item]
             key = category, identity, item
             buckets[key] = max(buckets.get(key, 0), count)
         from ..coal_supply import private_source_roles
@@ -112,7 +134,7 @@ class SupplyLedger:
                 credit('in_flight_output', identity, queued.product, queued.output)
         for (category, _, item), count in buckets.items():
             target = getattr(ledger, category)
-            target[item] = target.get(item, 0) + count
+            target[item] = _quantities({item: target.get(item, 0) + count})[item]
         return ledger
 
     def forecast_stock(self) -> dict[str, float]:
@@ -120,7 +142,7 @@ class SupplyLedger:
         for category in (self.collectible, self.queued_output, self.in_flight_output,
                          self.acknowledged_output):
             for item, count in category.items():
-                result[item] = result.get(item, 0) + count
+                result[item] = _quantities({item: result.get(item, 0) + count})[item]
         return result
 
     def summary(self) -> dict:
