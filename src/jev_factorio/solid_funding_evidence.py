@@ -254,8 +254,11 @@ def _selection_matches(record: dict, plan_id: str, expected_source=None) -> bool
     return True
 
 
-def _ordinary_frontier_matches(record: dict, definition: dict, budgets: dict) -> bool:
+def _ordinary_frontier_matches(record: dict, definition: dict, budgets: dict,
+                               initial_attribution: dict, final_attribution: dict,
+                               funding) -> bool:
     from .planning import connection_identity, fuel_failure_budget
+    from .skills import Plan
     diagnostics = record.get('planning_diagnostics')
     if (not isinstance(diagnostics, dict) or diagnostics.get('schema') != 1
             or type(diagnostics.get('schema')) is not int
@@ -271,7 +274,29 @@ def _ordinary_frontier_matches(record: dict, definition: dict, budgets: dict) ->
                 or any(not isinstance(value, str) or not value for value in values)):
             return False
     generated, eligible, duplicates, deferred, ranked = (diagnostics[field] for field in fields)
-    if any(_budget(budgets, value) is None or _budget(budgets, value) >= 2 for value in eligible):
+    def connection_counts(plan_id):
+        direct = _budget(budgets, plan_id)
+        if direct is None:
+            return set()
+        prefix, separator, suffix = plan_id.rpartition(connection_identity.PREFIX)
+        if not separator or not suffix:
+            return {direct}
+        legacy = prefix + separator
+        floor = _budget(budgets, legacy)
+        if floor is None:
+            return set()
+        if _same(initial_attribution.get(legacy), final_attribution.get(legacy)):
+            # Other receipts may have changed during the capture and cannot
+            # be validated against this record's intermediate budgets.
+            stable = {legacy: initial_attribution[legacy]} if legacy in initial_attribution else {}
+            return {connection_identity.connection_failures(plan_id, budgets, stable)}
+        # The capture does not say when a changed attribution took effect.
+        return {direct, max(direct, floor)}
+
+    if any(not connection_counts(value) or min(connection_counts(value)) >= 2 for value in eligible):
+        return False
+    selected = Plan.from_dict(definition)
+    if generated.count(key) == 1 and fuel_failure_budget.acquisition_failures(selected, budgets) >= 2:
         return False
     rejections = diagnostics.get('failure_budget_rejections')
     if not isinstance(rejections, list):
@@ -289,15 +314,9 @@ def _ordinary_frontier_matches(record: dict, definition: dict, budgets: dict) ->
         direct = _budget(budgets, plan_id)
         if direct is None:
             return False
-        # The capture lacks definitions for alternatives and per-record connection
-        # attribution. Consider both direct and possible aggregated counts.
-        possible = {direct}
-        prefix, separator, suffix = plan_id.rpartition(connection_identity.PREFIX)
-        if separator and suffix:
-            legacy = _budget(budgets, prefix + separator)
-            if legacy is None:
-                return False
-            possible.add(max(direct, legacy))
+        # Alternative definitions are not captured, so a coal ID may or may
+        # not represent a site-aggregated service gather.
+        possible = connection_counts(plan_id)
         if fuel_failure_budget._site(plan_id) is not None and not fuel_failure_budget.REMAINDER.search(plan_id):
             plan = SimpleNamespace(id=plan_id, materials={'fuel_service': True},
                                    steps=[SimpleNamespace(action='factory_gather', parameters={'resource': 'coal'})])
@@ -322,6 +341,18 @@ def _ordinary_frontier_matches(record: dict, definition: dict, budgets: dict) ->
         if remaining[value] <= 0:
             return False
         remaining[value] -= 1
+    if 'defer_reason' not in diagnostics:
+        return False
+    reason = diagnostics['defer_reason']
+    if deferred:
+        if (record.get('policy') != 'jev' or funding is not None
+                or reason != 'complete_current_bill_craft_before_independent_raw_gather'
+                or sum(remaining.values()) != 2 or len(deferred) != 1
+                or deferred[0] == key or len(selected.steps) != 1
+                or selected.steps[0].action != 'factory_craft_job'):
+            return False
+    elif reason is not None:
+        return False
     for value in deferred:
         if remaining[value] <= 0:
             return False
@@ -1075,7 +1106,16 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
                         or not _tick(event.get('tick')) or event['tick'] != before_tick
                         or not _selection_matches(record, event.get('plan'), event.get('source'))):
                     issues.add('solid_funding_ordinary_selection_unproven')
-                if not isinstance(event.get('definition'), dict) or not _ordinary_frontier_matches(record, event['definition'], previous_budgets):
+                funding_at_selection = working
+                for transition in fresh[:fresh.index(event)]:
+                    if transition.get('kind') == 'solid_kit_committed':
+                        funding_at_selection = transition.get('funding')
+                    elif transition.get('kind') in {'solid_kit_abandoned', 'solid_kit_paid_handoff'}:
+                        funding_at_selection = None
+                if not isinstance(event.get('definition'), dict) or not _ordinary_frontier_matches(
+                        record, event['definition'], previous_budgets,
+                        initial.get('connection_failure_attribution', {}),
+                        final.get('connection_failure_attribution', {}), funding_at_selection):
                     issues.add('solid_funding_ordinary_frontier_unproven')
                 ordinary_plan = deepcopy(event.get('definition'))
                 ordinary_index = 0
