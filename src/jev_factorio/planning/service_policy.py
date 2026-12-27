@@ -11,13 +11,34 @@ MAX_LEG_TILES = 8
 MAX_DEADLINE_ENTITIES = 64
 
 
+def finite_number(value):
+    # Python integers are finite without conversion to a bounded float.
+    return type(value) is int or (type(value) is float and math.isfinite(value))
+
+
 def position(value):
     if isinstance(value, dict):
         value = [value.get('x'), value.get('y')]
-    if (isinstance(value, (tuple, list)) and len(value) == 2
-            and all(type(v) in {int, float} and math.isfinite(v) for v in value)):
-        return tuple(value)
+    try:
+        if (isinstance(value, (tuple, list)) and len(value) == 2
+                and all(type(v) in {int, float} and math.isfinite(v) for v in value)):
+            return tuple(value)
+    except OverflowError:
+        pass
     return None
+
+
+def travel(start, end):
+    if start is None or end is None:
+        return None
+    try:
+        distance = sum(abs(a - b) for a, b in zip(start, end))
+        ticks = distance * TRAVEL_TICKS_PER_TILE
+        if not math.isfinite(distance) or not math.isfinite(ticks):
+            return None
+        return distance, math.ceil(ticks) + SERVICE_TICKS
+    except (OverflowError, ValueError):
+        return None
 
 
 def carried_stock(planner) -> dict:
@@ -31,7 +52,7 @@ def carried_stock(planner) -> dict:
     carried = getattr(getattr(planner, 'ledger', None), 'carried', {})
     return {item: math.floor(min(count, carried.get(item, 0)))
             for item, count in planner.snapshot.inventory.items()
-            if all(type(v) in {int, float} and math.isfinite(v) and v >= 0
+            if all(finite_number(v) and v >= 0
                    for v in (count, carried.get(item, 0)))}
 
 
@@ -43,9 +64,8 @@ class ServiceBudget:
         self.first_role = first.parameters['role']
         self.origin = position(self.entities.get(self.first_role, {}).get('position'))
         player = position(self.snapshot.player_position)
-        self.first_ticks = None if player is None or self.origin is None else (
-            math.ceil(sum(abs(a - b) for a, b in zip(player, self.origin)) * TRAVEL_TICKS_PER_TILE)
-            + SERVICE_TICKS)
+        first_travel = travel(player, self.origin)
+        self.first_ticks = first_travel[1] if first_travel is not None else None
         self.extra_ticks = 0
         self.rejections = Counter()
         self.deadline = None
@@ -67,12 +87,13 @@ class ServiceBudget:
         # Do not sort or scan an unbounded role set just to reject extra service.
         if not self.other_emergency:
             for role, machine in sorted(self.entities.items()):
-                fuel = machine.get('fuel', {}).get('coal', 0)
                 burner = planner.catalog.machines.get(machine.get('name'), {}).get('burner')
                 if role not in cell and (role == 'utility:boiler' or burner and machine.get('crafting')):
                     # Native empty fuel inventories omit coal; absence is zero,
                     # while malformed measurements cannot establish safe slack.
-                    if type(fuel) not in {int, float} or not math.isfinite(fuel) or fuel < 2:
+                    fuel_inventory = machine.get('fuel', {})
+                    fuel = fuel_inventory.get('coal', 0) if isinstance(fuel_inventory, dict) else None
+                    if not finite_number(fuel) or fuel < 2:
                         self.other_emergency = True
 
     def admit(self, step) -> bool:
@@ -85,8 +106,11 @@ class ServiceBudget:
         elif self.unknown_deadline and self.first_role != 'utility:lab':
             reason = 'unknown_research_deadline'
         else:
-            distance = sum(abs(a - b) for a, b in zip(self.origin, target))
-            duration = math.ceil(distance * TRAVEL_TICKS_PER_TILE) + SERVICE_TICKS
+            leg = travel(self.origin, target)
+            if leg is None:
+                self.rejections['unknown_geometry'] += 1
+                return False
+            distance, duration = leg
             proposed = self.extra_ticks + duration
             if distance > MAX_LEG_TILES:
                 reason = 'service_leg_budget'
