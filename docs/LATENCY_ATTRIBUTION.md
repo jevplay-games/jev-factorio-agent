@@ -73,3 +73,22 @@ prove that a source change is deployed, that gameplay improved, or that a
 particular residual is network or API latency. Compare source pins and native
 run evidence separately, and use the profiled run to identify which measured
 boundary needs a focused follow-up.
+
+For gameplay logs containing observation profiles, `observation_calls` and
+`observation_subcalls` report distributions for each fixed, allowlisted label.
+Each sample is the sum for that label in one observation, including repeated
+calls and failed calls; it is not a distribution of individual call durations.
+The inclusive and exclusive elapsed aggregates and inclusive and exclusive
+process CPU aggregates are separate distributions. Inclusive helper and nested
+RPC measurements overlap, so do not add them. Exclusive label sums reconcile to
+the corresponding RPC or helper partition when the table and all its exclusive
+values are present and the partition is complete. CPU covers the whole Python
+process, not the native server.
+
+The per-label `unavailable` counts cover entries missing a metric. Per-group
+`complete_profiles`, `incomplete_profiles`, and `missing_profiles` distinguish
+complete tables, partial tables, and absent tables for each metric. An absent
+label or missing field is not a measured zero; a present zero is a sample.
+Counts and timings have a per-counter limit of 10^15. Medians use the middle
+pair mean and p95 uses nearest rank. The report does not infer helper retry
+counts, backoff, or transport time from these measurements.

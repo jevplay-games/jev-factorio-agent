@@ -26,6 +26,11 @@ MAX_LINE = 8 * 1024 * 1024
 MAX_RECORDS = 100_000
 PARTS = {'rpc', 'helpers', 'decode', 'unattributed'}
 NATIVE_STAGES = {'campaign_snapshot', 'discovery', 'serialize'}
+LABEL_COUNTER_LIMIT = 10**15
+LABEL_METRICS = {'total_ns': 'inclusive_aggregate',
+                 'exclusive_ns': 'exclusive_aggregate',
+                 'process_cpu_ns': 'process_cpu_aggregate',
+                 'exclusive_process_cpu_ns': 'exclusive_process_cpu_aggregate'}
 CHECKPOINT_OPERATIONS = ({'capture_calls', 'serialization_calls', 'measured_calls',
                          'io_measured_calls', 'phase_fields_present_calls'}
                         | CHECKPOINT_IO_OPERATIONS)
@@ -41,6 +46,13 @@ def distribution(values: list[int]) -> dict:
 def nonnegative(value) -> int:
     if type(value) is not int or value < 0:
         raise ValueError('Invalid nonnegative integer')
+    return value
+
+
+def label_counter(value) -> int:
+    value = nonnegative(value)
+    if value > LABEL_COUNTER_LIMIT:
+        raise ValueError('Label counter exceeds budget')
     return value
 
 
@@ -269,22 +281,52 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                             partitions_seen += 1
                         else:
                             incomplete += 1
-                    for group in ('calls', 'subcalls'):
-                        table = profile.get(group, {})
+                    for group, category in (('calls', 'rpc'), ('subcalls', 'helpers')):
+                        table = profile.get(group)
+                        if table is None and group not in profile:
+                            for metric in LABEL_METRICS.values():
+                                counts['observation_' + group + ':' + metric + ':missing_profiles'] += 1
+                            continue
                         if not isinstance(table, dict) or set(table) - LABELS:
                             raise ValueError('Unknown profile label')
                         for name, entry in table.items():
-                            count = nonnegative(entry['count'])
-                            failed = nonnegative(entry.get('failed', 0))
+                            if not isinstance(entry, dict):
+                                raise ValueError('Invalid profile entry')
+                            count = label_counter(entry['count'])
+                            failed = label_counter(entry.get('failed', 0))
                             if failed > count:
                                 raise ValueError('Invalid failure count')
+                            values = {key: label_counter(entry[key]) for key in LABEL_METRICS if key in entry}
+                            if 'total_ns' not in values:
+                                raise ValueError('Missing inclusive duration')
+                            for exclusive, inclusive in (('exclusive_ns', 'total_ns'),
+                                                         ('exclusive_process_cpu_ns', 'process_cpu_ns')):
+                                if exclusive in values and inclusive in values and values[exclusive] > values[inclusive]:
+                                    raise ValueError('Exclusive duration exceeds inclusive duration')
                             prefix = 'observation_' + group + ':' + name
-                            samples[prefix + ':inclusive_aggregate'].append(nonnegative(entry['total_ns']))
+                            for key, metric in LABEL_METRICS.items():
+                                if key in values:
+                                    samples[prefix + ':' + metric].append(values[key])
+                                else:
+                                    counts[prefix + ':' + metric + ':unavailable'] += 1
                             counts[prefix + ':count'] += count
                             counts[prefix + ':failed'] += failed
-                            for key in ('request_bytes', 'response_bytes'):
+                            for key in ('max_ns', 'request_bytes', 'response_bytes'):
                                 if key in entry:
-                                    counts[prefix + ':' + key] += nonnegative(entry[key])
+                                    value = label_counter(entry[key])
+                                    if key == 'max_ns' and value > values['total_ns']:
+                                        raise ValueError('Maximum exceeds aggregate')
+                                    if key != 'max_ns':
+                                        counts[prefix + ':' + key] += value
+                        for key, metric in LABEL_METRICS.items():
+                            complete = all(key in entry for entry in table.values())
+                            status = 'complete_profiles' if complete else 'incomplete_profiles'
+                            counts['observation_' + group + ':' + metric + ':' + status] += 1
+                            partition = {'exclusive_ns': 'wall_partition_ns',
+                                         'exclusive_process_cpu_ns': 'process_cpu_partition_ns'}.get(key)
+                            if (complete and partition and profile.get('partition_complete') is True
+                                    and sum(entry[key] for entry in table.values()) != profile[partition][category]):
+                                raise ValueError('Label totals do not reconcile with partition')
                 prior = row.get('previous_iteration_timing')
                 if prior is None:
                     missing_prior += 1
@@ -381,6 +423,7 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                 'missing_iteration_indices': 'not_represented_in_input_since_index_1_including_prefix; not_proof_of_runtime_loss',
                 'thread_cpu': 'current_python_thread_not_native_server_cpu',
                 'observation_exclusive': 'within_each_single_ordered_observation_only',
+                'observation_labels': 'each sample aggregates one label within one observation, not individual calls; inclusive helper and nested RPC times overlap and are not additive; absent fields are unknown',
                 'observation_native_stage': 'native_profiler_elapsed_when_available; nested_within_observation_rpc_not_additive_to_wall_or_cpu',
                 'phase_inclusive': 'nested_phase_durations_not_additive',
                 'per_record': 'per_record_aggregates_not_individual_call_quantiles',
