@@ -17,6 +17,12 @@ from pathlib import Path
 from .operational_safety import atomic_json, storage_sample
 
 
+def _check_overlap(paths: list[Path]) -> None:
+    if any(a == b or a in b.parents or b in a.parents
+           for i, a in enumerate(paths) for b in paths[i + 1:]):
+        raise ValueError("Overlapping inventory roots would double count growth")
+
+
 def snapshot(roots: dict[str, Path], *, maximum_entries: int = 200000,
              seconds: float = 15, clock=time.monotonic) -> dict:
     if not roots or maximum_entries < 1 or not 0 < seconds <= 3600:
@@ -24,20 +30,20 @@ def snapshot(roots: dict[str, Path], *, maximum_entries: int = 200000,
     paths = {name: Path(path).absolute() for name, path in roots.items()}
     if any(p.is_symlink() or not p.is_dir() for p in paths.values()):
         raise ValueError("Inventory roots must be existing, non-symlink directories")
-    values = [p.resolve() for p in paths.values()]
-    if any(a == b or a in b.parents or b in a.parents
-           for i, a in enumerate(values) for b in values[i + 1:]):
-        raise ValueError("Overlapping inventory roots would double count growth")
+    resolved = {name: path.resolve() for name, path in paths.items()}
+    _check_overlap(list(resolved.values()))
     started = clock()
     remaining = maximum_entries
     seen = set()
     rows = {}
     for name, path in sorted(paths.items()):
-        device = path.stat().st_dev
-        row = {"path": str(path), "device": device, "allocated_bytes": 0,
+        directory = resolved[name]
+        device = directory.stat().st_dev
+        row = {"path": str(path), "resolved_path": str(directory),
+               "device": device, "allocated_bytes": 0,
                "logical_bytes": 0, "entries": 0, "complete": True,
                "errors": 0, "cross_filesystem_skips": 0}
-        pending = [path]
+        pending = [directory]
         while pending:
             if remaining <= 0 or clock() - started >= seconds:
                 row["complete"] = False
@@ -71,7 +77,7 @@ def snapshot(roots: dict[str, Path], *, maximum_entries: int = 200000,
             except OSError:
                 row["errors"] += 1
                 row["complete"] = False
-        row["filesystem"] = storage_sample(path)
+        row["filesystem"] = storage_sample(resolved[name])
         rows[name] = row
     cpu = {}
     for name, file in (("cpu_pressure", "/proc/pressure/cpu"), ("load_average", "/proc/loadavg")):
@@ -82,6 +88,12 @@ def snapshot(roots: dict[str, Path], *, maximum_entries: int = 200000,
     return {"schema": 1, "at": time.time(), "scan_seconds": clock() - started,
             "complete": all(row["complete"] for row in rows.values()),
             "roots": rows, "cpu": cpu}
+
+
+def _inventory_path(value: object) -> Path:
+    if not isinstance(value, str) or "\0" in value or not Path(value).is_absolute():
+        raise ValueError("Malformed inventory root path")
+    return Path(value)
 
 
 def _validate_sample(sample: dict) -> None:
@@ -98,22 +110,20 @@ def _validate_sample(sample: dict) -> None:
             or not isinstance(roots, dict) or not roots):
         raise ValueError("Malformed snapshot")
     seen_paths = set()
+    resolved = []
     for name, row in roots.items():
         if (not isinstance(name, str) or not name or not isinstance(row, dict)
-                or not isinstance(row.get("path"), str) or not row["path"]
                 or type(row.get("complete")) is not bool):
             raise ValueError("Malformed inventory root")
-        if row["path"] in seen_paths:
+        path = _inventory_path(row.get("path"))
+        if path in seen_paths:
             raise ValueError("Duplicate inventory root path")
-        path = Path(row["path"])
-        for previous in seen_paths:
-            other = Path(previous)
-            # A parent component can involve symlinks; do not resolve it from
-            # the live filesystem or assume what it referred to during a scan.
-            if ".." not in path.parts and ".." not in other.parts and (
-                    path == other or path in other.parents or other in path.parents):
-                raise ValueError("Overlapping inventory root paths")
-        seen_paths.add(row["path"])
+        seen_paths.add(path)
+        if "resolved_path" in row:
+            target = _inventory_path(row["resolved_path"])
+            if ".." in target.parts:
+                raise ValueError("Malformed resolved inventory root path")
+            resolved.append(target)
         for field in ("device", "allocated_bytes", "logical_bytes", "entries",
                       "errors", "cross_filesystem_skips"):
             value = row.get(field)
@@ -134,6 +144,14 @@ def _validate_sample(sample: dict) -> None:
             raise ValueError("Too many scan errors for inventory entries")
         if row["complete"] and row["errors"]:
             raise ValueError("A scan with errors cannot be complete")
+    # The final component cannot be a symlink, so direct children overlap.
+    # Deeper paths may cross a link. Only scan-time evidence can settle those.
+    if any(path.name != ".." and path.parent != path and path.parent in seen_paths
+           for path in seen_paths):
+        raise ValueError("Overlapping inventory root paths")
+    if resolved and len(resolved) != len(roots):
+        raise ValueError("Missing resolved inventory root path")
+    _check_overlap(resolved)
     limit_reached = False
     for name in sorted(roots):
         row = roots[name]
@@ -159,7 +177,9 @@ def growth(before: dict, after: dict) -> dict:
     for name, row in after["roots"].items():
         old = before["roots"][name]
         comparable = (old["complete"] and row["complete"]
-                      and old["path"] == row["path"] and old["device"] == row["device"])
+                      and old["path"] == row["path"] and old["device"] == row["device"]
+                      and ("resolved_path" not in old or "resolved_path" not in row
+                           or old["resolved_path"] == row["resolved_path"]))
         delta = row["allocated_bytes"] - old["allocated_bytes"] if comparable else None
         try:
             rate = delta / elapsed if delta is not None else None

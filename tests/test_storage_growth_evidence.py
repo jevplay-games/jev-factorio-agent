@@ -251,3 +251,77 @@ def test_unscanned_roots_after_limit_are_valid(samples, side):
                                      allocated_bytes=0, logical_bytes=0,
                                      cross_filesystem_skips=0)
     assert not growth(before, after)["roots"]["other"]["comparable"]
+
+
+def test_intermediate_symlink_preserves_disjoint_roots(tmp_path):
+    data = tmp_path / "data"
+    data.mkdir()
+    archive = tmp_path / "archive"
+    (archive / "logs").mkdir(parents=True)
+    link = data / "link"
+    link.symlink_to(archive, target_is_directory=True)
+    roots = {"data": data, "logs": link / "logs"}
+    before = snapshot(roots)
+    after = snapshot(roots)
+    after["at"] = before["at"] + 1
+    link.unlink()
+    (link / "logs").mkdir(parents=True)
+    assert all(row["comparable"] for row in growth(before, after)["roots"].values())
+    logs = before["roots"]["logs"]
+    assert logs["path"] == str(link / "logs")
+    assert logs["resolved_path"] == str((archive / "logs").resolve())
+
+    for sample in (before, after):
+        for row in sample["roots"].values():
+            del row["resolved_path"]
+        assert growth(before, after)["roots"]["logs"]["comparable"]
+
+
+def test_changed_symlink_target_is_incomparable(tmp_path):
+    link = tmp_path / "link"
+    for name in ("first", "second"):
+        (tmp_path / name / "logs").mkdir(parents=True)
+    roots = {"logs": link / "logs"}
+    link.symlink_to(tmp_path / "first", target_is_directory=True)
+    before = snapshot(roots)
+    link.unlink()
+    link.symlink_to(tmp_path / "second", target_is_directory=True)
+    after = snapshot(roots)
+    after["at"] = before["at"] + 1
+    assert not growth(before, after)["roots"]["logs"]["comparable"]
+
+
+@pytest.mark.parametrize("side", [0, 1])
+@pytest.mark.parametrize("field", ["path", "resolved_path"])
+@pytest.mark.parametrize("value", ["logs", "/data/\0logs"])
+def test_invalid_inventory_paths_rejected(samples, side, field, value):
+    _, before, after = samples
+    (before, after)[side]["roots"]["controller"][field] = value
+    with pytest.raises(ValueError):
+        growth(before, after)
+
+
+@pytest.mark.parametrize("side", [0, 1])
+@pytest.mark.parametrize("suffix", ["", "/nested/logs"])
+def test_resolved_overlap_rejected(samples, side, suffix):
+    _, before, after = samples
+    rows = (before, after)[side]["roots"]
+    rows["controller"]["resolved_path"] = "/archive"
+    rows["other"]["resolved_path"] = "/archive" + suffix
+    with pytest.raises(ValueError, match="Overlapping"):
+        growth(before, after)
+
+
+def test_partial_resolved_paths_rejected(samples):
+    _, before, after = samples
+    del before["roots"]["other"]["resolved_path"]
+    with pytest.raises(ValueError, match="Missing resolved"):
+        growth(before, after)
+
+
+@pytest.mark.parametrize("value", [None, "/archive/../logs"])
+def test_malformed_resolved_path_rejected(samples, value):
+    _, before, after = samples
+    before["roots"]["other"]["resolved_path"] = value
+    with pytest.raises(ValueError):
+        growth(before, after)
