@@ -45,6 +45,8 @@ def run(repetitions: int = 10) -> dict:
             began, cpu_began = time.perf_counter_ns(), time.process_time_ns()
             factory, snapshot, lua, commands = wire(empty_arrays=True, fuel=fuel)
             row = build_wire(factory, snapshot)
+            if lua.globals().paid_calls != len(row["steps"]):
+                raise AssertionError("Paid component count does not match built layout")
             if routes.flow_complete(row["route"], row["layout"], snapshot):
                 raise AssertionError("Placement was mislabeled as flow")
             # This advances only the API double's inventories/counter. There is
@@ -60,18 +62,32 @@ def run(repetitions: int = 10) -> dict:
                 factory.observe(snapshot)
             row = next(iter(routes.routes(snapshot).values()))
             verified = routes.flow_complete(row["route"], row["layout"], snapshot)
+            flow = row["flow"]
+            expected_method = "exclusive_fuel_lower_bound" if fuel else "stoichiometric_balance"
+            if (flow["method"] != expected_method or flow["sent"] != 3
+                    or flow["received"] != 3 or flow["positive_samples"] != 3
+                    or flow["unattributed_loss"] != 0):
+                raise AssertionError("Unexpected controlled delivery evidence")
             lua.execute("target." + ("fuel" if fuel else "input") + ".capacity=0;game.tick=game.tick+60")
             factory.observe(snapshot)
             blocked = next(iter(routes.routes(snapshot).values()))
-            if not verified or routes.flow_complete(blocked["route"], blocked["layout"], snapshot):
+            retained_fields = ("method", "first_tick", "last_positive_tick", "positive_samples",
+                               "sent", "received", "unattributed_loss")
+            retained = all(blocked["flow"].get(key) == flow[key] for key in retained_fields)
+            if (not verified or blocked["reason"] != "backpressure" or not retained
+                    or routes.flow_complete(blocked["route"], blocked["layout"], snapshot)):
                 raise AssertionError("Flow/backpressure predicate mismatch")
-            cpu.append(time.process_time_ns() - cpu_began)
-            wall.append(time.perf_counter_ns() - began)
+            cpu_delta = time.process_time_ns() - cpu_began
+            wall_delta = time.perf_counter_ns() - began
+            if cpu_delta <= 0 or wall_delta <= 0:
+                raise AssertionError("Invalid fixture clock delta")
+            cpu.append(cpu_delta)
+            wall.append(wall_delta)
             evidence.append({"paid_components": lua.globals().paid_calls,
                 "observed_sent": row["flow"]["sent"], "observed_received": row["flow"]["received"],
                 "method": row["flow"]["method"], "unattributed_loss": row["flow"]["unattributed_loss"],
                 "positive_samples": row["flow"]["positive_samples"],
-                "backpressure_retains_history_but_not_current_flow": blocked["flow"]["received"] == 3,
+                "backpressure_retains_history_but_not_current_flow": retained,
                 "logical_transport_calls": sum(c.startswith("/sc ") for c in commands),
                 "sequential_approaches": commands.count("approach")})
         if any(row != evidence[0] for row in evidence):
