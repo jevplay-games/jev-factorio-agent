@@ -89,23 +89,30 @@ def _model_identity(row: dict, models: set[str]) -> bool:
     return invalid
 
 
-def distribution(values: list[float]) -> dict:
+def distribution(values: list[int | float]) -> dict:
     values = sorted(values)
     if not values:
         return {"count": 0, "p50": None, "p95": None, "sum": 0}
+    try:
+        total = sum(values)
+    except OverflowError:
+        raise ValueError("Invalid timing total") from None
+    if isinstance(total, float) and not math.isfinite(total):
+        raise ValueError("Invalid timing total")
     return {"count": len(values), "p50": values[(len(values) - 1) // 2],
-            "p95": values[math.floor(.95 * (len(values) - 1))], "sum": sum(values)}
+            "p95": values[math.floor(.95 * (len(values) - 1))], "sum": total}
 
 
-def _seconds(value: object, *, nanoseconds: bool = False) -> float:
+def _seconds(value: object, *, nanoseconds: bool = False) -> int | float:
     """Validate a supplied measurement before it enters a distribution."""
     if (type(value) is not int if nanoseconds else type(value) not in {int, float}):
         raise ValueError("Invalid timing duration")
     try:
-        seconds = value / 1_000_000_000 if nanoseconds else float(value)
+        seconds = value / 1_000_000_000 if nanoseconds else value
+        finite = math.isfinite(seconds)
     except OverflowError:
         raise ValueError("Invalid timing duration") from None
-    if not math.isfinite(seconds) or seconds < 0:
+    if not finite or seconds < 0:
         raise ValueError("Invalid timing duration")
     return seconds
 

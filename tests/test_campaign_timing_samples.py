@@ -86,3 +86,54 @@ def test_valid_zero_distinct_nested_series_and_failed_phases(tmp_path):
     assert timing['calls:same'] == {'count': 20, 'p50': 9, 'p95': 17, 'sum': 180}
     assert timing['subcalls:same'] == {'count': 20, 'p50': 10, 'p95': 18, 'sum': 200}
     assert timing['native:same'] == {'count': 20, 'p50': 11, 'p95': 19, 'sum': 220}
+
+
+def test_large_integer_phases_keep_exact_values_and_cli_serializes(tmp_path, capsys):
+    import json
+    from jev_factorio.campaign_report import main
+
+    rows = records()
+    for row in rows:
+        row['phases'] = []
+    rows[1]['phases'] = [
+        {'stage': 'observe', 'status': 'returned', 'seconds': value}
+        for value in (10**308, 10**308, 2**53 + 1)
+    ]
+    path = write(tmp_path/'large.jsonl', rows)
+    main([str(path)])
+    timing = json.loads(capsys.readouterr().out)['timing_seconds']['phase:observe']
+    assert timing == {'count': 3, 'p50': 10**308, 'p95': 10**308,
+                      'sum': 2 * 10**308 + 2**53 + 1}
+    assert analyze(path)['timing_seconds']['phase:observe']['sum'] == timing['sum']
+
+
+@pytest.mark.parametrize('values', [[1e308, 1e308], [10**308, 10**308, 1.0]])
+def test_overflowing_phase_totals_are_rejected_during_analysis_and_cli(tmp_path, capsys, values):
+    from jev_factorio.campaign_report import main
+
+    rows = records()
+    for row in rows:
+        row['phases'] = []
+    rows[1]['phases'] = [
+        {'stage': 'observe', 'status': 'returned', 'seconds': value}
+        for value in values
+    ]
+    path = write(tmp_path/'overflow.jsonl', rows)
+    with pytest.raises(ValueError, match='timing'):
+        analyze(path)
+    with pytest.raises(SystemExit) as error:
+        main([str(path)])
+    assert error.value.code == 2
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert 'Invalid campaign evidence: ValueError' in captured.err
+
+
+def test_overflowing_profile_total_is_rejected(tmp_path):
+    rows = records()
+    rows[1]['observation_profiles'] = [
+        {'schema': 1, 'native_ns': {'sample': 10**317}},
+        {'schema': 1, 'native_ns': {'sample': 10**317}},
+    ]
+    with pytest.raises(ValueError, match='timing'):
+        analyze(write(tmp_path/'profiles.jsonl', rows))
