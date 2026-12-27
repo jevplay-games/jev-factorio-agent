@@ -32,6 +32,12 @@ must match this same snapshot exactly; a decorator cannot overwrite it with a
 conflicting count. Receipts and all existing capability fields are preserved and
 still pass through the controller's ownership/receipt/action validators.
 
+When `acceptance_runtime.player_index` is supplied, it must be an integer from 1
+through 2**53 - 1. The observer binds the first index only after the entire
+snapshot validates; later observations must supply the same index. Older snapshots
+may omit it until binding occurs. The existing session/actor/surface/force identity
+and its consumers are unchanged.
+
 An isolated base-only Factorio 2.0.77 diagnostic on 2026-09-28 exposed its
 empty-sequence encoding: a bootstrap with no placed drills or chests emits
 `placed_entities: {}`. Python normalizes exactly empty objects at the known
