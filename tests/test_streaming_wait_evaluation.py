@@ -21,6 +21,27 @@ def write_compact(path, rows):
     return lines
 
 
+@pytest.mark.parametrize("field", ["session_id", "world_kind", "target", "policy", "requested_model"])
+@pytest.mark.parametrize("invalid", [["mock"], {"kind": "mock"}])
+@pytest.mark.parametrize("late", [False, True])
+def test_invalid_identity_is_rejected_by_readers_and_cli(tmp_path, capsys, field, invalid, late):
+    row = gameplay(1)
+    row.update(world_kind="mock", requested_model="mock", attempt=None, attempt_outcomes=[])
+    malformed = copy.deepcopy(row)
+    malformed[field] = invalid
+    rows = [row, malformed] if late else [malformed]
+    path = tmp_path / "invalid.jsonl"
+    path.write_text("".join(json.dumps(item) + "\n" for item in rows))
+
+    for reader in (evaluation.read_records, evaluation.summarize):
+        with pytest.raises(ValueError, match="identity"):
+            reader(path)
+    with pytest.raises(SystemExit) as exc:
+        evaluation.cli([str(path)])
+    assert exc.value.code == 2
+    assert "identity" in capsys.readouterr().err
+
+
 def test_compact_summary_cli_and_row_lifetimes(monkeypatch, tmp_path, capsys):
     backend = ReceiptBackend()
     install_plan(monkeypatch, backend)

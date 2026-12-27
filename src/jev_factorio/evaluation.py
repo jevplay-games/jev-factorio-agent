@@ -12,6 +12,16 @@ from .research_reports import experiment_summary, write_report
 from .telemetry import WAIT_ACTIONS, validate_attempt
 
 
+def _legacy_identity(record: dict) -> tuple:
+    identity = tuple(record.get(key) for key in (
+        "session_id", "world_kind", "target", "policy", "requested_model"))
+    try:
+        hash(identity)
+    except TypeError as exc:
+        raise ValueError("Invalid evaluation identity") from exc
+    return identity
+
+
 def read_records(path: Path) -> list[dict]:
     from .wait_record_codec import iter_stream
     with path.open("rb") as stream:
@@ -20,8 +30,7 @@ def read_records(path: Path) -> list[dict]:
         raise ValueError("Empty evaluation log")
     if any(not isinstance(r, dict) or r.get("controller") != "hierarchical" for r in records):
         raise ValueError("Do not mix sessions, policies, targets, or log schemas")
-    identity = {(r.get("session_id"), r.get("world_kind"), r.get("target"),
-                 r.get("policy"), r.get("requested_model")) for r in records}
+    identity = {_legacy_identity(r) for r in records}
     if len(identity) != 1:
         raise ValueError("Do not mix sessions, policies, targets, or log schemas")
     return records
@@ -154,8 +163,7 @@ def _summarize_legacy(path: Path) -> dict:
         for record in iter_stream(stream, "gameplay", max_records=None, skip_blank=True):
             if not isinstance(record, dict) or record.get("controller") != "hierarchical":
                 raise ValueError("Do not mix sessions, policies, targets, or log schemas")
-            current_identity = tuple(record.get(key) for key in (
-                "session_id", "world_kind", "target", "policy", "requested_model"))
+            current_identity = _legacy_identity(record)
             if count and current_identity != identity:
                 raise ValueError("Do not mix sessions, policies, targets, or log schemas")
             identity = current_identity
