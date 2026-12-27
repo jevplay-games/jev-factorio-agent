@@ -54,17 +54,9 @@ def _directory_sync(path: Path) -> None:
 
 
 @contextmanager
-def _descriptor_stream(fd: int, identity: tuple):
-    try:
-        stream = os.fdopen(fd, "wb")
-    except BaseException:
-        try:
-            info = os.fstat(fd)
-            if (info.st_dev, info.st_ino) == identity:
-                os.close(fd)
-        except BaseException:
-            pass
-        raise
+def _descriptor_stream(fd: int):
+    # The caller retains ownership even if wrapping fails.
+    stream = os.fdopen(fd, "wb", closefd=False)
     try:
         yield stream
     except BaseException:
@@ -104,21 +96,20 @@ def atomic_json(path: Path, value: dict) -> None:
     identity = None
     failed = False
     try:
-        try:
-            info = os.fstat(fd)
-            identity = (info.st_dev, info.st_ino)
-        except BaseException:
-            try:
-                os.close(fd)
-            except BaseException:
-                pass
-            raise
-        with _descriptor_stream(fd, identity) as stream:
+        info = os.fstat(fd)
+        identity = (info.st_dev, info.st_ino)
+        with _descriptor_stream(fd) as stream:
             with span("operational_write"):
                 stream.write(payload)
                 stream.flush()
             with span("operational_file_sync"):
                 os.fsync(stream.fileno())
+        if os.name != "posix":
+            # Some platforms cannot replace an open file. Once closed, its
+            # identity no longer proves ownership of the temporary entry.
+            owned_fd, fd = fd, None
+            identity = None
+            os.close(owned_fd)
         with span("operational_replace"):
             os.replace(temporary, path)
         temporary = None
@@ -127,14 +118,22 @@ def atomic_json(path: Path, value: dict) -> None:
         failed = True
         raise
     finally:
-        if temporary is not None:
-            try:
-                info = os.stat(temporary, follow_symlinks=False)
-                if identity is not None and (info.st_dev, info.st_ino) == identity:
-                    os.unlink(temporary)
-            except BaseException:
-                if not failed:
-                    raise
+        try:
+            if temporary is not None and identity is not None and fd is not None:
+                try:
+                    info = os.stat(temporary, follow_symlinks=False)
+                    if (info.st_dev, info.st_ino) == identity:
+                        os.unlink(temporary)
+                except BaseException:
+                    if not failed:
+                        raise
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except BaseException:
+                    if not failed:
+                        raise
 
 
 def _unique_json_object(pairs):

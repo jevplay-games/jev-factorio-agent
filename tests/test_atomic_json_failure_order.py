@@ -42,8 +42,8 @@ def test_stream_failure_survives_close(tmp_path, monkeypatch, phase):
     target.write_text('old')
     primary, cleanup = OSError('primary'), OSError('close')
     fdopen = os.fdopen
-    monkeypatch.setattr(safety.os, 'fdopen', lambda fd, mode: FaultStream(
-        fdopen(fd, mode), primary if phase == 'write' else None, cleanup))
+    monkeypatch.setattr(safety.os, 'fdopen', lambda fd, mode, **kwargs: FaultStream(
+        fdopen(fd, mode, **kwargs), primary if phase == 'write' else None, cleanup))
     if phase == 'file_sync':
         monkeypatch.setattr(safety.os, 'fsync', lambda fd: (_ for _ in ()).throw(primary))
     with pytest.raises(OSError) as raised:
@@ -57,7 +57,7 @@ def test_replace_failure_survives_unlink(tmp_path, monkeypatch):
     target = tmp_path / 'state.json'
     target.write_text('old')
     primary, cleanup = OSError('replace'), OSError('unlink')
-    monkeypatch.setattr(safety.os, 'replace', lambda *args: (_ for _ in ()).throw(primary))
+    monkeypatch.setattr(safety.os, 'replace', lambda *args, **kwargs: (_ for _ in ()).throw(primary))
     monkeypatch.setattr(safety.os, 'unlink', lambda *args: (_ for _ in ()).throw(cleanup))
     with pytest.raises(OSError) as raised:
         safety.atomic_json(target, {'new': True})
@@ -101,8 +101,8 @@ def test_stream_close_failure_is_reported(tmp_path, monkeypatch):
     target.write_text('old')
     failure = OSError('close')
     fdopen = os.fdopen
-    monkeypatch.setattr(safety.os, 'fdopen', lambda fd, mode: FaultStream(
-        fdopen(fd, mode), close_error=failure))
+    monkeypatch.setattr(safety.os, 'fdopen', lambda fd, mode, **kwargs: FaultStream(
+        fdopen(fd, mode, **kwargs), close_error=failure))
     with pytest.raises(OSError) as raised:
         safety.atomic_json(target, {'new': True})
     assert raised.value is failure
@@ -120,7 +120,7 @@ def test_fdopen_failure_closes_raw_descriptor_and_preserves_error(tmp_path, monk
         close(fd)
         raise cleanup
 
-    monkeypatch.setattr(safety.os, 'fdopen', lambda *args: (_ for _ in ()).throw(primary))
+    monkeypatch.setattr(safety.os, 'fdopen', lambda *args, **kwargs: (_ for _ in ()).throw(primary))
     monkeypatch.setattr(safety.os, 'close', fail_close)
     with pytest.raises(OSError) as raised:
         safety.atomic_json(target, {'new': True})
@@ -176,32 +176,35 @@ def test_private_round_trip_and_durability_order(tmp_path, monkeypatch):
         assert events == ['file', 'replace']
 
 
-def test_failed_fdopen_does_not_close_reused_descriptor(tmp_path, monkeypatch):
+def test_failed_fdopen_retains_raw_ownership_and_independent_reader(tmp_path, monkeypatch):
     target = tmp_path / 'state.json'
-    other = tmp_path / 'other'
-    other.write_text('other')
     primary = OSError('fdopen')
-    reused = []
+    readers = []
+    mkstemp = safety.tempfile.mkstemp
+    temporary = []
 
-    def fail_fdopen(fd, mode):
-        os.close(fd)
-        replacement = os.open(other, os.O_RDONLY)
-        if replacement != fd:
-            os.dup2(replacement, fd)
-            os.close(replacement)
-        reused.append(fd)
+    def make_temp(*args, **kwargs):
+        fd, path = mkstemp(*args, **kwargs)
+        temporary.append(path)
+        return fd, path
+
+    def fail_fdopen(fd, mode, *, closefd):
+        assert closefd is False
+        readers.append(os.open(temporary[0], os.O_RDONLY))
+        assert readers[0] != fd  # The original descriptor remains owned.
         raise primary
 
+    monkeypatch.setattr(safety.tempfile, 'mkstemp', make_temp)
     monkeypatch.setattr(safety.os, 'fdopen', fail_fdopen)
     try:
         with pytest.raises(OSError) as raised:
             safety.atomic_json(target, {'new': True})
         assert raised.value is primary
-        assert os.read(reused[0], 5) == b'other'
+        assert os.read(readers[0], 1) == b''
         assert not target.exists()
     finally:
-        if reused:
-            os.close(reused[0])
+        for fd in readers:
+            os.close(fd)
 
 
 def test_identity_failure_closes_raw_descriptor(tmp_path, monkeypatch):
@@ -270,3 +273,42 @@ def test_parent_directory_close_failure_stops_before_write(tmp_path, monkeypatch
     assert raised.value is failure
     assert not target.exists()
     assert list(target.parent.glob('.safety-*')) == []
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX pins an unlinked open inode')
+def test_replace_failure_keeps_immediately_recreated_temporary(tmp_path, monkeypatch):
+    target = tmp_path / 'state.json'
+    target.write_text('old')
+    primary = OSError('replace')
+    temporary = []
+
+    def substitute(source, destination):
+        temporary.append(Path(source))
+        original_inode = os.stat(source).st_ino
+        os.unlink(source)
+        Path(source).write_text('evidence')
+        assert os.stat(source).st_ino != original_inode
+        raise primary
+
+    monkeypatch.setattr(safety.os, 'replace', substitute)
+    with pytest.raises(OSError) as raised:
+        safety.atomic_json(target, {'new': True})
+    assert raised.value is primary
+    assert target.read_text() == 'old'
+    assert temporary[0].read_text() == 'evidence'
+
+
+def test_raw_close_failure_is_reported(tmp_path, monkeypatch):
+    failure = OSError('raw close')
+    close = os.close
+
+    def fail_file_close(fd):
+        is_file = stat.S_ISREG(os.fstat(fd).st_mode)
+        close(fd)
+        if is_file:
+            raise failure
+
+    monkeypatch.setattr(safety.os, 'close', fail_file_close)
+    with pytest.raises(OSError) as raised:
+        safety.atomic_json(tmp_path / 'state.json', {'new': True})
+    assert raised.value is failure
