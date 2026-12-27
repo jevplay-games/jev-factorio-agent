@@ -50,6 +50,9 @@ MAX_JSON_DEPTH = 16
 MAX_JSON_NODES = 16_384
 MAX_STRING_CHARS = 8192
 MAX_KEY_CHARS = 256
+_ACTIVE_STATES = frozenset({
+    "reserved", "may_have_been_sent", "response_received", "ambiguous",
+})
 _HASH = re.compile(r"^[0-9a-f]{64}$")
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 _PROVIDER_ID = re.compile(
@@ -543,6 +546,8 @@ def _validate_document(document: Any) -> dict:
     seen_request_contexts: set[tuple[str, str, str, str, str, str]] = set()
     sequences: set[int] = set()
     unresolved = 0
+    active_by_actor: dict[tuple[str, str], int] = {}
+    requests_by_observation: dict[tuple[str, str, str], int] = {}
     for record in document["records"]:
         if type(record) is not dict or set(record) != {
             "identity", "request_sha256", "events", "result", "error_category", "record_sha256",
@@ -677,8 +682,16 @@ def _validate_document(document: Any) -> dict:
                 "ambiguous" if events[-1]["phase"] == MAY_HAVE_BEEN_SENT else "failed"
             ),
         }[previous_kind]
-        if state in {"reserved", "may_have_been_sent", "response_received", "ambiguous"}:
+        actor = (identity.session_id, identity.actor_id)
+        observation = (*actor, identity.observation_id)
+        requests_by_observation[observation] = requests_by_observation.get(observation, 0) + 1
+        if requests_by_observation[observation] > MAX_REQUESTS_PER_OBSERVATION:
+            raise WALIntegrityError("Provider decision ledger exceeds its observation request bound")
+        if state in _ACTIVE_STATES:
             unresolved += 1
+            active_by_actor[actor] = active_by_actor.get(actor, 0) + 1
+            if active_by_actor[actor] > MAX_ACTIVE_PER_ACTOR:
+                raise WALIntegrityError("Provider decision ledger exceeds its actor active bound")
         if state in {"response_received", "consumed"}:
             if type(record["result"]) is not dict or record["error_category"] is not None:
                 raise WALIntegrityError("Saved provider result is missing or conflicts with error")
@@ -862,9 +875,7 @@ class ProviderDecisionWAL:
                 if len(document["records"]) >= MAX_RECORDS:
                     raise WALCapacityError("Provider decision history is full")
                 actor_active = sum(
-                    self._view(record).state in {
-                        "reserved", "may_have_been_sent", "response_received", "ambiguous",
-                    }
+                    self._view(record).state in _ACTIVE_STATES
                     and record["identity"]["session_id"] == identity.session_id
                     and record["identity"]["actor_id"] == identity.actor_id
                     for record in document["records"]
