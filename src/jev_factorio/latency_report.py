@@ -206,9 +206,16 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                 phases = row.get('phases', [])
                 if not isinstance(phases, list) or len(phases) > 1024:
                     raise ValueError('Invalid phase count')
+                starts = defaultdict(int)
                 for phase in phases:
                     validate_phase(phase)
-                    if phase['status'] != 'started':
+                    key = (phase['stage'], phase['at_utc'])
+                    if phase['status'] == 'started':
+                        starts[key] += 1
+                    else:
+                        if not starts[key]:
+                            raise ValueError('Unmatched diagnostic phase completion')
+                        starts[key] -= 1
                         samples['phase_inclusive:' + phase['stage']].append(round(phase['seconds'] * 1e9))
                     if phase['stage'] == 'observe' and phase['status'] == 'started' and phase_start is None:
                         phase_start = timestamp(phase['at_utc'])
