@@ -38,7 +38,7 @@ def incident(tmp_path, request):
               'supervisor_provenance': {'code_revision': SOURCE, 'execution_id': EXECUTION,
                                         'run_id': 'owner-run'}}
     start = {**common, 'observation_id': None, 'factorio_tick': None}
-    observation = {**common, 'status': 'ok'}
+    observation = {**common, 'status': 'ok', 'snapshot': {'session_id': 'campaign', 'tick': 10}}
     validated = {**common, 'accepted': True}
     candidate = {**common, 'status': 'error', 'error': {'category': 'invalid_data'}}
     step_failure = deepcopy(candidate)
@@ -47,16 +47,37 @@ def incident(tmp_path, request):
         target, key, value = variant
         {'start': start, 'observation': observation, 'validated': validated,
          'candidate': candidate, 'step_failure': step_failure}[target][key] = value
+    if variant == 'missing_snapshot':
+        del observation['snapshot']
+
     def emit(kind, payload):
         tick = payload.get('factorio_tick')
-        writer.emit(kind, payload, factorio_tick=10 if tick is not None and type(tick) is not int else tick)
+        options = {'factorio_tick': 10 if tick is not None and type(tick) is not int else tick}
+        if isinstance(variant, dict) and variant['event'] == kind:
+            options.update(variant['overrides'])
+        writer.emit(kind, payload, **options)
+
+    if variant in ('repeated_start', 'prior_request', 'other_decision', 'other_trace', 'prior_capture'):
+        prior = dict(start)
+        if variant in ('other_decision', 'prior_capture'):
+            prior['decision_id'] = 'decision:previous'
+        if variant == 'other_trace':
+            prior['trace_id'] = 'trace-previous'
+        if variant != 'prior_request':
+            emit('step_started', prior)
+        if variant in ('prior_capture', 'other_trace'):
+            emit('observation', {**observation, 'trace_id': prior['trace_id'],
+                                 'decision_id': prior['decision_id']})
+        emit('model_request', {**prior, 'model_call_id': 'model:previous'})
 
     emit('step_started', start)
+    if variant == 'duplicate_capture':
+        emit('observation', {**observation, 'snapshot': {**observation['snapshot'], 'inventory': {'coal': 1}}})
     emit('observation', observation)
     emit('observation_validated', validated)
     if variant == 'later_rejected':
         writer.emit('observation_validated', {**common, 'accepted': False})
-    elif isinstance(variant, str):
+    elif variant in ('model_request', 'dispatch', 'action_completed'):
         writer.emit(variant, common)
     emit('candidate_set_created', candidate)
     emit('step_failed', step_failure)
@@ -245,7 +266,21 @@ def test_even_pinned_checkpoint_cannot_discard_work_or_relabel_completion(incide
     ('step_failure', 'status', 'ok'),
     ('start', 'factorio_tick', 11),
     ('start', 'factorio_tick', True),
-    'later_rejected',
+    'later_rejected', 'repeated_start', 'prior_request', 'duplicate_capture', 'prior_capture',
+    'missing_snapshot',
+    ('observation', 'snapshot', {'session_id': 'other', 'tick': 10}),
+    ('observation', 'snapshot', {'session_id': 'campaign', 'tick': 9}),
+    ('observation', 'snapshot', {'session_id': 'campaign', 'tick': 10.0}),
+] + [
+    {'event': event, 'overrides': overrides}
+    for event in ('step_started', 'observation', 'observation_validated', 'candidate_set_created', 'step_failed')
+    for overrides in [
+        {'factorio_tick': 11}, {'session_id': 'other'},
+        {'correlation': {'decision_id': 'decision:other'}},
+        {'correlation': {'action_id': 'action:1'}},
+        {'correlation': {'model_call_id': 'model:1'}},
+        {'correlation': {'plan_id': 'plan:1'}},
+    ]
 ], indirect=True)
 def test_sealed_incoherent_decision_is_rejected_without_side_effects(incident):
     paths, options, _ = incident
@@ -253,3 +288,9 @@ def test_sealed_incoherent_decision_is_rejected_without_side_effects(incident):
     with pytest.raises(ValueError):
         recovery.prepare(*paths, **options)
     assert before == [path.read_bytes() for path in (paths[0], paths[2], paths[3], paths[1] / 'events.jsonl')]
+
+
+@pytest.mark.parametrize('incident', ['other_decision', 'other_trace'], indirect=True)
+def test_unrelated_prior_activity_allows_reconciliation(incident):
+    paths, options, _ = incident
+    assert recovery.prepare(*paths, **options).status == 'blocked'
