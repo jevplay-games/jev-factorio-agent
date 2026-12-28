@@ -316,32 +316,28 @@ class AsyncProviderClient:
                         raise AsyncProviderDeadlineExceeded(
                             "provider request deadline expired", identity
                         )
-                    task = asyncio.current_task()
-                    if task is None:
-                        raise RuntimeError("provider admission requires an asyncio task")
-                    timed_out = False
+                    notifier = None
 
-                    def cancel_at_deadline() -> None:
-                        nonlocal timed_out
-                        timed_out = True
-                        task.cancel()
+                    async def notify_deadline() -> None:
+                        async with self._condition:
+                            self._condition.notify_all()
+
+                    def wake_at_deadline() -> None:
+                        nonlocal notifier
+                        notifier = asyncio.create_task(notify_deadline())
 
                     timeout_handle = asyncio.get_running_loop().call_later(
-                        remaining, cancel_at_deadline
+                        remaining, wake_at_deadline
                     )
                     try:
-                        # Await Condition.wait directly. asyncio.wait_for creates
-                        # an inner task whose repeated cancellation can escape
-                        # before Condition.wait reacquires this lock on Python 3.10.
+                        # Wait in the caller task so Condition.wait reacquires
+                        # the lock even under repeated external cancellation.
+                        # The timer only notifies; it never cancels the caller.
                         await self._condition.wait()
-                    except asyncio.CancelledError:
-                        if timed_out:
-                            raise AsyncProviderDeadlineExceeded(
-                                "provider request deadline expired", identity
-                            ) from None
-                        raise
                     finally:
                         timeout_handle.cancel()
+                        if notifier is not None:
+                            notifier.cancel()
             finally:
                 if queued:
                     self._waiters.remove(waiter)
