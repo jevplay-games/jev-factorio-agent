@@ -147,6 +147,33 @@ def test_speculative_ingredient_target_cannot_authorize_investment():
     assert plan.steps[0].action == 'factory_craft'
 
 
+def test_mixed_science_accepts_raw_fluids_but_requires_refining():
+    data, state = fixture()
+    warm(data, state)
+    plates = remaining_products(state, data)['iron-plate']
+    pack = 'chemical-science-pack'
+    data.technologies['study']['ingredients'].append({'name': pack, 'amount': 1})
+    data.recipes[pack] = recipe(pack, {'sulfur': 1})
+    sulfur = recipe('sulfur', {'water': 30, 'petroleum-gas': 30}, category='chemistry')
+    for ingredient in sulfur['ingredients']:
+        ingredient['type'] = 'fluid'
+    data.recipes['sulfur'] = sulfur
+    refining = recipe('basic-oil-processing', {'crude-oil': 100}, category='oil-processing',
+                      product='petroleum-gas')
+    refining['ingredients'][0]['type'] = 'fluid'
+    refining['products'][0].update(type='fluid', amount=45)
+    data.recipes[refining['name']] = refining
+
+    products = remaining_products(state, data)
+    assert products['iron-plate'] == plates
+    assert products[pack] == 200
+    assert expansion_ready(state, data, ROLE)
+
+    refining['enabled'] = False
+    assert remaining_products(state, data) == {}
+    assert not expansion_ready(state, data, ROLE)
+
+
 def test_missing_manufactured_input_blocks_entire_capacity_forecast():
     data, state = fixture()
     warm(data, state)

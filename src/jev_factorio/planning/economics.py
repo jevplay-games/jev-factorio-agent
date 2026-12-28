@@ -11,6 +11,7 @@ from dataclasses import replace
 from .capacity_evidence import capacity_evidence
 
 RAW = {'coal', 'iron-ore', 'copper-ore', 'stone', 'wood'}
+RAW_FLUIDS = {'water', 'crude-oil'}
 RECURRING = {'iron-gear-wheel', 'copper-cable', 'electronic-circuit', 'advanced-circuit',
              'processing-unit', 'transport-belt', 'inserter'}
 MAX_RESEARCH_UNITS = 200
@@ -115,7 +116,7 @@ def remaining_products(snapshot, catalog):
                   for row in ingredients}
         bill = catalog.material_demands(demand, SupplyLedger.capture(snapshot, catalog).forecast_stock(),
                                         snapshot.researched or [])
-        if names.intersection(bill.shortages) or set(bill.shortages) - RAW:
+        if names.intersection(bill.shortages) or set(bill.shortages) - RAW - RAW_FLUIDS:
             return {}
         return _bill_products(catalog, bill)
     except (ValueError, KeyError, TypeError, AttributeError, ArithmeticError):
