@@ -55,7 +55,8 @@ incomplete JSONL. Input files are never rewritten. Both Python entry points
 validate checkpoint dictionaries through the complete composed memory loader,
 using private captured copies rather than rereading a live path.
 
-The public report contains fixed reason labels, digests and numeric aggregates.
+The public report contains fixed reason labels, the supported observed policy,
+digests and numeric aggregates.
 It does not publish native IDs, roles, endpoints, paths, model names or raw error
 messages. The output must not already exist; it is created with mode `0600` and
 file synchronization. Review even sanitized output before publishing it. Input
@@ -245,14 +246,24 @@ report-composition helper, not an authenticity validator.
 
 Arms must have different invocation and capture hashes, but the same declared
 experiment, workload/save, configuration, intent set, model, outcome definitions,
-windows and regression limits. The observed native mod sets must also have the same
-sanitized `runtime_mods_sha256` binding across arms. Algorithm comparisons hold
+windows and regression limits. Both arms must also have the same stable observed
+`hybrid` or `jev` policy; missing, invalid, or drifting policy evidence makes an
+arm ineligible. The observed native mod sets must also have the same sanitized `runtime_mods_sha256` binding across arms. Algorithm comparisons hold
 capacity profile fixed; capacity comparisons hold source commit and fingerprint
 fixed. Actual wall and native tick windows must match within the predeclared
 maximum observation gap. This narrow schema
 does not compare a legacy no-solid controller with a solid-enabled controller or
 permit arbitrary feature-flag changes. `unmatched` production trends are not
 accepted as controlled pairs.
+The invocation hash binds the private session, process, execution, run and segment
+identifiers independently of source metadata and treatment. Relabeling the source
+of a copied stream therefore cannot make it a separate invocation. The full
+identity, including source and treatment, must still stay consistent within each
+arm; capture and input bindings continue to cover the complete records and files.
+The invocation hash identifies a claimed invocation and does not authenticate it.
+Arm reports use `jev-factorio.integration-evidence.v2` for this hash format.
+Comparisons reject v1 arm reports; reanalyze both arms from their retained inputs
+before comparing them. `compare_files` reanalyzes both arms automatically.
 The comparison carries an aggregate binding for gameplay, trial and both composed
 checkpoints in each arm; raw file-byte hashes remain available in file-based arm
 reports. These hashes identify inputs but do not authenticate their origin.

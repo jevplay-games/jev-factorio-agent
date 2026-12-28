@@ -14,7 +14,8 @@ from pathlib import Path
 from ..connector_checkpoint import validate_binding
 from ..memory import load_checkpoint
 from .native_attachment import (
-    CALLBACKS_EXPR, MANUAL_CYCLE_PROFILE, NATIVE_SCHEMA, PINNED_ASSETS,
+    migration_base_assets,
+    CALLBACKS_EXPR, MANUAL_CYCLE_PROFILE, NATIVE_SCHEMA,
     WATER_ORIGIN_OBSERVATION_PROFILE, WATER_ORIGIN_OBSERVATION_SHA256,
     connector_observer_bridge_sha256, connector_ownership_sha256,
     manual_journal_sha256, readback,
@@ -116,10 +117,7 @@ def _manifest(attachment: dict) -> dict:
             or modules.get('successors') is not False
             or modules.get('coal_manual_journal_v1') is not False):
         raise RuntimeError('Manual-cycle journal requires exact v4 installation')
-    expected = {name: (WATER_ORIGIN_OBSERVATION_SHA256 if name == 'observation_v2'
-                       else PINNED_ASSETS[name])
-                for name, enabled in modules.items()
-                if enabled and name in PINNED_ASSETS}
+    expected = migration_base_assets(modules, native, WATER_ORIGIN_OBSERVATION_SHA256)
     if native.get('assets') != expected:
         raise RuntimeError('Installed v4 assets require reconciliation')
     return {**native, 'profile': MANUAL_CYCLE_PROFILE,

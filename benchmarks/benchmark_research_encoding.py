@@ -69,15 +69,25 @@ def benchmark(samples=50):
                         sink.close()
                     log._encode_event,log.uuid.uuid4,json.dumps,os.fsync=encoder,uid,dumps,sync
                 # Audit with the independent verifier outside the writer instrumentation.
-                if not log.verify_run(path)['complete']:
-                    raise RuntimeError('Run verification did not report completion')
+                verified = log.verify_run(path)
+                if verified.get('complete') is not True or verified.get('event_count') != samples + 2:
+                    raise RuntimeError(f'{name}: verification failed or unexpected event count')
                 content=tuple((path/f).read_bytes() for f in ('manifest.json','events.jsonl','integrity.json'))
                 contents.append(content)
                 arms[name]={'wall_ns':distribution(wall),'process_cpu_ns':distribution(cpu),
                     'counts':dict(counts),'sync_barriers':barriers,
-                    'event_bytes':len(content[1]),'events':samples+2}
+                    'event_bytes':len(content[1]),'events':verified['event_count']}
         if contents[0]!=contents[1]:
             raise RuntimeError('Artifact bytes differ between benchmark arms')
+        reference_counts = arms['reference_v1']['counts']
+        reused_counts = arms['reused_value_bytes']['counts']
+        if (reference_counts['payload_serializations'] != 2 * samples or
+                reused_counts['payload_serializations'] != samples):
+            raise RuntimeError('Unexpected payload serialization counts')
+        if (reference_counts['file_sync'] <= 0 or reused_counts['file_sync'] <= 0 or
+                reference_counts['file_sync'] != reused_counts['file_sync'] or
+                reference_counts['directory_sync'] != reused_counts['directory_sync']):
+            raise RuntimeError('Matched writer sync counts differ or file sync is absent; sync barriers differ or are missing')
         if arms['reference_v1']['sync_barriers']!=arms['reused_value_bytes']['sync_barriers']:
             raise RuntimeError('Authoritative sync barriers differ between benchmark arms')
         return {'schema':1,'evidence_kind':'matched_local_durable_writer_fixture',

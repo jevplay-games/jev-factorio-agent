@@ -66,17 +66,36 @@ def requirements(demand: dict[str, float], inventory: dict[str, float],
     result = MaterialPlan()
     expansions = 0
 
-    def consume(item: str, amount: float, path: tuple[str, ...]) -> None:
-        nonlocal expansions
+    # Finish frames defer production credits until all ingredients have been
+    # consumed, just as returning from a recursive call would. The active path
+    # tracks only ancestors of the current depth-first traversal.
+    work: list[tuple[str, str, float, Recipe | None, int]] = [
+        ("consume", item, amount, None, 1)
+        for item, amount in reversed(sorted(demand.items()))
+    ]
+    path: list[str] = []
+    active: set[str] = set()
+    while work:
+        operation, item, amount, recipe, count = work.pop()
+        if operation == "finish":
+            assert recipe is not None
+            result.batches[recipe.id] = result.batches.get(recipe.id, 0) + count
+            for product, produced in recipe.products.items():
+                stock[product] = stock.get(product, 0) + produced * count
+            stock[item] -= amount
+            path.pop()
+            active.remove(item)
+            continue
+        amount *= count
         available = min(stock.get(item, 0), amount)
         stock[item] = stock.get(item, 0) - available
         amount -= available
         if amount <= 1e-9:
-            return
+            continue
         expansions += 1
         if expansions > max_expansions:
             raise ValueError("Material expansion budget exceeded")
-        if item in path:
+        if item in active:
             raise ValueError(f"Cyclic production dependency: {' -> '.join((*path, item))}")
         choices = by_product.get(item, ())
         if item in selected:
@@ -87,17 +106,14 @@ def requirements(demand: dict[str, float], inventory: dict[str, float],
             raise ValueError(f"Select an alternative recipe explicitly for {item}")
         if not choices:
             result.shortages[item] = result.shortages.get(item, 0) + amount
-            return
+            continue
         recipe = choices[0]
         count = math.ceil(amount / recipe.products[item])
-        for ingredient, required in sorted(recipe.ingredients.items()):
-            consume(ingredient, required * count, (*path, item))
-        result.batches[recipe.id] = result.batches.get(recipe.id, 0) + count
-        for product, produced in recipe.products.items():
-            stock[product] = stock.get(product, 0) + produced * count
-        stock[item] -= amount
+        path.append(item)
+        active.add(item)
+        work.append(("finish", item, amount, recipe, count))
+        for ingredient, required in reversed(sorted(recipe.ingredients.items())):
+            work.append(("consume", ingredient, required, None, count))
 
-    for item, amount in sorted(demand.items()):
-        consume(item, amount, ())
     result.remaining = stock
     return result

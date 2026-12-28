@@ -94,9 +94,10 @@ def _metadata_issues(summary: dict) -> list[str]:
     return issues
 
 
-def _pair_key(summary: dict) -> str:
-    return (summary["pair_id"] if summary.get("pair_id") else
-            canonical([summary["world_seed"], summary["replicate"]]).decode())
+def _pair_key(summary: dict) -> tuple[str, str]:
+    if summary.get("pair_id"):
+        return ("explicit", summary["pair_id"])
+    return ("implicit", canonical([summary["world_seed"], summary["replicate"]]).decode())
 
 
 def experiment_summary(evaluations: list[RunEvaluation], *, pair: tuple[str, str] | None = None,
@@ -164,7 +165,8 @@ def experiment_summary(evaluations: list[RunEvaluation], *, pair: tuple[str, str
         if baseline == treatment:
             raise EvidenceError("Paired comparison requires two distinct condition labels")
         matched, unmatched = [], []
-        pair_keys = sorted({(exp, key) for exp, condition, key in indexed if condition in pair})
+        pair_keys = sorted({(exp, key) for exp, condition, key in indexed if condition in pair},
+                           key=lambda item: (item[0], item[1][1], item[1][0]))
         if not pair_keys:
             raise EvidenceError("No runs with the requested comparison labels and complete pairing metadata")
         for exp, key in pair_keys:
@@ -190,18 +192,19 @@ def experiment_summary(evaluations: list[RunEvaluation], *, pair: tuple[str, str
                     elif canonical(a) != canonical(b):
                         reasons.append(f"mismatched_pair_provenance:{field}")
             if reasons:
-                unmatched.append({"experiment_id": exp, "pair_id": key,
+                unmatched.append({"experiment_id": exp, "pair_id": key[1],
                                   "baseline_run_id": left["run_id"] if left else None,
                                   "treatment_run_id": right["run_id"] if right else None,
                                   "reasons": sorted(set(reasons))})
                 continue
             for metric in METRICS:
                 a, b = left[metric], right[metric]
-                matched.append({"experiment_id": exp, "pair_id": key,
+                # Preserve integer differences before projecting into DOUBLE columns.
+                matched.append({"experiment_id": exp, "pair_id": key[1],
                                 "baseline_run_id": left["run_id"], "treatment_run_id": right["run_id"],
                                 "metric": metric, "baseline": float(a) if a is not None else None,
                                 "treatment": float(b) if b is not None else None,
-                                "delta": float(b) - float(a) if a is not None and b is not None else None})
+                                "delta": float(b - a) if a is not None and b is not None else None})
         comparison = {
             "baseline": baseline, "treatment": treatment, "delta_definition": "treatment - baseline",
             "matched_pairs": len(matched) // len(METRICS), "unmatched": unmatched, "rows": matched,
@@ -231,6 +234,14 @@ def _sql_literal(value: str) -> str:
 def _write_json(path: Path, value: Any) -> None:
     path.write_bytes(json.dumps(value, sort_keys=True, indent=2, ensure_ascii=False,
                                allow_nan=False).encode("utf-8") + b"\n")
+
+
+def _artifact_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(64 * 1024):
+            digest.update(chunk)
+    return "sha256:" + digest.hexdigest()
 
 
 def write_report(evaluations: list[RunEvaluation], output_dir: Path, *, parquet: bool = False,
@@ -280,7 +291,7 @@ def write_report(evaluations: list[RunEvaluation], output_dir: Path, *, parquet:
                 pq.write_table(pa.Table.from_pylist(rows, schema=schema),
                                temporary / "tables" / f"{name}.parquet", compression="zstd")
         (temporary / "views.sql").write_text("\n".join(statements) + "\n", encoding="utf-8")
-        artifacts = {p.relative_to(temporary).as_posix(): "sha256:" + hashlib.sha256(p.read_bytes()).hexdigest()
+        artifacts = {p.relative_to(temporary).as_posix(): _artifact_sha256(p)
                      for p in sorted(temporary.rglob("*")) if p.is_file()}
         _write_json(temporary / "artifacts.json", {"schema": "jev-factorio.artifacts.v1", "sha256": artifacts})
         if output_dir.exists():
