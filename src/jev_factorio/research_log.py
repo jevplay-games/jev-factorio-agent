@@ -154,11 +154,15 @@ def digest(value: object) -> str:
     return "sha256:" + hashlib.sha256(canonical_bytes(value)).hexdigest()
 
 
+def _validate_json_string(value: str) -> None:
+    # JSON decoding combines adjacent escaped surrogates into one scalar.
+    if _SURROGATE_PAIR.search(value):
+        raise ValueError("Evidence contains an ambiguous Unicode surrogate pair")
+
+
 def _json_value(value: object) -> None:
     if type(value) is str:
-        # JSON decoding combines adjacent escaped surrogates into one scalar.
-        if _SURROGATE_PAIR.search(value):
-            raise ValueError("Evidence contains an ambiguous Unicode surrogate pair")
+        _validate_json_string(value)
         return
     if value is None or type(value) in (bool, int):
         return
@@ -170,7 +174,7 @@ def _json_value(value: object) -> None:
         return
     if type(value) is dict and all(type(key) is str for key in value):
         for key, item in value.items():
-            _json_value(key)
+            _validate_json_string(key)
             _json_value(item)
         return
     raise ValueError("Evidence must contain only finite JSON values and string keys")
