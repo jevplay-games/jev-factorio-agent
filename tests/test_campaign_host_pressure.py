@@ -32,6 +32,22 @@ def test_invalid_memory_is_unavailable_and_other_evidence_survives(proc, bad):
     assert sample['available']
 
 
+@pytest.mark.parametrize('key', ['MemTotal', 'MemAvailable', 'SwapTotal', 'SwapFree'])
+@pytest.mark.parametrize('separator', ['', '::'])
+def test_invalid_memory_separator_rejects_memory_without_losing_psi(proc, key, separator):
+    (proc / 'meminfo').write_text(f'{key}{separator} 100 kB\n')
+    sample = host_pressure(proc)
+    assert sample['memory'] is None
+    assert sample['pressure']['cpu']['some']['avg10'] == 100
+    assert sample['available']
+
+    for resource in ('cpu', 'memory', 'io'):
+        (proc / 'pressure' / resource).unlink()
+    sample = host_pressure(proc)
+    assert sample['memory'] is None
+    assert sample['available'] is False
+
+
 @pytest.mark.parametrize('bad', [
     'some avg10=101 avg60=0 avg300=0 total=1\n',
     'some avg10=nan avg60=0 avg300=0 total=1\n',

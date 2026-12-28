@@ -150,7 +150,8 @@ def _memory(text: str) -> dict:
         parts = line.split()
         key = parts[0].rstrip(':') if parts else None
         if key in MEM_COUNTERS:
-            if len(parts) != 3 or parts[2] != 'kB' or key + '_bytes' in result:
+            if (parts[0] != key + ':' or len(parts) != 3 or parts[2] != 'kB'
+                    or key + '_bytes' in result):
                 raise ValueError('Invalid memory counter')
             result[key + '_bytes'] = _integer(parts[1]) * 1024
     return result
