@@ -39,7 +39,7 @@ jobs:
           python -m pip download --only-binary=:all: --no-deps --dest /tmp/review-evidence/wheels 'lupa==2.8'
           cd /tmp/review-evidence
           sha256sum wheels/*.whl > WHEEL-SHA256SUMS
-      - run: python -m pytest tests/ -n auto --dist=loadscope -q --junitxml=/tmp/review-evidence/pytest.xml
+      - run: python -m pytest tests/ -n auto --dist=worksteal --durations=40 -q --junitxml=/tmp/review-evidence/pytest.xml
       - run: python -m compileall -q src
       - name: Explicit offline hierarchical smoke test
         run: >-

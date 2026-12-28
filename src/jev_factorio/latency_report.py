@@ -15,10 +15,11 @@ import math
 from pathlib import Path
 import re
 import statistics
+import zlib
 
 from .observation import LABELS
-from .performance import (CALLS, CHECKPOINT_STATUSES, CHECKPOINT_TIMINGS,
-                          CHECKPOINT_IO_OPERATIONS)
+from .performance import (CHECKPOINT_STATUSES, CHECKPOINT_TIMINGS,
+                          CHECKPOINT_IO_OPERATIONS, _validate_call_table)
 from .iteration_timing import validate_timing, CLOCKS
 from .telemetry import STAGES, validate_phase
 
@@ -32,11 +33,19 @@ CHECKPOINT_OPERATIONS = ({'capture_calls', 'serialization_calls', 'measured_call
 
 
 def distribution(values: list[int]) -> dict:
-    ordered = sorted(values)
-    return {'count': len(ordered), 'median_ns': statistics.median(ordered) if ordered else None,
-            'p95_ns': ordered[math.ceil(0.95 * len(ordered)) - 1] if ordered else None,
-            'total_ns': sum(ordered)}
-
+    try:
+        # Every published sample must fit the floating-point median path,
+        # including samples that happen not to be part of an even median.
+        for value in values:
+            nonnegative(value)
+            if not math.isfinite(float(value)):
+                raise ValueError('Invalid duration')
+        ordered = sorted(values)
+        return {'count': len(ordered), 'median_ns': statistics.median(ordered) if ordered else None,
+                'p95_ns': ordered[math.ceil(0.95 * len(ordered)) - 1] if ordered else None,
+                'total_ns': sum(ordered)}
+    except ArithmeticError:
+        raise ValueError('Invalid latency duration arithmetic') from None
 
 def nonnegative(value) -> int:
     if type(value) is not int or value < 0:
@@ -178,7 +187,13 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
     from .wait_record_codec import Decoder as WaitRecordDecoder, parse_json as parse_wait_json
     wait_decoder = WaitRecordDecoder('gameplay')
     with opener(path, 'rb') as stream:
-        while raw := stream.readline(MAX_LINE + 1):
+        while True:
+            try:
+                raw = stream.readline(MAX_LINE + 1)
+            except (EOFError, gzip.BadGzipFile, zlib.error):
+                raise ValueError('Invalid compressed latency capture') from None
+            if not raw:
+                break
             records += 1
             try:
                 if records > max_records or not raw.endswith(b'\n') or len(raw) > MAX_LINE:
@@ -255,7 +270,9 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                         raise ValueError('Unsupported attribution schema')
                     else:
                         samples['observation_process_cpu'].append(nonnegative(profile['process_cpu_ns']))
-                        if profile.get('partition_complete') is True:
+                        if type(profile.get('partition_complete')) is not bool:
+                            raise ValueError('Invalid partition completeness')
+                        if profile['partition_complete']:
                             for key, total_key, label in (
                                     ('wall_partition_ns', 'total_ns', 'observation_exclusive_wall:'),
                                     ('process_cpu_partition_ns', 'process_cpu_ns', 'observation_exclusive_cpu:')):
@@ -266,8 +283,16 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                                     raise ValueError('Partition does not reconcile')
                                 for name, value in parts.items():
                                     samples[label + name].append(value)
+                            if ('unattributed_wall_ns' in profile
+                                    and nonnegative(profile['unattributed_wall_ns'])
+                                    != profile['wall_partition_ns']['unattributed']):
+                                raise ValueError('Wall residual does not match partition')
                             partitions_seen += 1
                         else:
+                            if any(profile.get(key) is not None for key in (
+                                    'wall_partition_ns', 'process_cpu_partition_ns',
+                                    'unattributed_wall_ns')):
+                                raise ValueError('Incomplete partition contains measurements')
                             incomplete += 1
                     for group in ('calls', 'subcalls'):
                         table = profile.get(group, {})
@@ -275,16 +300,38 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                             raise ValueError('Unknown profile label')
                         for name, entry in table.items():
                             count = nonnegative(entry['count'])
+                            if not count:
+                                raise ValueError('Invalid call count')
                             failed = nonnegative(entry.get('failed', 0))
                             if failed > count:
                                 raise ValueError('Invalid failure count')
+                            total = nonnegative(entry['total_ns'])
+                            if 'max_ns' in entry:
+                                maximum = nonnegative(entry['max_ns'])
+                                if not maximum <= total <= count * maximum:
+                                    raise ValueError('Impossible timed-call total')
+                            for exclusive, inclusive in (('exclusive_ns', 'total_ns'),
+                                                         ('exclusive_process_cpu_ns', 'process_cpu_ns')):
+                                if inclusive in entry:
+                                    nonnegative(entry[inclusive])
+                                if exclusive in entry:
+                                    value = nonnegative(entry[exclusive])
+                                    if inclusive in entry and value > entry[inclusive]:
+                                        raise ValueError('Exclusive call cost exceeds inclusive cost')
                             prefix = 'observation_' + group + ':' + name
-                            samples[prefix + ':inclusive_aggregate'].append(nonnegative(entry['total_ns']))
+                            samples[prefix + ':inclusive_aggregate'].append(total)
                             counts[prefix + ':count'] += count
                             counts[prefix + ':failed'] += failed
                             for key in ('request_bytes', 'response_bytes'):
                                 if key in entry:
                                     counts[prefix + ':' + key] += nonnegative(entry[key])
+                        if profile.get('attribution_schema') == 1 and profile['partition_complete'] and group in profile:
+                            part = 'rpc' if group == 'calls' else 'helpers'
+                            for field, partition in (('exclusive_ns', 'wall_partition_ns'),
+                                                     ('exclusive_process_cpu_ns', 'process_cpu_partition_ns')):
+                                if all(field in entry for entry in table.values()):
+                                    if sum(entry[field] for entry in table.values()) != profile[partition][part]:
+                                        raise ValueError('Exclusive call costs do not reconcile')
                 prior = row.get('previous_iteration_timing')
                 if prior is None:
                     missing_prior += 1
@@ -329,10 +376,16 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                 if metrics is not None:
                     if not isinstance(metrics, dict) or type(metrics.get('schema')) is not int or metrics['schema'] != 1:
                         raise ValueError('Unsupported performance schema')
+                    # Older checkpoint-only records may omit either call table.
+                    # Validate both supplied tables before collecting samples.
                     for group in ('calls', 'cpu_calls'):
                         table = metrics.get(group, {})
-                        if not isinstance(table, dict) or set(table) - CALLS:
-                            raise ValueError('Unknown performance label')
+                        _validate_call_table(table, cpu=group == 'cpu_calls')
+                        for entry in table.values():
+                            if entry['total_ns'] > entry['count'] * entry['max_ns']:
+                                raise ValueError('Impossible timed-call total')
+                    for group in ('calls', 'cpu_calls'):
+                        table = metrics.get(group, {})
                         for name, entry in table.items():
                             samples['per_record_' + group + ':' + name].append(nonnegative(entry['total_ns']))
                             counts['per_record_' + group + ':' + name + ':count'] += nonnegative(entry['count'])
@@ -353,8 +406,8 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                         # These are aggregates for this record. Missing fields
                         # in legacy records are unknown, never zero samples.
                         samples['per_record_checkpoint:' + key].append(nonnegative(value))
-            except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as error:
-                raise ValueError(f'Invalid latency record at line {records}') from error
+            except (KeyError, TypeError, ValueError, AttributeError, ArithmeticError):
+                raise ValueError(f'Invalid latency record at line {records}') from None
     if not records:
         raise ValueError('Empty latency capture')
     for stage in NATIVE_STAGES:
@@ -537,8 +590,8 @@ def analyze_research_run(run_dir: Path, *, max_records: int = MAX_RECORDS,
                                 unavailable.add('model_inter_request_wall_or_process_cpu')
                             if gap['thread_cpu_ns'] is None:
                                 unavailable.add('model_inter_request_thread_cpu')
-            except (KeyError, TypeError, ValueError, AttributeError, UnicodeError, OverflowError) as error:
-                raise ValueError(f'Invalid verified latency event at record {records}') from error
+            except (KeyError, TypeError, ValueError, AttributeError, UnicodeError, ArithmeticError):
+                raise ValueError(f'Invalid verified latency event at record {records}') from None
     after = verify_run(run_dir, allow_incomplete=allow_incomplete,
                        max_events=max_records)
     if before != after or records != before['event_count']:

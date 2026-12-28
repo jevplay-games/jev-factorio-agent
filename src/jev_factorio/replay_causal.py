@@ -4,6 +4,26 @@ from __future__ import annotations
 from .request_order import RequestOrderError, reconstruct_request
 
 
+def _same_json_value(left, right):
+    """Compare JSON values without Python's bool/int/float coercion."""
+    pending = [(left, right)]
+    while pending:
+        left, right = pending.pop()
+        if type(left) is not type(right):
+            return False
+        if isinstance(left, dict):
+            if left.keys() != right.keys():
+                return False
+            pending.extend((left[key], right[key]) for key in left)
+        elif isinstance(left, list):
+            if len(left) != len(right):
+                return False
+            pending.extend(zip(left, right))
+        elif left != right:
+            return False
+    return True
+
+
 def audit_producer(events: list[dict], report) -> None:
     observations, models, actions, plans, frames = {}, {}, {}, {}, {}
     plan_step_unknown = set()
@@ -108,6 +128,23 @@ def audit_producer(events: list[dict], report) -> None:
         def issue(code, message, severity="error"):
             report.add(severity, code, message, line, decision)
 
+        # Count responses before validation can reject them. Both claimed call IDs
+        # matter when an envelope contradicts its payload.
+        duplicate_response = False
+        if kind == "model_response" and isinstance(trace, str):
+            claimed_models = (payload.get("model_call_id"),
+                              event.get("correlation", {}).get("model_call_id"))
+            for claimed in {value for value in claimed_models if isinstance(value, str)}:
+                call = models.get((trace, claimed))
+                if call is not None:
+                    if call["response_seen"]:
+                        duplicate_response = True
+                        call["result"] = None
+                        call["report"]["response"] = None
+                    call["response_seen"] = True
+            if duplicate_response:
+                issue("duplicate_model_result", "Model call has multiple results")
+
         if kind in {"run_started", "run_finished"}:
             continue
         if kind not in {
@@ -121,7 +158,7 @@ def audit_producer(events: list[dict], report) -> None:
         }:
             issue("unsupported_causal_event", "Event is preserved but its causal semantics are unknown", "gap")
         identities = ("trace_id", "decision_id", "observation_id", "model_call_id",
-                      "action_id", "plan_id", "related_action_id", "attempt_id")
+                      "action_id", "plan_id", "related_action_id", "attempt_id", "session_id")
         if any(payload.get(name) is not None and (
             not isinstance(payload[name], str) or not payload[name]
         ) for name in identities):
@@ -217,18 +254,36 @@ def audit_producer(events: list[dict], report) -> None:
                 frame["model_calls"].append(model_call)
                 models[trace, model] = {
                     "request": event, "result": None, "report": model_call,
+                    "response_seen": False,
                 }
         elif kind == "model_response":
             call = models.get((trace, model))
             if call is None:
                 issue("invalid_model_reference", "Model response has no preceding request")
-            elif call["result"] is not None:
-                issue("duplicate_model_result", "Model call has multiple results")
+            elif duplicate_response:
+                pass
             elif call["request"]["payload"].get("decision_id") != decision:
                 issue("model_decision_conflict", "Model response belongs to another decision")
             else:
-                call["result"] = event
-                call["report"]["response"] = event
+                request = call["request"]
+                valid = observation_valid
+                for name, request_ids, response_ids in (
+                    ("observation", (request["payload"].get("observation_id"),), (observation,)),
+                    ("session", (request["payload"].get("session_id"), request.get("session_id")),
+                     (payload.get("session_id"), event.get("session_id"))),
+                ):
+                    known = {value for value in (*request_ids, *response_ids) if value is not None}
+                    if len(known) > 1:
+                        issue(f"model_{name}_conflict",
+                              f"Model response belongs to another {name}")
+                        valid = False
+                    elif not any(value is not None for value in request_ids) or not any(
+                            value is not None for value in response_ids):
+                        issue(f"unknown_model_{name}",
+                              f"Model request and response lack known {name} continuity", "gap")
+                if valid:
+                    call["result"] = event
+                    call["report"]["response"] = event
         elif kind == "decision":
             if frame["selection"] is not None:
                 issue("duplicate_decision", "Decision identity has multiple selections")
@@ -315,7 +370,11 @@ def audit_producer(events: list[dict], report) -> None:
                     if isinstance(action, str) and (trace, action) in actions:
                         actions[trace, action]["preparation_valid"] = False
                 elif (steps[index].get("action") != payload.get("action")
-                      or (steps[index].get("parameters") or {}) != payload.get("parameters")):
+                      or not _same_json_value(
+                          {} if steps[index].get("parameters") is None
+                          else steps[index]["parameters"], payload.get("parameters"))
+                      or (steps[index].get("parameters") is not None
+                          and type(steps[index]["parameters"]) is not dict)):
                     issue("plan_step_mismatch", "Prepared action differs from the captured plan step")
                     if isinstance(action, str) and (trace, action) in actions:
                         actions[trace, action]["preparation_valid"] = False
@@ -505,7 +564,7 @@ def audit_producer(events: list[dict], report) -> None:
         if not captured["verifications"] and not captured.get("preflight_rejection"):
             report.add("gap", "unverified_action", "Action has no captured verification")
     for call in models.values():
-        if call["result"] is None:
+        if not call["response_seen"]:
             report.add("gap", "unfinished_model_call", "Model request has no recorded result")
     for frame in frames.values():
         starts = [event for event in frame["evidence"] if event["event_type"] == "step_started"]

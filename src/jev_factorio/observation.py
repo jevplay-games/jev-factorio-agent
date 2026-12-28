@@ -8,6 +8,7 @@ import time
 from collections import Counter
 from copy import deepcopy
 from contextlib import contextmanager
+from decimal import Decimal
 from pathlib import Path
 from .iteration_timing import measured, span, native_io, request_size
 
@@ -41,6 +42,8 @@ class ObservationProfile:
     def __init__(self, clock=time.perf_counter_ns, cpu_clock=time.process_time_ns):
         self.clock, self.cpu_clock = clock, cpu_clock
         self.started, self.cpu_started = clock(), cpu_clock()
+        self._last_wall, self._last_cpu = self.started, self.cpu_started
+        self._valid = True
         self.calls: dict[str, dict] = {}
         self.native_ns: dict[str, int] = {}
         self.subcalls: dict[str, dict] = {}
@@ -50,9 +53,16 @@ class ObservationProfile:
         self._exclusive = Counter()
         self._exclusive_cpu = Counter()
 
+    def _sample(self):
+        wall, cpu = self.clock(), self.cpu_clock()
+        if wall < self._last_wall or cpu < self._last_cpu:
+            self._valid = False
+        self._last_wall, self._last_cpu = wall, cpu
+        return wall, cpu
+
     @contextmanager
     def _timed(self, category, name):
-        start, cpu_start = self.clock(), self.cpu_clock()
+        start, cpu_start = self._sample()
         frame = {'children': 0, 'child_cpu': 0, 'failed': False,
                  'response_bytes': 0, 'request_bytes': 0}
         self._stack.append(frame)
@@ -62,8 +72,11 @@ class ObservationProfile:
             frame['failed'] = True
             raise
         finally:
-            elapsed = max(0, self.clock() - start)
-            cpu = max(0, self.cpu_clock() - cpu_start)
+            end, cpu_end = self._sample()
+            elapsed = max(0, end - start)
+            cpu = max(0, cpu_end - cpu_start)
+            if frame['children'] > elapsed or frame['child_cpu'] > cpu:
+                self._valid = False
             self._stack.pop()
             exclusive = max(0, elapsed - frame['children'])
             exclusive_cpu = max(0, cpu - frame['child_cpu'])
@@ -110,15 +123,18 @@ class ObservationProfile:
             return json.loads(raw)
 
     def summary(self):
-        total = max(0, self.clock() - self.started)
-        cpu = max(0, self.cpu_clock() - self.cpu_started)
+        end, cpu_end = self._sample()
+        total = max(0, end - self.started)
+        cpu = max(0, cpu_end - self.cpu_started)
         rpc = sum(row['total_ns'] for row in self.calls.values())
         # Only completed, ordered intervals may be partitioned. A mid-call
         # diagnostic remains explicitly unavailable rather than inventing time.
         complete = not self._stack
         wall = {name: self._exclusive[name] for name in ('rpc', 'helpers', 'decode')}
         cpu_parts = {name: self._exclusive_cpu[name] for name in ('rpc', 'helpers', 'decode')}
-        complete = complete and sum(wall.values()) <= total and sum(cpu_parts.values()) <= cpu
+        if sum(wall.values()) > total or sum(cpu_parts.values()) > cpu:
+            self._valid = False
+        complete = complete and self._valid
         wall['unattributed'] = total - sum(wall.values()) if complete else None
         cpu_parts['unattributed'] = cpu - sum(cpu_parts.values()) if complete else None
         legacy_residual = max(0, total - rpc - self.decode_ns)
@@ -188,66 +204,139 @@ def profile_backend(backend):
     manager = getattr(instance, 'lua_script_manager', None)
     shared_manager_client = manager is not None and getattr(manager, 'rcon_client', None) is original
     profiled = ProfiledRcon(original, profile)
-    instance.rcon_client = profiled
-    if shared_manager_client:
-        manager.rcon_client = profiled
-    backend._observation_profile = profile
+    previous_profile = getattr(backend, '_observation_profile', None)
+    instance_installed = manager_installed = profile_installed = False
+    primary_error = None
     try:
-        yield profile
-    finally:
-        instance.rcon_client = original
+        instance.rcon_client = profiled
+        instance_installed = True
         if shared_manager_client:
-            manager.rcon_client = original
-        backend._observation_profile = None
-        backend.last_observation_profile = profile.summary()
+            manager.rcon_client = profiled
+            manager_installed = True
+        backend._observation_profile = profile
+        profile_installed = True
+        yield profile
+    except BaseException as error:
+        primary_error = error
+        raise
+    finally:
+        cleanup_error = None
+
+        def attempt(operation):
+            nonlocal cleanup_error
+            try:
+                operation()
+            except BaseException as error:
+                if cleanup_error is None:
+                    cleanup_error = error
+
+        if instance_installed:
+            attempt(lambda: setattr(instance, 'rcon_client', original))
+        if manager_installed:
+            attempt(lambda: setattr(manager, 'rcon_client', original))
+        if profile_installed:
+            attempt(lambda: setattr(backend, '_observation_profile', previous_profile))
+            attempt(lambda: setattr(backend, 'last_observation_profile', profile.summary()))
+        if primary_error is None and cleanup_error is not None:
+            raise cleanup_error
 
 
 def parse_snapshot(raw: str, profile: ObservationProfile, *, schemas: tuple[int, ...] = (1,)) -> dict:
     if not isinstance(raw, str) or len(raw.encode("utf-8")) > MAX_PAYLOAD_BYTES:
         raise ValueError("Invalid bounded native observation")
     payloads = []
+    stages: dict[str, int | None] = {}
     for line in raw.splitlines():
         if line.startswith("JEV_SNAPSHOT|"):
             payloads.append(line.removeprefix("JEV_SNAPSHOT|"))
         elif line.startswith("JEV_NATIVE_PROFILE|"):
+            name = line.removeprefix("JEV_NATIVE_PROFILE|").partition("|")[0]
+            if name not in {"campaign_snapshot", "discovery", "serialize"}:
+                continue
+            if name in stages:
+                stages[name] = None
+                continue
+            stages[name] = None
             match = re.fullmatch(r"JEV_NATIVE_PROFILE\|(campaign_snapshot|discovery|serialize)\|\s*([0-9]+(?:\.[0-9]+)?)\s*(ms|us|s)", line)
             if match:
                 name, amount, unit = match.groups()
                 value = float(amount) * {"s": 1e9, "ms": 1e6, "us": 1e3}[unit]
                 if math.isfinite(value) and 0 <= value <= 1e15:
-                    profile.native_ns[name] = round(value)
+                    stages[name] = round(value)
             # Unrecognized localized profiler output is unknown, never zero.
     if len(payloads) != 1:
         raise ValueError("Missing or ambiguous native observation envelope")
     result = profile.decode(payloads[0])
     if not isinstance(result, dict) or type(result.get("schema")) is not int or result["schema"] not in schemas:
         raise ValueError("Unsupported native observation envelope")
+    for name, value in stages.items():
+        if value is None:
+            profile.native_ns.pop(name, None)
+        else:
+            profile.native_ns[name] = value
     return result
 
 
 def host_pressure(root: Path = Path("/proc")) -> dict:
-    """Read only fixed non-identifying host counters, never environment or argv."""
+    """Read fixed host counters; malformed evidence invalidates the whole sample."""
     result = {"schema": 1, "sampled_monotonic_ns": time.monotonic_ns(), "available": False}
     try:
         memory = {}
         for line in (root / "meminfo").read_text().splitlines():
-            key, value = line.split(":", 1)
-            if key in {"MemAvailable", "MemTotal", "SwapTotal", "SwapFree"}:
-                memory[key + "_kib"] = int(value.split()[0])
+            if match := re.match(r"\s*(MemAvailable|MemTotal|SwapTotal|SwapFree)\b", line):
+                key, separator, value = line.partition(":")
+                if not separator or key != match.group(1):
+                    raise ValueError("Invalid memory counter name")
+                parts = value.split()
+                if (key + "_kib" in memory or len(parts) != 2 or parts[1] != "kB"
+                        or not re.fullmatch(r"[0-9]+", parts[0])):
+                    raise ValueError("Invalid memory counter")
+                memory[key + "_kib"] = int(parts[0])
+        if not {"MemTotal_kib", "MemAvailable_kib"} <= memory.keys():
+            raise ValueError("Missing memory counter")
+        for available, total in (("MemAvailable_kib", "MemTotal_kib"),
+                                 ("SwapFree_kib", "SwapTotal_kib")):
+            if available in memory and total in memory and memory[available] > memory[total]:
+                raise ValueError("Impossible memory counter")
         pressure = {}
         for kind in ("cpu", "memory", "io"):
-            path = root / "pressure" / kind
-            if path.is_file():
-                rows = {}
-                for line in path.read_text().splitlines():
-                    parts = line.split()
-                    if parts and parts[0] in {"some", "full"}:
-                        values = dict(part.split("=", 1) for part in parts[1:])
-                        row = {key: float(values[key]) for key in ("avg10", "avg60", "avg300", "total") if key in values}
-                        if all(math.isfinite(v) and v >= 0 for v in row.values()):
-                            rows[parts[0]] = row
-                pressure[kind] = rows
+            try:
+                content = (root / "pressure" / kind).read_text()
+            except FileNotFoundError:
+                continue
+            rows = {}
+            for line in content.splitlines():
+                parts = line.split()
+                if not parts:
+                    continue
+                if parts[0] not in {"some", "full"}:
+                    raise ValueError("Unknown pressure row")
+                if parts[0] in rows:
+                    raise ValueError("Duplicate pressure row")
+                values = {}
+                for part in parts[1:]:
+                    key, separator, value = part.partition("=")
+                    if not separator or key in values:
+                        raise ValueError("Invalid pressure field")
+                    values[key] = value
+                if set(values) != {"avg10", "avg60", "avg300", "total"}:
+                    raise ValueError("Incomplete pressure row")
+                row = {}
+                for key in ("avg10", "avg60", "avg300"):
+                    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", values[key]):
+                        raise ValueError("Invalid pressure percentage")
+                    percentage = Decimal(values[key])
+                    if not 0 <= percentage <= 100:
+                        raise ValueError("Pressure percentage out of range")
+                    row[key] = float(percentage)
+                if not re.fullmatch(r"[0-9]+", values["total"]):
+                    raise ValueError("Invalid pressure total")
+                row["total"] = int(values["total"])
+                rows[parts[0]] = row
+            if not rows:
+                raise ValueError("Missing pressure row")
+            pressure[kind] = rows
         result.update(available=True, memory=memory, pressure=pressure)
-    except (OSError, ValueError, IndexError):
+    except (OSError, ValueError, OverflowError):
         result["reason"] = "host_counters_unavailable"
     return result

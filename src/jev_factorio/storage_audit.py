@@ -29,8 +29,9 @@ def snapshot(roots: dict[str, Path], *, maximum_entries: int = 200000,
         raise ValueError("Overlapping inventory roots would double count growth")
     started = clock()
     remaining = maximum_entries
-    seen = set()
+    seen = {}
     rows = {}
+    shared = {name: set() for name in paths}
     for name, path in sorted(paths.items()):
         device = path.stat().st_dev
         row = {"path": str(path), "device": device, "allocated_bytes": 0,
@@ -57,8 +58,12 @@ def snapshot(roots: dict[str, Path], *, maximum_entries: int = 200000,
                                 continue
                             identity = info.st_dev, info.st_ino
                             if identity in seen:
+                                owner = seen[identity]
+                                if stat.S_ISREG(info.st_mode) and owner != name:
+                                    shared[owner].add(name)
+                                    shared[name].add(owner)
                                 continue
-                            seen.add(identity)
+                            seen[identity] = name
                             if stat.S_ISREG(info.st_mode):
                                 row["logical_bytes"] += info.st_size
                                 row["allocated_bytes"] += getattr(info, "st_blocks", 0) * 512
@@ -72,6 +77,8 @@ def snapshot(roots: dict[str, Path], *, maximum_entries: int = 200000,
                 row["complete"] = False
         row["filesystem"] = storage_sample(path)
         rows[name] = row
+    for name, row in rows.items():
+        row["shared_roots"] = sorted(shared[name])
     cpu = {}
     for name, file in (("cpu_pressure", "/proc/pressure/cpu"), ("load_average", "/proc/loadavg")):
         try:
@@ -90,8 +97,19 @@ def growth(before: dict, after: dict) -> dict:
     rows = {}
     for name, row in after["roots"].items():
         old = before["roots"][name]
+        def unambiguous(report):
+            current = report["roots"][name]
+            peers = [peer for peer_name, peer in report["roots"].items()
+                     if peer_name != name and peer["device"] == current["device"]]
+            # A partial or historical peer may hide a cross-root link.
+            return (not current.get("shared_roots", [])
+                    and (not peers or ("shared_roots" in current
+                         and all(peer["complete"] and "shared_roots" in peer
+                                 for peer in peers))))
+
         comparable = (old["complete"] and row["complete"]
-                      and old["path"] == row["path"] and old["device"] == row["device"])
+                      and old["path"] == row["path"] and old["device"] == row["device"]
+                      and unambiguous(before) and unambiguous(after))
         delta = row["allocated_bytes"] - old["allocated_bytes"] if comparable else None
         rows[name] = {"comparable": comparable, "allocated_delta": delta,
                       "bytes_per_second": delta / elapsed if delta is not None else None}
