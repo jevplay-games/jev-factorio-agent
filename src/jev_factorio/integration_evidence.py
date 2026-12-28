@@ -1159,8 +1159,10 @@ def analyze_rows(rows: list[dict], trial: dict, initial: dict, final: dict) -> d
             for receipt_id, receipt in receipts_now.items():
                 if not isinstance(receipt_id, str) or len(receipt_id) > 128 or not isinstance(receipt, dict):
                     raise ValueError('Invalid receipt evidence')
-                reject(receipt_id in receipt_values and receipt != receipt_values[receipt_id], 'receipt_identity_rewritten')
-                receipt_values[receipt_id] = deepcopy(receipt)
+                receipt_value = canonical(receipt)
+                reject(receipt_id in receipt_values and receipt_value != receipt_values[receipt_id],
+                       'receipt_identity_rewritten')
+                receipt_values.setdefault(receipt_id, receipt_value)
             lab = factory.get('entities', {}).get('utility:lab', {})
             unit = lab.get('unit_number') if isinstance(lab, dict) else None
             reject(not _integer(unit, 1) or lab.get('name') != 'lab', 'owned_lab_missing')
@@ -1183,9 +1185,6 @@ def analyze_rows(rows: list[dict], trial: dict, initial: dict, final: dict) -> d
             for receipt_id, receipt in receipts.items():
                 if not isinstance(receipt_id, str) or len(receipt_id) > 128 or not isinstance(receipt, dict):
                     raise ValueError('Invalid receipt evidence')
-                if receipt_id in receipt_values:
-                    reject(receipt != receipt_values[receipt_id], 'receipt_identity_rewritten')
-                receipt_values[receipt_id] = deepcopy(receipt)
                 if receipt_id not in received_receipts and index > 0 and receipt.get('role') == 'utility:lab':
                     if receipt.get('item') in trial['science_packs'] and receipt.get('extracting') is False:
                         if (not _integer(receipt.get('quantity'), 1, 200)
