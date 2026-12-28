@@ -994,7 +994,7 @@ class Monitor:
                 return
             # Milestones from different game versions cannot share a history.
             # Missing version fields do not erase a previously observed identity.
-            if version != self.research_seen_version:
+            if self.research_seen_version is not None and version != self.research_seen_version:
                 self.research_seen = None
             elif self.research_seen is not None:
                 # Legacy additions cannot supply ticks or completion evidence

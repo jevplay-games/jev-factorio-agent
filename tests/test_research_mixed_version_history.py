@@ -63,6 +63,19 @@ def test_matched_observation_reobserves_legacy_addition_at_new_tick(setup_monito
     assert (milestone(view, green)['state'], milestone(view, green)['tick']) == ('done', 30)
 
 
+def test_first_versioned_observation_replaces_versionless_history(setup_monitor):
+    monitor, observe = setup_monitor
+    red, green = 'automation-science-pack', 'logistic-science-pack'
+    observe(10, [red, green])
+    view = observe(20, [red], '2.0.77')
+    assert view['research']['version_identity'] == 'matched'
+    assert (milestone(view, red)['state'], milestone(view, red)['tick']) == ('done', 20)
+    assert green not in monitor.research_seen
+    view = observe(30)
+    assert (view['research']['source'], view['research']['version_identity']) == ('telemetry-history', 'matched')
+    assert milestone(view, red)['tick'] == 20
+
+
 def test_known_mismatch_survives_legacy_and_incomplete_observations(setup_monitor):
     _, observe = setup_monitor
     red, green = 'automation-science-pack', 'logistic-science-pack'
