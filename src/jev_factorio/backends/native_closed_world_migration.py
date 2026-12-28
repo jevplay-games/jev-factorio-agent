@@ -11,8 +11,9 @@ from ..connector_checkpoint import validate_binding
 from ..iteration_timing import decode_native
 from ..memory import load_checkpoint
 from .native_attachment import (
+    migration_base_assets,
     CALLBACKS_EXPR, CLOSED_WORLD_PROFILE, MANUAL_CYCLE_PROFILE, NATIVE_SCHEMA,
-    CONNECTOR_OBSERVER_WITNESS_NAME, PINNED_ASSETS, WATER_ORIGIN_OBSERVATION_SHA256,
+    CONNECTOR_OBSERVER_WITNESS_NAME, WATER_ORIGIN_OBSERVATION_SHA256,
     connector_observer_bridge_sha256, connector_ownership_sha256, cycle_journal_sha256,
     manual_journal_sha256, readback,
 )
@@ -82,10 +83,7 @@ def _manifest(attachment: dict) -> dict:
     assets = native.get('assets')
     if not isinstance(assets, dict) or 'coal_manual_cycle_v2' in assets:
         raise RuntimeError('Closed-world journal asset is already present')
-    expected = {name: (WATER_ORIGIN_OBSERVATION_SHA256 if name == 'observation_v2'
-                       else PINNED_ASSETS[name])
-                for name, enabled in modules.items()
-                if enabled and name in PINNED_ASSETS}
+    expected = migration_base_assets(modules, native, WATER_ORIGIN_OBSERVATION_SHA256)
     expected.update(connector_ownership=connector_ownership_sha256(),
                     coal_manual_journal_v1=manual_journal_sha256(),
                     connector_observer_bridge_v1=connector_observer_bridge_sha256())
