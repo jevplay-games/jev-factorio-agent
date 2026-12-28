@@ -40,6 +40,9 @@ objects, malformed lists and missing pinned drills still fail before publication
 no legacy fallback occurs. A privacy-scrubbed native envelope is replayed offline by
 `tests/test_atomic_native_empty_sequences.py`. This establishes the empty-world
 wire contract, not paid gameplay, performance or complete native acceptance.
+The researched sequence accepts up to the catalog limit of 5,000 distinct names;
+duplicates and larger sequences fail before publication. Existing envelope byte
+limits and other map bounds still apply.
 
 The FLE actor-state RPC, standalone fair-control RPC, actor/chest inventory
 helpers, broad FLE entity conversion and water/oil `nearest` helpers are absent
@@ -60,6 +63,11 @@ The existing ownership contract alone authorizes production/route mutations.
 
 The five raw-resource positive targets retain the existing fair cursor-selectable
 search, over generated terrain around the campaign origin (maximum 1,024 tiles).
+The decoder requires each raw target to be inside the origin-centered circle of
+32 tiles per reported exploration chunk, including its boundary. A supplied
+radius must be an integer from 1 through 32; compatible envelopes that omit it
+use the 1,024-tile ceiling. These coordinates are discovery evidence only and
+do not authorize dispatch.
 Each cache hit rechecks validity, amount, minability, unit, surface and cursor
 selectability. Cache keys include session, actor, surface, force, exploration
 radius, generation and a 16-tile movement cell. Expiry is 1,800 ticks. Absence is
