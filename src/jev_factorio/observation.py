@@ -204,40 +204,76 @@ def profile_backend(backend):
     manager = getattr(instance, 'lua_script_manager', None)
     shared_manager_client = manager is not None and getattr(manager, 'rcon_client', None) is original
     profiled = ProfiledRcon(original, profile)
-    instance.rcon_client = profiled
-    if shared_manager_client:
-        manager.rcon_client = profiled
-    backend._observation_profile = profile
+    previous_profile = getattr(backend, '_observation_profile', None)
+    instance_installed = manager_installed = profile_installed = False
+    primary_error = None
     try:
-        yield profile
-    finally:
-        instance.rcon_client = original
+        instance.rcon_client = profiled
+        instance_installed = True
         if shared_manager_client:
-            manager.rcon_client = original
-        backend._observation_profile = None
-        backend.last_observation_profile = profile.summary()
+            manager.rcon_client = profiled
+            manager_installed = True
+        backend._observation_profile = profile
+        profile_installed = True
+        yield profile
+    except BaseException as error:
+        primary_error = error
+        raise
+    finally:
+        cleanup_error = None
+
+        def attempt(operation):
+            nonlocal cleanup_error
+            try:
+                operation()
+            except BaseException as error:
+                if cleanup_error is None:
+                    cleanup_error = error
+
+        if instance_installed:
+            attempt(lambda: setattr(instance, 'rcon_client', original))
+        if manager_installed:
+            attempt(lambda: setattr(manager, 'rcon_client', original))
+        if profile_installed:
+            attempt(lambda: setattr(backend, '_observation_profile', previous_profile))
+            attempt(lambda: setattr(backend, 'last_observation_profile', profile.summary()))
+        if primary_error is None and cleanup_error is not None:
+            raise cleanup_error
 
 
 def parse_snapshot(raw: str, profile: ObservationProfile, *, schemas: tuple[int, ...] = (1,)) -> dict:
     if not isinstance(raw, str) or len(raw.encode("utf-8")) > MAX_PAYLOAD_BYTES:
         raise ValueError("Invalid bounded native observation")
     payloads = []
+    stages: dict[str, int | None] = {}
     for line in raw.splitlines():
         if line.startswith("JEV_SNAPSHOT|"):
             payloads.append(line.removeprefix("JEV_SNAPSHOT|"))
         elif line.startswith("JEV_NATIVE_PROFILE|"):
+            name = line.removeprefix("JEV_NATIVE_PROFILE|").partition("|")[0]
+            if name not in {"campaign_snapshot", "discovery", "serialize"}:
+                continue
+            if name in stages:
+                stages[name] = None
+                continue
+            stages[name] = None
             match = re.fullmatch(r"JEV_NATIVE_PROFILE\|(campaign_snapshot|discovery|serialize)\|\s*([0-9]+(?:\.[0-9]+)?)\s*(ms|us|s)", line)
             if match:
                 name, amount, unit = match.groups()
                 value = float(amount) * {"s": 1e9, "ms": 1e6, "us": 1e3}[unit]
                 if math.isfinite(value) and 0 <= value <= 1e15:
-                    profile.native_ns[name] = round(value)
+                    stages[name] = round(value)
             # Unrecognized localized profiler output is unknown, never zero.
     if len(payloads) != 1:
         raise ValueError("Missing or ambiguous native observation envelope")
     result = profile.decode(payloads[0])
     if not isinstance(result, dict) or type(result.get("schema")) is not int or result["schema"] not in schemas:
         raise ValueError("Unsupported native observation envelope")
+    for name, value in stages.items():
+        if value is None:
+            profile.native_ns.pop(name, None)
+        else:
+            profile.native_ns[name] = value
     return result
 
 
@@ -245,13 +281,14 @@ def host_pressure(root: Path = Path("/proc")) -> dict:
     """Read allowlisted counters using the capacity audit's validation rules."""
     sampled = time.monotonic_ns()
     memory_bytes = _parsed(root / "meminfo", _memory)
-    memory = None if memory_bytes is None else {
+    memory = None if not memory_bytes else {
         key.removesuffix("_bytes") + "_kib": value // 1024
         for key, value in memory_bytes.items()
     }
     pressure = {}
     for kind in ("cpu", "memory", "io"):
-        rows = _parsed(root / "pressure" / kind, _pressure)
+        rows = _parsed(root / "pressure" / kind,
+                       lambda text: _pressure(text, reject_unknown=True))
         pressure[kind] = ({name: {**{k: v for k, v in row.items() if k != "total_usec"},
                                   "total": row["total_usec"]}
                            for name, row in rows.items()} if rows else None)

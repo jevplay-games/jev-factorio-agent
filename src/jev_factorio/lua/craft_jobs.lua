@@ -182,9 +182,25 @@ jobs.observe_wrapper = function()
     result.craft_jobs_protocol, result.craft_job_actor = 1, identity
     -- FLE's earlier inventory read can precede a crafting event. Capture the
     -- main inventory in this same Lua observation as the receipt and game tick.
-    local inventory = {}
-    for _, stack in pairs(player.get_main_inventory().get_contents()) do
-        inventory[stack.name] = (inventory[stack.name] or 0) + stack.count
+    local inv = player.get_main_inventory()
+    assert(inv and inv.valid ~= false, "Missing native inventory")
+    local inventory, count = {}, 0
+    for key, value in pairs(inv.get_contents()) do
+        local name, amount, quality
+        if type(key) == "string" and type(value) == "number" then
+            name, amount = key, value
+        else
+            assert(type(value) == "table", "Invalid native inventory stack")
+            name, amount, quality = value.name, value.count, value.quality
+        end
+        quality = type(quality) == "table" and quality.name or quality
+        assert(quality == nil or quality == "normal", "Unsupported inventory quality")
+        assert(type(name) == "string" and #name > 0 and #name <= 128
+            and type(amount) == "number" and amount % 1 == 0
+            and amount >= 0 and amount <= 9007199254740991)
+        count = count + 1
+        assert(count <= 4096, "Inventory content budget exceeded")
+        inventory[name] = (inventory[name] or 0) + amount
     end
     result.craft_job_inventory = {tick = game.tick, items = inventory}
     local job = jobs.job

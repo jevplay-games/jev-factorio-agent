@@ -316,32 +316,28 @@ class AsyncProviderClient:
                         raise AsyncProviderDeadlineExceeded(
                             "provider request deadline expired", identity
                         )
-                    task = asyncio.current_task()
-                    if task is None:
-                        raise RuntimeError("provider admission requires an asyncio task")
-                    timed_out = False
+                    notifier = None
 
-                    def cancel_at_deadline() -> None:
-                        nonlocal timed_out
-                        timed_out = True
-                        task.cancel()
+                    async def notify_deadline() -> None:
+                        async with self._condition:
+                            self._condition.notify_all()
+
+                    def wake_at_deadline() -> None:
+                        nonlocal notifier
+                        notifier = asyncio.create_task(notify_deadline())
 
                     timeout_handle = asyncio.get_running_loop().call_later(
-                        remaining, cancel_at_deadline
+                        remaining, wake_at_deadline
                     )
                     try:
-                        # Await Condition.wait directly. asyncio.wait_for creates
-                        # an inner task whose repeated cancellation can escape
-                        # before Condition.wait reacquires this lock on Python 3.10.
+                        # Wait in the caller task so Condition.wait reacquires
+                        # the lock even under repeated external cancellation.
+                        # The timer only notifies; it never cancels the caller.
                         await self._condition.wait()
-                    except asyncio.CancelledError:
-                        if timed_out:
-                            raise AsyncProviderDeadlineExceeded(
-                                "provider request deadline expired", identity
-                            ) from None
-                        raise
                     finally:
                         timeout_handle.cancel()
+                        if notifier is not None:
+                            notifier.cancel()
             finally:
                 if queued:
                     self._waiters.remove(waiter)
@@ -411,10 +407,19 @@ class AsyncProviderClient:
                     decision_lease.record_failure(failure, NOT_SENT)
                 raise failure
 
-            # The WAL write is the last synchronous operation before HTTPX
-            # entry. If it fails, the provider coroutine is never constructed.
+            # If the WAL write fails, the provider coroutine is never constructed.
             if decision_lease is not None:
                 decision_lease.mark_may_have_been_sent()
+
+            # Durable admission can consume the remaining budget. Recheck before
+            # constructing the HTTP coroutine, while non-delivery is still certain.
+            remaining = float(deadline) - time.monotonic()
+            if remaining <= 0:
+                failure = AsyncProviderDeadlineExceeded(
+                    "provider request deadline expired", identity)
+                if decision_lease is not None:
+                    decision_lease.record_failure(failure, NOT_SENT)
+                raise failure
 
             try:
                 # Entering HTTPX is the conservative ambiguity boundary. HTTPX

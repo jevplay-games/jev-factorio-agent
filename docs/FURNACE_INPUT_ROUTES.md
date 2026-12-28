@@ -72,6 +72,10 @@ Every build uses the existing normal-speed, normal-reach, original-actor
 receipt after placement. A failed or lost response remains ambiguous, even if
 some metadata or a component might have been created. No component is blindly
 replayed, repaired by item grants, or removed to make the layout fit.
+New builds reject receipts already paid on any input route, at preparation and
+again at placement. Older routes may share a receipt across sources; their
+original receipts remain valid, with completion bound to the source, layout,
+part and observed owned entity. Receipts must still be unique within each route.
 
 ## Separate construction and material-flow evidence
 

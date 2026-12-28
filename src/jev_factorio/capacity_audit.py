@@ -7,6 +7,7 @@ See docs/CAPACITY_AUDIT.md for sampling, owner review and exact rollback.
 from __future__ import annotations
 
 import argparse
+from decimal import Decimal
 from fractions import Fraction
 import json
 import math
@@ -112,11 +113,15 @@ def parse_proc_stat(text: str) -> dict:
             'advertised_cpu_count': len(cpu_names)}
 
 
-def _pressure(text: str) -> dict:
+def _pressure(text: str, *, reject_unknown=False) -> dict:
     result = {}
     for line in text.splitlines():
         parts = line.split()
-        if not parts or parts[0] not in {'some', 'full'}:
+        if not parts:
+            continue
+        if parts[0] not in {'some', 'full'}:
+            if reject_unknown:
+                raise ValueError('Unknown pressure row')
             continue
         values = {}
         for token in parts[1:]:
@@ -126,9 +131,15 @@ def _pressure(text: str) -> dict:
             values[key] = value
         if set(values) != {'avg10', 'avg60', 'avg300', 'total'} or parts[0] in result:
             raise ValueError('Invalid pressure row')
-        row = {key: float(values[key]) for key in ('avg10', 'avg60', 'avg300')}
-        if any(not math.isfinite(value) or not 0 <= value <= 100 for value in row.values()):
-            raise ValueError('Invalid pressure percentage')
+        if any(not re.fullmatch(r'[0-9]+(?:\.[0-9]+)?', values[key])
+               for key in ('avg10', 'avg60', 'avg300')):
+            raise ValueError('Invalid pressure number syntax')
+        row = {}
+        for key in ('avg10', 'avg60', 'avg300'):
+            percentage = Decimal(values[key])
+            if percentage > 100:
+                raise ValueError('Invalid pressure percentage')
+            row[key] = float(percentage)
         row['total_usec'] = _integer(values['total'])
         result[parts[0]] = row
     return result
@@ -148,12 +159,18 @@ def _memory(text: str) -> dict:
     result = {}
     for line in text.splitlines():
         parts = line.split()
-        key = parts[0].partition(':')[0] if parts else None
+        match = re.match(r'\w+', parts[0]) if parts else None
+        key = match.group() if match else None
         if key in MEM_COUNTERS:
-            if (parts[0] != key + ':' or len(parts) != 3 or parts[2] != 'kB'
+            if (not line.startswith(key + ':') or parts[0] != key + ':'
+                    or len(parts) != 3 or parts[2] != 'kB'
                     or key + '_bytes' in result):
                 raise ValueError('Invalid memory counter')
             result[key + '_bytes'] = _integer(parts[1]) * 1024
+    for total, available in (('MemTotal_bytes', 'MemAvailable_bytes'),
+                             ('SwapTotal_bytes', 'SwapFree_bytes')):
+        if total in result and available in result and result[available] > result[total]:
+            raise ValueError('Memory counter exceeds total')
     return result
 
 
@@ -196,6 +213,10 @@ def read_sample(*, proc_root: Path = Path('/proc'), cgroup_root: Path = Path('/s
     process = proc_root / pid
     explicit_leaf = leaf is not None
     membership = _unified_membership(_text(process / 'cgroup'))
+    if membership is not None and sum(part not in ('', '.') for part in membership.split('/')) >= MAX_LEVELS:
+        if not explicit_leaf:
+            raise ValueError('Cgroup hierarchy exceeds audit budget')
+        membership = None
     member_leaf = cgroup_root / membership.lstrip('/') if membership is not None else None
     if not explicit_leaf:
         leaf = member_leaf
@@ -203,10 +224,17 @@ def read_sample(*, proc_root: Path = Path('/proc'), cgroup_root: Path = Path('/s
     if leaf is not None:
         leaf = Path(leaf)
         leaf = (leaf if leaf.is_absolute() else cgroup_root / leaf).resolve()
-        if leaf != cgroup_root and cgroup_root not in leaf.parents:
+        root_parts = cgroup_root.parts
+        if leaf.parts[:len(root_parts)] != root_parts:
             raise ValueError('Selected cgroup is outside the visible root')
-        paths = [leaf] + list(leaf.parents)[:len(leaf.parts)-len(cgroup_root.parts)]
-        if len(paths) > MAX_LEVELS:
+        paths = []
+        path = leaf
+        for _ in range(MAX_LEVELS):
+            paths.append(path)
+            if path == cgroup_root:
+                break
+            path = path.parent
+        else:
             raise ValueError('Cgroup hierarchy exceeds audit budget')
         for index, path in enumerate(paths):
             start = time.monotonic_ns()
@@ -231,7 +259,8 @@ def read_sample(*, proc_root: Path = Path('/proc'), cgroup_root: Path = Path('/s
     if status is not None:
         matches = [line.split(':',1)[1].strip() for line in status.splitlines()
                    if line.startswith('Cpus_allowed_list:')]
-        if len(matches) == 1:
+        # A blank process field is unavailable, not an observed empty CPU set.
+        if len(matches) == 1 and matches[0]:
             try:
                 affinity = parse_cpu_set(matches[0])
             except ValueError:
@@ -249,6 +278,9 @@ def read_sample(*, proc_root: Path = Path('/proc'), cgroup_root: Path = Path('/s
     # Bracket the complete sequential sample, not just individual cgroup files.
     # Stable directory inodes do not prove that the selected PID stayed in them.
     final_membership = _unified_membership(_text(process / 'cgroup'))
+    if (final_membership is not None
+            and sum(part not in ('', '.') for part in final_membership.split('/')) >= MAX_LEVELS):
+        final_membership = None
     if membership is None or final_membership is None:
         binding_state = 'unknown'
     elif membership != final_membership:

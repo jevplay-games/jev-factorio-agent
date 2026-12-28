@@ -190,12 +190,13 @@ def decode_v6(raw: dict, *, expected_epoch: dict, expected_bundle: dict,
     require(value['status'] == 'observed'
             and value['reason'] == 'bounded_owned_surface'
             and value['owned_surface_coverage_complete'] is True
-            and value['actor_unit'] == graph.actor_unit
+            and integer(value['actor_unit'], 1) == graph.actor_unit
             and (value['cycle_asset_sha256'] == CYCLE_SOURCE_SHA256
                  or (allow_uninstalled_cycle_v2
                      and value['cycle_asset_sha256'] is False))
-            and value['ground_items'] == 0 and value['trees'] == 0
-            and value['crafting_queue'] == 0,
+            and integer(value['ground_items'], 0, 0) == 0
+            and integer(value['trees'], 0, 0) == 0
+            and integer(value['crafting_queue'], 0, 0) == 0,
             'material_census_incomplete')
     actor_items = _items(value['actor_items'])
     require(actor_items == graph.material_scope.actor_items,
@@ -266,17 +267,22 @@ def decode_v6(raw: dict, *, expected_epoch: dict, expected_bundle: dict,
                         'gathered_coal delivered_coal gather_mining_ticks deliveries')
             receipt = identity(row['receipt'])
             gather_receipt = identity(row['gather_receipt'])
-            require(receipt not in seen and gather_receipt not in seen,
+            require(receipt != gather_receipt
+                    and receipt not in seen and gather_receipt not in seen,
                     'cycle_v2_receipt_alias')
             seen.update((receipt, gather_receipt))
             gather = gathers.get(gather_receipt)
             require(gather is not None, 'cycle_v2_gather_mismatch')
             start = integer(row['started_tick'], 0, graph.epoch.tick)
             finish = integer(row['finished_tick'], start + 1, graph.epoch.tick)
+            gathered = integer(row['gathered_coal'], 1, 200)
+            delivered = integer(row['delivered_coal'], 1, 200)
+            mining_ticks = integer(row['gather_mining_ticks'], 1,
+                                   gather.finished_tick - gather.started_tick)
             require(start <= gather.started_tick < gather.finished_tick <= finish
                     and gather.coal_before == 0
-                    and row['gathered_coal'] == gather.coal_after
-                    and row['gather_mining_ticks'] == gather.mining_ticks,
+                    and gathered == gather.coal_after
+                    and mining_ticks == gather.mining_ticks,
                     'cycle_v2_gather_mismatch')
             deliveries = []
             previous = gather.finished_tick
@@ -300,11 +306,11 @@ def decode_v6(raw: dict, *, expected_epoch: dict, expected_bundle: dict,
                                                 coal, tick, begin, end, walking))
                 previous = end
             require(tuple((d.role, d.unit) for d in deliveries) == targets
-                    and sum(d.coal for d in deliveries) == row['delivered_coal']
-                    and 0 < row['delivered_coal'] <= gather.coal_after,
+                    and sum(d.coal for d in deliveries) == delivered
+                    and delivered <= gather.coal_after,
                     'cycle_v2_conservation')
             cycle_rows.append(CycleRow(receipt, gather_receipt, start, finish,
-                                       gather.coal_after, row['delivered_coal'],
+                                       gather.coal_after, delivered,
                                        gather.mining_ticks, tuple(deliveries)))
         require(all(left.finished_tick <= right.started_tick
                     for left, right in zip(cycle_rows, cycle_rows[1:])),
