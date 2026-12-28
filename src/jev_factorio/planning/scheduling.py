@@ -92,6 +92,7 @@ def research_schedule(snapshot, catalog, *, early: bool = False) -> list[dict]:
         available = lab.get('input', {}).get(item, 0)
         remaining = max(0, math.ceil(tech['count'] * (1 - progress) * each))
         amount = max(0, math.ceil(min(20, remaining) - available))
+        immediate_amount = amount
         coverage = available / each * energy / speed if energy else None
         lead = replenishment_ticks(snapshot, catalog, item, amount) if amount else 0
         measured = measured_lead(snapshot, item)
@@ -113,7 +114,8 @@ def research_schedule(snapshot, catalog, *, early: bool = False) -> list[dict]:
                      'due': due, 'deadline_tick': snapshot.tick + max(0, math.floor(coverage - (lead or 0) - SAFETY_TICKS))
                      if coverage is not None else None,
                      'basis': 'catalog-and-policy-estimate', 'speed_assumed': 'research_speed' not in lab,
-                     **({'target': target, 'measured_lead_ticks': measured,
+                     **({'target': target, 'immediate_amount': immediate_amount,
+                         'measured_lead_ticks': measured,
                          'quantity_basis': 'lead_time_coverage_with_stack_and_remaining_caps'}
                         if getattr(snapshot, '_lead_time_supply', False) else {})})
     return sorted(rows, key=lambda row: (row['deadline_tick'] if row['deadline_tick'] is not None
@@ -217,7 +219,7 @@ def current_research_supply(planner):
         item, amount = row['item'], row['amount']
         have = math.floor(stock.carried.get(item, 0))
         plan = (planner._transfer('utility:lab', item, min(have, amount)) if have
-                else planner._need(item, amount))
+                else planner._research_need(row))
         if plan and plan.steps[0].action != 'factory_wait':
             return replace(plan, materials={**(plan.materials or {}),
                 'scheduling': {'kind': 'resupply', **row}},
@@ -302,7 +304,7 @@ def ready_research_work(planner, primary):
             continue
         item, amount = row['item'], row['amount']
         plan = (planner._transfer('utility:lab', item, amount)
-                if snapshot.inventory.get(item, 0) >= amount else planner._need(item, amount))
+                if snapshot.inventory.get(item, 0) >= amount else planner._research_need(row))
         if plan and plan.steps[0].action != 'factory_wait':
             return replace(plan, description=f'Refill before lab starvation: {amount} {item}. ' + plan.description,
                            materials={**(plan.materials or {}), 'scheduling': {'kind': 'resupply', **row}})

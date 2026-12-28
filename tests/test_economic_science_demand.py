@@ -3,9 +3,11 @@ from copy import deepcopy
 
 import pytest
 
+from jev_factorio.planning.background_work import independent_candidates
 from jev_factorio.planning.capacity_evidence import capacity_evidence, expansion_ready
 from jev_factorio.planning.economics import remaining_products
 from jev_factorio.planning.ready_work import ReadyWorkPlanner
+from jev_factorio.planning.scheduling import ready_research_work
 from test_capacity_evidence import ROLE, fixture, warm
 from test_economic_production import economic_catalog, economic_state
 from test_factory import recipe
@@ -143,3 +145,53 @@ def test_speculative_ingredient_target_cannot_authorize_investment():
     worker = planner._candidate_worker()
     plan = worker._need('iron-gear-wheel', planner.targets['iron-gear-wheel'])
     assert plan.steps[0].action == 'factory_craft'
+
+
+def test_missing_manufactured_input_blocks_entire_capacity_forecast():
+    data, state = fixture()
+    warm(data, state)
+    assert expansion_ready(state, data, ROLE)
+    pack = 'logistic-science-pack'
+    data.recipes[pack] = recipe(pack, {'electronic-circuit': 1})
+    data.technologies['study']['ingredients'].append({'name': pack, 'amount': 1})
+    assert remaining_products(state, data) == {}
+    assert not expansion_ready(state, data, ROLE)
+    state.inventory['electronic-circuit'] = 200
+    assert expansion_ready(state, data, ROLE)
+
+
+@pytest.mark.parametrize('route', ['plan', 'wait', 'background'])
+def test_lead_time_reserve_requires_valid_forecast(route):
+    data, state = economic_catalog(), economic_state()
+    state._lead_time_supply = True
+    valid = ReadyWorkPlanner(data, state, 'rocket_launch').plan()
+    assert valid.steps[0].action == 'factory_place'
+    invalid_case(data, state, 'missing_progress')
+    planner = ReadyWorkPlanner(data, state, 'rocket_launch')
+    if route == 'background':
+        plans = independent_candidates('rocket_launch', state, data)
+        assert all(plan.steps[0].action != 'factory_place' for plan in plans)
+        plan = plans[0]
+    elif route == 'wait':
+        passive = planner._wait('research_progress', 'study', 0.01, identity='study:epoch')
+        plan = ready_research_work(planner, passive)
+    else:
+        plan = planner.plan()
+        assert plan.materials['scheduling']['amount'] == 115
+        assert planner._workload('automation-science-pack') == 20
+    assert plan.steps[0].action == 'factory_craft'
+    assert plan.steps[0].parameters['recipe'] == 'automation-science-pack'
+
+
+def test_reserve_does_not_inflate_immediate_ingredient_work():
+    data, state = economic_catalog(), economic_state()
+    state._lead_time_supply = True
+    invalid_case(data, state, 'missing_progress')
+    pack = 'automation-science-pack'
+    data.recipes[pack] = recipe(pack, {'iron-gear-wheel': 2})
+    data.recipes['iron-gear-wheel']['energy'] = 5
+    state.inventory['iron-plate'] = 80
+    state.factory['entities']['utility:lab']['input'] = {pack: 15}
+    plan = ReadyWorkPlanner(data, state, 'rocket_launch').plan()
+    assert plan.steps[0].action == 'factory_craft'
+    assert plan.steps[0].parameters['recipe'] == 'iron-gear-wheel'

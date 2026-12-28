@@ -56,6 +56,16 @@ def investment_cost(catalog, name, researched):
     return math.ceil(effort)
 
 
+def _bill_products(catalog, bill):
+    products = {}
+    for name, batches in bill.batches.items():
+        for product in catalog.recipes[name]['products']:
+            item = product['name']
+            products[item] = min(MAX_PRODUCT_HORIZON,
+                                products.get(item, 0) + math.ceil(product['amount'] * batches))
+    return products
+
+
 def remaining_products(snapshot, catalog):
     """Bounded shared science workload; no unsupported future recipe unlocks."""
     try:
@@ -105,15 +115,9 @@ def remaining_products(snapshot, catalog):
                   for row in ingredients}
         bill = catalog.material_demands(demand, SupplyLedger.capture(snapshot, catalog).forecast_stock(),
                                         snapshot.researched or [])
-        if names.intersection(bill.shortages):
+        if names.intersection(bill.shortages) or set(bill.shortages) - RAW:
             return {}
-        products = {}
-        for name, batches in bill.batches.items():
-            for product in catalog.recipes[name]['products']:
-                item = product['name']
-                products[item] = min(MAX_PRODUCT_HORIZON,
-                                    products.get(item, 0) + math.ceil(product['amount'] * batches))
-        return products
+        return _bill_products(catalog, bill)
     except (ValueError, KeyError, TypeError, AttributeError, ArithmeticError):
         return {}
 
@@ -217,13 +221,47 @@ class EconomicProduction:
             self._economic_products = remaining_products(self.snapshot, self.catalog)
         return self._economic_products
 
+    _refill_limits = None
+    _refill_focus = None
+
+    def _research_need(self, row):
+        """Keep the scheduled target, but price only the immediate refill as certain."""
+        item, amount = row['item'], row['amount']
+        refill = row.get('immediate_amount', amount)
+        if refill >= amount:
+            return self._need(item, amount)
+
+        # Recursive ingredient requests also include the reserve. Bound their
+        # immediate work against the same inventory as the actual crafting walk.
+        try:
+            bill = self.catalog.material_plan(item, refill, self.snapshot.inventory, self.researched)
+            limits = _bill_products(self.catalog, bill)
+        except (ValueError, KeyError, TypeError, AttributeError, ArithmeticError):
+            limits = {}
+        limits[item] = max(0, math.ceil(refill - self.snapshot.inventory.get(item, 0)))
+        original_focus = self.focus
+        previous = self._refill_limits
+        self._refill_limits = limits
+        try:
+            return self._need(item, amount)
+        finally:
+            self._refill_limits = previous
+            # The scheduler can retain this focus for later capacity checks.
+            if self.focus is not original_focus and self.focus == (item, amount):
+                self._refill_focus = (self.focus, refill)
+
     def _workload(self, item, immediate=0):
         # Both horizon demands and speculative ingredient targets can include
         # unvalidated science. Only the current task and validated forecast count.
         if self.speculative:
             immediate = 0
         elif self.focus and self.focus[0] == item:
-            immediate = max(immediate, math.ceil(self.focus[1] - self.snapshot.inventory.get(item, 0)))
+            target = self.focus[1]
+            if self._refill_focus and self.focus is self._refill_focus[0]:
+                target = self._refill_focus[1]
+            immediate = max(immediate, math.ceil(target - self.snapshot.inventory.get(item, 0)))
+        if self._refill_limits is not None:
+            immediate = min(immediate, self._refill_limits.get(item, 0))
         return min(MAX_PRODUCT_HORIZON, max(immediate, self._remaining_products().get(item, 0)))
 
     def _investment_machine(self, recipe):
