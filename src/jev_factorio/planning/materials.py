@@ -46,8 +46,10 @@ class MaterialPlan:
 def requirements(demand: dict[str, float], inventory: dict[str, float],
                  recipes: list[Recipe], selected: dict[str, str] | None = None,
                  reserved: dict[str, float] | None = None,
-                 max_expansions: int = 1000) -> MaterialPlan:
+                 max_expansions: int = 1000, *,
+                 max_quantity: int | None = None) -> MaterialPlan:
     """Expand demand once per consumed unit, accounting for batch co-products."""
+    limit = sys.float_info.max if max_quantity is None else min(max_quantity, sys.float_info.max)
     demand, stock = quantities(demand), quantities(inventory)
     for item, amount in quantities(reserved or {}).items():
         if amount > stock.get(item, 0):
@@ -68,7 +70,7 @@ def requirements(demand: dict[str, float], inventory: dict[str, float],
     expansions = 0
 
     def checked_quantity(item: str, value: float) -> float:
-        if not 0 <= value <= sys.float_info.max:
+        if not 0 <= value <= limit:
             raise ValueError(f"Unrepresentable quantity for {item}")
         return value
 
@@ -101,7 +103,8 @@ def requirements(demand: dict[str, float], inventory: dict[str, float],
             active.remove(item)
             continue
         amount = scaled_quantity(item, amount, count)
-        available = min(stock.get(item, 0), amount)
+        # Check combined supply before subtraction can hide a rounded total.
+        available = min(checked_quantity(item, stock.get(item, 0)), amount)
         stock[item] = stock.get(item, 0) - available
         amount -= available
         if amount <= 1e-9:
@@ -127,6 +130,7 @@ def requirements(demand: dict[str, float], inventory: dict[str, float],
         if not math.isfinite(required_batches):
             raise ValueError(f"Nonfinite recipe batch count for {item}")
         count = math.ceil(required_batches)
+        checked_quantity(item, count)
         path.append(item)
         active.add(item)
         work.append(("finish", item, amount, recipe, count))

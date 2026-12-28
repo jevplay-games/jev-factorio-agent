@@ -289,3 +289,10 @@ def test_next_research_ingredients_are_not_immediate_work(route):
     assert plans[0].steps[0].action == 'factory_craft'
     assert plans[0].steps[0].parameters['recipe'] == 'iron-gear-wheel'
     assert planner._need('iron-gear-wheel', 40).steps[0].action == 'factory_place'
+
+
+def test_combined_plate_stock_outside_safe_range_declines_forecast():
+    data, state = fixture()
+    # Both carried and queued plates fit separately, but their sum does not.
+    state.inventory['iron-plate'] = 2**53 - 30
+    assert remaining_products(state, data) == {}

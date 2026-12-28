@@ -125,12 +125,11 @@ def remaining_products(snapshot, catalog):
             else:
                 required = units * amount
             demand[name] = max(0, math.ceil(required) - int(inputs.get(name, 0)))
-            # Shared stock and material expansion use floats. Even an exact
-            # large demand can lose credits when separate stocks are added.
-            if demand[name] > MAX_SAFE_INTEGER:
-                return {}
-        bill = catalog.material_demands(demand, SupplyLedger.capture(snapshot, catalog).forecast_stock(),
-                                        snapshot.researched or [])
+        # Apply the exact integer limit throughout expansion, including
+        # recipe multiples and combined stock before either is netted out.
+        bill = catalog.material_demands(
+            demand, SupplyLedger.capture(snapshot, catalog).forecast_stock(),
+            snapshot.researched or [], max_quantity=MAX_SAFE_INTEGER)
         shortages = quantities(bill.shortages)
         if names.intersection(shortages) or set(shortages) - RAW - RAW_FLUIDS:
             return {}
