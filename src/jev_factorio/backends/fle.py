@@ -262,15 +262,38 @@ class FleBackend:
     def _observe_coherent(self) -> GameSnapshot:
         from . import has_adapter
         from .craft_jobs import CraftJobFactory
-        snapshot = GameSnapshot(world_kind='fle', alerts=[self._error] if self._error else [])
-        snapshot = self._factory.observe(snapshot)
-        identity = (snapshot.session_id, snapshot.tick)
-        if getattr(snapshot, '_coherent_observation_verified', None) != identity:
-            raise ValueError('Coherent observation provider did not validate this snapshot')
-        if (has_adapter(self._factory, CraftJobFactory)
-                and getattr(snapshot, '_atomic_inventory_verified', None) != identity):
-            raise ValueError('Atomic inventory provider did not validate this snapshot')
-        return snapshot
+        from .observed_factory import ObservedFactory
+
+        native = self._factory
+        while not isinstance(native, ObservedFactory):
+            native = native.native
+        # The inner decoder replaces these fields before outer decorators and
+        # verification finish. Retain their exact objects and absence on failure;
+        # observation profile diagnostics still describe the attempted read.
+        fields = ((self, ('_resources', '_drill', '_bootstrap_output_pending')),
+                  (native, ('_coherent_identity', '_coherent_tick', '_coherent_drill')))
+        missing = object()
+        prior = [(obj, name, vars(obj).get(name, missing))
+                 for obj, names in fields for name in names]
+        accepted = False
+        try:
+            snapshot = GameSnapshot(world_kind='fle', alerts=[self._error] if self._error else [])
+            snapshot = self._factory.observe(snapshot)
+            identity = (snapshot.session_id, snapshot.tick)
+            if getattr(snapshot, '_coherent_observation_verified', None) != identity:
+                raise ValueError('Coherent observation provider did not validate this snapshot')
+            if (has_adapter(self._factory, CraftJobFactory)
+                    and getattr(snapshot, '_atomic_inventory_verified', None) != identity):
+                raise ValueError('Atomic inventory provider did not validate this snapshot')
+            accepted = True
+            return snapshot
+        finally:
+            if not accepted:
+                for obj, name, value in prior:
+                    if value is missing:
+                        vars(obj).pop(name, None)
+                    else:
+                        vars(obj)[name] = value
 
     def _observe_legacy(self) -> GameSnapshot:
         from fle.env import Prototype

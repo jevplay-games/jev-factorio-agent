@@ -104,6 +104,20 @@ def test_validation_visits_each_value_once(monkeypatch):
         assert len(visited) == 2 * depth + 1
 
 
+def test_validation_walks_values_without_visiting_mapping_keys(monkeypatch):
+    original = rl._json_value
+    visited = []
+
+    def counted(value):
+        visited.append(value)
+        return original(value)
+
+    monkeypatch.setattr(rl, '_json_value', counted)
+    payload = {'outer-key': [{'inner-key': 'leaf-value'}]}
+    assert rl.Redactor({}).clean(payload) == payload
+    assert visited == [payload, payload['outer-key'], payload['outer-key'][0], 'leaf-value']
+
+
 def test_safe_payload_matches_two_pass_reference_for_nested_and_sensitive_data():
     @dataclass
     class NestedEvidence:

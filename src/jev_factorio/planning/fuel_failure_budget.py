@@ -7,6 +7,7 @@ import re
 
 PREFIX = 'factory:factory_gather:coal:target:'
 REMAINDER = re.compile(r':remainder-quantity:[1-9][0-9]*$')
+TARGET = re.compile(r'[1-9][0-9]*')
 
 
 def _unique_object(pairs):
@@ -34,7 +35,7 @@ def _site(key: str):
     if not found:
         return None
     amount, marker, encoded = tail.partition(':site:')
-    if not marker or not amount.isdigit():
+    if not marker or not TARGET.fullmatch(amount):
         return None
     try:
         value, end = json.JSONDecoder(object_pairs_hook=_unique_object).raw_decode(encoded)

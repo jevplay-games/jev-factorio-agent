@@ -33,9 +33,31 @@ def summary(samples):
             'min_ms': rows[0], 'max_ms': rows[-1]}
 
 
-def profile(call):
+def equal_typed(expected, actual):
+    """Compare the complete normalized result, including nested value types."""
+    if type(expected) is not type(actual):
+        return False
+    if isinstance(expected, dict):
+        expected_keys = {(type(key), key): value for key, value in expected.items()}
+        actual_keys = {(type(key), key): value for key, value in actual.items()}
+        return (expected_keys.keys() == actual_keys.keys()
+                and all(equal_typed(value, actual_keys[key])
+                        for key, value in expected_keys.items()))
+    if isinstance(expected, (list, tuple)):
+        return (len(expected) == len(actual)
+                and all(equal_typed(left, right) for left, right in zip(expected, actual)))
+    return expected == actual
+
+
+def verify(expected, result, arm, phase):
+    if not equal_typed(expected, dataclasses.asdict(result)):
+        raise ValueError(f'Material demand mismatch: {arm} during {phase}')
+
+
+def profile(call, expected, arm):
     timer = cProfile.Profile()
-    timer.runcall(call)
+    result = timer.runcall(call)
+    verify(expected, result, arm, 'profile')
     out = io.StringIO()
     pstats.Stats(timer, stream=out).strip_dirs().sort_stats('cumulative').print_stats(16)
     return out.getvalue()
@@ -65,22 +87,25 @@ def main():
         data, demand, inventory, researched = fixture(size, seed=1729)
         catalogs = [before_catalog.Catalog.from_dict(data), Catalog.from_dict(data)]
         calls = [lambda c=c: c.material_demands(demand, inventory, researched) for c in catalogs]
-        assert dataclasses.asdict(calls[0]()) == dataclasses.asdict(calls[1]())
-        for call in calls:
+        expected = dataclasses.asdict(calls[0]())
+        for arm, call in enumerate(calls):
             for _ in range(2):
-                call()
+                verify(expected, call(), ('before', 'after')[arm], 'warmup')
         samples = [[], []]
         for pair in range(args.samples):
             for arm in ([0, 1] if pair % 2 == 0 else [1, 0]):
                 start = time.perf_counter_ns()
-                calls[arm]()
-                samples[arm].append((time.perf_counter_ns() - start) / 1_000_000)
+                result = calls[arm]()
+                elapsed = time.perf_counter_ns() - start
+                verify(expected, result, ('before', 'after')[arm], f'sample {pair + 1}')
+                samples[arm].append(elapsed / 1_000_000)
         fixture_json = json.dumps([data, demand, inventory, researched], sort_keys=True).encode()
         case = {'recipes': size, 'technologies': size, 'demand_items': len(demand),
                 'fixture_sha256': hashlib.sha256(fixture_json).hexdigest(),
                 'before': summary(samples[0]), 'after': summary(samples[1]),
                 'raw_ms': {'before': samples[0], 'after': samples[1]},
-                'profile_before': profile(calls[0]), 'profile_after': profile(calls[1])}
+                'profile_before': profile(calls[0], expected, 'before'),
+                'profile_after': profile(calls[1], expected, 'after')}
         case['median_ratio_before_over_after'] = case['before']['median_ms'] / case['after']['median_ms']
         report['cases'].append(case)
         print(json.dumps({k: v for k, v in case.items() if k not in {'raw_ms', 'profile_before', 'profile_after'}}), flush=True)

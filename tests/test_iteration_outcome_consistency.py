@@ -29,9 +29,10 @@ def loop(monkeypatch):
                 self.advance()
                 if outcome in ('caught', 'error'):
                     try:
-                        with timing.span('native_command'):
+                        def fail():
                             self.advance()
                             raise RuntimeError('fixture')
+                        timing.native_io('native_command', fail)
                     except RuntimeError:
                         if outcome == 'error':
                             raise
@@ -74,6 +75,18 @@ def test_root_failure_must_match_status(loop, tmp_path, outcome):
         timing.validate_timing(value)
     with pytest.raises(ValueError):
         report(tmp_path, value)
+
+
+def test_outcome_and_native_counts_are_both_checked(loop):
+    value = finished(loop, 'caught')
+    assert timing.validate_timing(value) == value
+    value['phases']['iteration']['failed'] = 1
+    with pytest.raises(ValueError):
+        timing.validate_timing(value)
+    value['phases']['iteration']['failed'] = 0
+    value['native_io']['failed_calls'] = 0
+    with pytest.raises(ValueError):
+        timing.validate_timing(value)
 
 
 @pytest.mark.parametrize('clock', timing.CLOCKS)

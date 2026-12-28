@@ -87,6 +87,19 @@ def acquisition_evidence(row: dict, snapshot: GameSnapshot, catalog: Catalog, re
     current unlocks; this does not make a locked recipe executable.
     """
     from .solid_investment import PACKS, RECIPES
+    # Match recipe_for's deterministic product filter and recipe order, with
+    # one entry per recipe even when a product occurs more than once. Keep the
+    # lookup local so catalog edits are visible on the next declaration.
+    by_product = {}
+    for recipe in catalog.recipes.values():
+        if recipe.get('hidden'):
+            continue
+        products = dict.fromkeys(product['name'] for product in recipe['products']
+                                 if product.get('probability', 1) == 1
+                                 and product.get('amount', 0) > 0)
+        for item in products:
+            by_product.setdefault(item, []).append(recipe)
+
     def closure(roots):
         names, visited, pending = set(), set(), list(sorted(roots))
         while pending:
@@ -97,7 +110,7 @@ def acquisition_evidence(row: dict, snapshot: GameSnapshot, catalog: Catalog, re
             if len(visited) > 512:
                 raise ValueError('Admission recipe evidence exceeds bound')
             try:
-                recipe = catalog.recipe_for(item)
+                recipe = catalog._select_recipe(item, by_product.get(item, ()))
             except ValueError:
                 continue  # Raw materials have no producer in a recipe catalog.
             names.add(recipe['name'])

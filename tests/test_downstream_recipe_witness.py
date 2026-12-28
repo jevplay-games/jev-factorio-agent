@@ -7,7 +7,7 @@ import pytest
 
 import jev_factorio.downstream_recipe_witness as witness
 from jev_factorio.backends.native_attachment import (
-    PINNED_ASSETS, WATER_ORIGIN_OBSERVATION_PROFILE,
+    PINNED_ASSETS, SOLID_ROUTES_CURRENT_SHA256, WATER_ORIGIN_OBSERVATION_PROFILE,
 )
 from jev_factorio.downstream_recipe_witness import (
     CAPTURE_SCHEMA, capture_bundle, command, decode, decode_capture_bundle,
@@ -303,3 +303,28 @@ def test_fixed_lua_observes_only_deterministic_owned_recipe_edge(change, expecte
         assert check(plain(lua.globals().output))['recipe_dependency_verified'] is True
         if change:
             assert lua.globals().output.consumer.recipe.product_amount == 2
+
+
+@pytest.mark.parametrize('profile', [
+    'e759-observation-v2-water-origin-v4',
+    'e759-observation-v2-water-origin-v4-manual-cycle-v5-connector-observer-v1',
+])
+@pytest.mark.parametrize('digest,expected', [
+    (PINNED_ASSETS['solid_routes'], 'observed'),
+    (SOLID_ROUTES_CURRENT_SHA256, 'observed'),
+    ('0' * 64, 'unqualified'),
+])
+def test_witness_checks_reviewed_solid_source_revisions(profile, digest, expected):
+    lua = pytest.importorskip('lupa.lua52').LuaRuntime()
+    lua.execute(LUA_FIXTURE)
+    lua.globals().jev_fle_runtime.native_installation.profile = profile
+    lua.globals().jev_fle_runtime.native_installation.assets.solid_routes = digest
+    lua.execute(LUA)
+    assert lua.globals().output.status == expected
+    if expected == 'unqualified':
+        assert lua.globals().output.reason == 'installed_source'
+    else:
+        attachment = deepcopy(ATTACHMENT)
+        attachment['native_installation']['profile'] = profile
+        attachment['native_installation']['assets']['solid_routes'] = digest
+        assert command(REQUEST, attachment).startswith('/sc ')
