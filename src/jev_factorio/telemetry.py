@@ -248,8 +248,14 @@ def make_attempt(session: str, target: str, plan: dict, index: int, pending: dic
 
 
 def _seconds(value: object) -> bool:
-    return (value is None or (type(value) in {int, float}
-                             and math.isfinite(value) and value >= 0))
+    if value is None:
+        return True
+    if type(value) not in {int, float}:
+        return False
+    try:
+        return math.isfinite(value) and value >= 0
+    except OverflowError:
+        return False
 
 
 def _utc(value: object) -> bool:
@@ -266,11 +272,12 @@ def validate_phase(event: dict) -> None:
     if (not isinstance(event, dict)
             or set(event) not in ({"stage", "status", "at_utc", "seconds", "error_code"},
                                   {"stage", "status", "at_utc", "seconds", "error_code", "proof"})
-            or event["stage"] not in STAGES
-            or event["status"] not in {"started", "returned", "failed"}
+            or not isinstance(event["stage"], str) or event["stage"] not in STAGES
+            or not isinstance(event["status"], str) or event["status"] not in {"started", "returned", "failed"}
             or not _utc(event["at_utc"]) or not _seconds(event["seconds"])
             or (event["status"] == "started") != (event["seconds"] is None)
-            or (event["status"] == "failed" and event["error_code"] not in ERROR_CODES)
+            or (event["status"] == "failed" and (not isinstance(event["error_code"], str)
+                                                 or event["error_code"] not in ERROR_CODES))
             or (event["status"] != "failed" and event["error_code"] is not None)):
         raise ValueError("Invalid diagnostic phase")
     has_proof = "proof" in event
