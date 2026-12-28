@@ -91,3 +91,19 @@ def test_absent_thread_clock_retains_other_phases(monkeypatch):
     assert profile['clocks']['thread_cpu'] is None
     assert all(row['thread_cpu_ns'] is None
                for row in profile['phases'] + profile['backend_phases'])
+
+
+def test_thread_switch_does_not_disable_nested_clock_ordering():
+    timing = make_timing(iter(range(10, 100)).__next__)
+    # backend_ready follows fair_ready (70), even after switching threads.
+    timing.cpu_clock = iter([0, 10, 20, 30, 40, 50, 60, 70, 69, 90, 100, 110]).__next__
+    run_setup(timing, ('mark_backend', 'instance_ready'))
+
+    profile = timing.profile_result()
+    assert profile['clocks']['thread_cpu'] is None
+    assert all(row['thread_cpu_ns'] is None
+               for row in profile['phases'] + profile['backend_phases'])
+    for result in (timing.result(), profile):
+        assert result['status'] == 'partial'
+        assert [row['to'] for row in result['phases']] == list(STAGES[1:4])
+        assert [row['to'] for row in result['backend_phases']] == list(BACKEND_STAGES[1:])
