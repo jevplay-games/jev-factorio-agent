@@ -54,11 +54,11 @@ class _AttemptCounts:
             if record.get("background_attempt") is not None:
                 raise ValueError("Legacy evaluation schema has unsupported background attempt")
             if record.get("verified") is True:
-                action = record.get("action")
-                if not isinstance(action, str):
-                    raise ValueError("Invalid verified legacy action")
-                if action not in {"observe", "verify", *WAIT_ACTIONS}:
-                    self.legacy_verified_action_records += 1
+                try:
+                    if record.get("action") not in {"observe", "verify", *WAIT_ACTIONS}:
+                        self.legacy_verified_action_records += 1
+                except TypeError as exc:
+                    raise ValueError("Invalid verified legacy action") from exc
             return
         if "attempt" not in record or not isinstance(record.get("attempt_outcomes"), list):
             raise ValueError("Missing version 2 attempt evidence")
@@ -197,9 +197,10 @@ def _summarize_legacy(path: Path) -> dict:
                 token_usage_complete &= type(usage.get("input_tokens")) is int
                 model = record.get("resolved_model")
                 if model:
-                    if not isinstance(model, str):
-                        raise ValueError("Invalid resolved_model")
-                    models.add(model)
+                    try:
+                        models.add(model)
+                    except TypeError as exc:
+                        raise ValueError("Invalid resolved_model") from exc
                 yield tokens
             last = {key: record[key] for key in ("session_id", "world_kind", "target", "policy", "status")
                     if key in record}
@@ -213,6 +214,10 @@ def _summarize_legacy(path: Path) -> dict:
             raise ValueError("Invalid model usage input_tokens") from exc
     if last is None:
         raise ValueError("Empty evaluation log")
+    try:
+        sorted_models = sorted(models)
+    except TypeError as exc:
+        raise ValueError("Incomparable resolved_model values") from exc
     return {
         "session_id": last["session_id"], "world_kind": last["world_kind"],
         "target": last["target"], "policy": last["policy"],
@@ -225,7 +230,7 @@ def _summarize_legacy(path: Path) -> dict:
         "native_victory_event_observed": observed_victory and last["world_kind"] != "mock",
         "input_tokens": input_tokens,
         "token_usage_complete": token_usage_complete,
-        "models": sorted(models),
+        "models": sorted_models,
     }
 
 

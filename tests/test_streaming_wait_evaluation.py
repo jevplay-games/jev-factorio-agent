@@ -40,6 +40,23 @@ def test_schema_validation_precedes_legacy_action_count(tmp_path, capsys, versio
     assert message in capsys.readouterr().err
 
 
+@pytest.mark.parametrize(("fields", "expected"), [
+    ({}, 1), ({"action": None}, 1), ({"action": 42}, 1),
+    ({"action": "observe"}, 0), ({"action": "verify"}, 0), ({"action": "idle"}, 0),
+])
+def test_verified_legacy_action_count(tmp_path, capsys, fields, expected):
+    row = gameplay(1)
+    del row["action"]
+    row.update(schema_version=1, verified=True, **fields)
+    path = tmp_path / "verified.jsonl"
+    path.write_text(json.dumps(row) + "\n")
+
+    summary = evaluation.summarize(path)
+    assert summary["legacy_verified_action_records"] == expected
+    evaluation.cli([str(path)])
+    assert json.loads(capsys.readouterr().out) == [summary]
+
+
 @pytest.mark.parametrize("field", ["session_id", "world_kind", "target", "policy", "requested_model"])
 @pytest.mark.parametrize("invalid", [["mock"], {"kind": "mock"}])
 @pytest.mark.parametrize("late", [False, True])
@@ -168,6 +185,7 @@ def test_late_corruption_and_identity_conflicts_fail(monkeypatch, tmp_path, caps
     ({"model_call": True, "usage": {"input_tokens": None}}, "input_tokens"),
     ({"model_call": True, "usage": {"input_tokens": "3"}}, "input_tokens"),
     ({"model_call": True, "resolved_model": ["mock"]}, "resolved_model"),
+    ({"model_call": True, "resolved_model": {"id": 42}}, "resolved_model"),
 ])
 def test_malformed_first_row_is_a_controlled_error(tmp_path, capsys, fields, message):
     first = dict(gameplay(1), schema_version=1, **fields)
@@ -183,6 +201,37 @@ def test_malformed_first_row_is_a_controlled_error(tmp_path, capsys, fields, mes
         evaluation.cli([str(path)])
     assert exc.value.code == 2
     assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("models", "expected"), [
+    ([42], [42]), ([42, 2.5, 42], [2.5, 42]),
+])
+def test_numeric_resolved_models(tmp_path, capsys, models, expected):
+    rows = [dict(gameplay(i), schema_version=1, model_call=True,
+                 resolved_model=model, usage={"input_tokens": 3})
+            for i, model in enumerate(models)]
+    path = tmp_path / "models.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    summary = evaluation.summarize(path)
+    assert summary["models"] == expected
+    assert summary["input_tokens"] == 3 * len(rows)
+    evaluation.cli([str(path)])
+    assert json.loads(capsys.readouterr().out) == [summary]
+
+
+def test_incomparable_resolved_models_are_a_controlled_error(tmp_path, capsys):
+    rows = [dict(gameplay(i), schema_version=1, model_call=True, resolved_model=model)
+            for i, model in enumerate([42, "mock"])]
+    path = tmp_path / "mixed-models.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    with pytest.raises(ValueError, match="resolved_model"):
+        evaluation.summarize(path)
+    with pytest.raises(SystemExit) as exc:
+        evaluation.cli([str(path)])
+    assert exc.value.code == 2
+    assert "resolved_model" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(("usage", "model"), [
