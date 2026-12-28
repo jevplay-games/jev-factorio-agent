@@ -988,8 +988,9 @@ class ProviderCircuit:
             budget_limit = min(self.state.get("budget_limit") or self._limit(budget_category),
                                self._limit(kind))
             self.state.update(budget_category=budget_category, budget_limit=budget_limit)
-        # Recovery uses the durable start; live failures wait from failure time.
-        backoff_start = flight["started_at"] if failure_at is None else failure_at
+        # Older records lack a receipt time; conservatively start at recovery.
+        backoff_start = record.failure_at if record.failure_at is not None else (
+            failure_at if failure_at is not None else now)
         next_probe = backoff_start + self._delay(budget_category, attempts)
         cooldown = record.cooldown
         if cooldown is not None:

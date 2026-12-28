@@ -205,3 +205,67 @@ def test_slow_leased_failure_blocks_fresh_requests_until_live_deadline(tmp_path,
             await client.aclose()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("status", [429, 529])
+@pytest.mark.parametrize("header,delay", [(None, 5), ("invalid", 5), ("2", 5), ("12", 12)])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_slow_failure_recovery_preserves_minimum_backoff(tmp_path, monkeypatch, status, header, delay, legacy):
+    async def run():
+        clock = Clock()
+        calls = []
+
+        def handler(request):
+            calls.append(request)
+            clock.now = 1100
+            return httpx.Response(status, headers={} if header is None else {"Retry-After": header},
+                                  request=request)
+
+        client = AsyncJevClient(api_key="offline", transport=httpx.MockTransport(handler))
+        path = tmp_path / "health.json"
+        wal = ProviderDecisionWAL.initialize(tmp_path / "wal.json")
+        if legacy:
+            record_error = wal.record_error
+
+            def old_record(*args, **kwargs):
+                kwargs.pop("failure_at", None)
+                return record_error(*args, **kwargs)
+
+            monkeypatch.setattr(wal, "record_error", old_record)
+        circuit = ProviderCircuit(client, path, clock=clock)
+        identity = _identity("original")
+        lease = circuit.prepare_decision_lease(wal, STATE, QUESTIONS, identity=identity)
+        save = circuit._save
+
+        def fail_commit():
+            if circuit.state["in_flight"] is None:
+                raise OSError("injected write failure")
+            save()
+
+        monkeypatch.setattr(circuit, "_save", fail_commit)
+        try:
+            with pytest.raises(OSError, match="injected"):
+                await circuit.evaluate_async(STATE, QUESTIONS, identity=identity, decision_lease=lease)
+            assert lease.inspect().failure_at == (None if legacy else 1100)
+            clock.now = 1101
+            recovered = ProviderCircuit(client, path, clock=clock)
+            lease = recovered.prepare_decision_lease(wal, STATE, QUESTIONS, identity=identity)
+            with pytest.raises(ProviderBlocked) as blocked:
+                await recovered.evaluate_async(STATE, QUESTIONS, identity=identity, decision_lease=lease)
+            expected = max(1101 + 5 if legacy else 1100 + 5, 1100 + delay)
+            assert blocked.value.state["next_probe_at"] == expected
+            clock.now = expected - 0.1
+            recovered = ProviderCircuit(client, path, clock=clock)
+            with pytest.raises(ProviderBlocked) as again:
+                await recovered.evaluate_async(STATE, QUESTIONS, identity=identity, decision_lease=lease)
+            assert again.value.state["next_probe_at"] == expected
+            fresh = _identity("fresh")
+            fresh_lease = recovered.prepare_decision_lease(wal, STATE, QUESTIONS, identity=fresh)
+            with pytest.raises(ProviderBlocked) as fresh_blocked:
+                await recovered.evaluate_async(STATE, QUESTIONS, identity=fresh, decision_lease=fresh_lease)
+            assert not fresh_blocked.value.called
+            assert len(calls) == 1
+        finally:
+            await client.aclose()
+
+    asyncio.run(run())

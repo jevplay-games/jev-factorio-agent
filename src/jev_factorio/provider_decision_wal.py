@@ -236,6 +236,7 @@ class DecisionRecord:
     event_count: int
     cooldown: Any = None
     http_status: int | None = None
+    failure_at: float | None = None
 
 
 def _freeze(value: Any) -> Any:
@@ -519,6 +520,15 @@ def _validate_cooldown(value: Any, *, category: str, phase: str) -> dict | None:
     return {"received_at": float(received_at), "retry_after_seconds": float(seconds)}
 
 
+def _validate_failure_at(value: Any, *, phase: str) -> float | None:
+    if value is None:
+        return None
+    if (phase != RESPONSE_RECEIVED or type(value) not in (int, float)
+            or not math.isfinite(value) or not 0 <= value <= 253402300799):
+        raise ValueError("Invalid provider failure receipt time")
+    return float(value)
+
+
 def _validate_http_status(value: Any, *, phase: str) -> int | None:
     if value is None:
         return None
@@ -597,6 +607,8 @@ def _validate_document(document: Any) -> dict:
                                "error_category", "cooldown", "http_status", "event_sha256"}),
                 },
             }.get(kind)
+            if kind == "failed" and "failure_at" in event:
+                fields = {entry | {"failure_at"} for entry in fields}
             if fields is None or (
                     frozenset(event) not in fields if kind == "failed"
                     else set(event) != fields):
@@ -659,6 +671,7 @@ def _validate_document(document: Any) -> dict:
                     cooldown = _validate_cooldown(
                         event.get("cooldown"), category=error_category, phase=phase,
                     )
+                    failure_at = _validate_failure_at(event.get("failure_at"), phase=phase)
                     http_status = _validate_http_status(
                         event.get("http_status"), phase=phase,
                     )
@@ -666,6 +679,8 @@ def _validate_document(document: Any) -> dict:
                     raise WALIntegrityError("Invalid provider error projection") from error
                 if ("cooldown" in event) != (cooldown is not None):
                     raise WALIntegrityError("Provider cooldown projection is incomplete")
+                if ("failure_at" in event) != (failure_at is not None):
+                    raise WALIntegrityError("Provider failure receipt time is incomplete")
                 if ("http_status" in event) != (http_status is not None):
                     raise WALIntegrityError("Provider HTTP status projection is incomplete")
             elif index > 0:
@@ -844,6 +859,7 @@ class ProviderDecisionWAL:
         error_category = None
         cooldown = None
         http_status = None
+        failure_at = None
         for event in record["events"]:
             if event["kind"] == "response_saved":
                 result_hash = event["result_sha256"]
@@ -851,6 +867,7 @@ class ProviderDecisionWAL:
                 error_category = event["error_category"]
                 cooldown = _freeze(event.get("cooldown"))
                 http_status = event.get("http_status")
+                failure_at = event.get("failure_at")
         if state in {"response_received", "consumed"}:
             result = _freeze(record["result"])
         return DecisionRecord(
@@ -864,6 +881,7 @@ class ProviderDecisionWAL:
             event_count=len(record["events"]),
             cooldown=cooldown,
             http_status=http_status,
+            failure_at=failure_at,
         )
 
     def reserve(self, identity: ProviderDecisionIdentity, request: dict) -> DecisionRecord:
@@ -969,7 +987,8 @@ class ProviderDecisionWAL:
     def record_error(self, identity: ProviderDecisionIdentity, request: dict,
                      category: str, phase: str, *,
                      cooldown: dict | None = None,
-                     http_status: int | None = None) -> DecisionRecord:
+                     http_status: int | None = None,
+                     failure_at: float | None = None) -> DecisionRecord:
         """Persist only a safe error category; never serialize exception text/body."""
         if type(category) is not str or category not in _ERROR_CATEGORIES:
             raise ValueError("Unsupported provider error category")
@@ -978,6 +997,7 @@ class ProviderDecisionWAL:
             raise ValueError("Unsupported provider delivery phase")
         safe_cooldown = _validate_cooldown(cooldown, category=category, phase=phase)
         safe_status = _validate_http_status(http_status, phase=phase)
+        safe_failure_at = _validate_failure_at(failure_at, phase=phase)
         request_hash = _request_sha256(request)
         with _writer_lock(self.path):
             document = _read_document(self.path)
@@ -987,7 +1007,8 @@ class ProviderDecisionWAL:
                 latest = record["events"][-1]
                 if (latest["phase"] == phase and latest["error_category"] == category
                         and latest.get("cooldown") == safe_cooldown
-                        and latest.get("http_status") == safe_status):
+                        and latest.get("http_status") == safe_status
+                        and latest.get("failure_at") == safe_failure_at):
                     return view
                 raise WALIdentityConflict("A different provider error is already durable")
             if view.state == "reserved":
@@ -1006,6 +1027,7 @@ class ProviderDecisionWAL:
                 document, record, "failed", phase, error_category=category,
                 **({"cooldown": safe_cooldown} if safe_cooldown is not None else {}),
                 **({"http_status": safe_status} if safe_status is not None else {}),
+                **({"failure_at": safe_failure_at} if safe_failure_at is not None else {}),
             )
             record["error_category"] = category
             _seal_record(record)
