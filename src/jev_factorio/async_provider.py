@@ -411,10 +411,19 @@ class AsyncProviderClient:
                     decision_lease.record_failure(failure, NOT_SENT)
                 raise failure
 
-            # The WAL write is the last synchronous operation before HTTPX
-            # entry. If it fails, the provider coroutine is never constructed.
+            # If the WAL write fails, the provider coroutine is never constructed.
             if decision_lease is not None:
                 decision_lease.mark_may_have_been_sent()
+
+            # Durable admission can consume the remaining budget. Recheck before
+            # constructing the HTTP coroutine, while non-delivery is still certain.
+            remaining = float(deadline) - time.monotonic()
+            if remaining <= 0:
+                failure = AsyncProviderDeadlineExceeded(
+                    "provider request deadline expired", identity)
+                if decision_lease is not None:
+                    decision_lease.record_failure(failure, NOT_SENT)
+                raise failure
 
             try:
                 # Entering HTTPX is the conservative ambiguity boundary. HTTPX
