@@ -952,23 +952,61 @@ def test_craft_completion_does_not_replace_native_milestone_production_counter(t
     assert not completed("automation_science", backend.state)
 
 
-def test_conflicting_supply_waits_with_tracked_job_and_output_lock(tmp_path):
+@pytest.mark.parametrize("routes", ["none", "solid", "coal"])
+def test_conflicting_supply_waits_with_tracked_job_and_output_lock(tmp_path, routes):
+    from jev_factorio.coal_controller import coal_loop_type
+    from jev_factorio.solid_controller import solid_loop_type
+    import coal_supply_fixtures as coal
+    import solid_routes_fixtures as solid
+
     backend = ReceiptBackend()
-    initial = controller(backend, tmp_path)
+    options = dict(policy="deterministic", factory_scheduling="ready-work",
+                   target="automation_science", checkpoint=str(tmp_path / "state.json"),
+                   tick_seconds=0)
+    start, resume = ScenarioLoop, BackgroundWorkLoop
+    if routes != "none":
+        fixture = coal if routes == "coal" else solid
+        state = fixture.fixture()
+        backend.solid_routes_supported = True
+        backend.state.session_id = state.session_id
+        backend.state.tick = state.tick
+        backend.state.factory.update(state.factory)
+        backend.state.factory["craft_job_actor"]["session_id"] = state.session_id
+        options["solid_intents"] = fixture.INTENTS
+        start, resume = solid_loop_type(start), solid_loop_type(resume)
+        if routes == "coal":
+            backend.coal_supply_supported = True
+            options["coal_targets"] = coal.TARGETS
+            start, resume = coal_loop_type(start), coal_loop_type(resume)
+
+    initial = start(backend, **options)
+    initial.memory = initial.memory_type(
+        backend.state.session_id, initial.target, active_goal=initial.target,
+        completed_goals={goal: 0 for goal in initial.order[:-1]}, last_tick=backend.state.tick)
     initial.step()
     job = initial._job()
+    assert job is not None
     backend.state.factory["entities"].update(
         a=machine(output={"iron-plate": 1}), z=machine(output={"iron-plate": 2}))
-    loop = BackgroundWorkLoop(
-        backend, policy="deterministic", factory_scheduling="ready-work",
-        target="automation_science", checkpoint=str(tmp_path / "state.json"),
-        resume_controller=True, tick_seconds=0,
-    )
+    loop = resume(backend, resume_controller=True, **options)
     record = loop.step()
     assert record["status"] == "running"
     assert loop._job() == job
     transfer = Step("factory_insert", "transfer", costs={"automation-science-pack": 1},
                     parameters={"role": "utility:lab", "item": "automation-science-pack",
                                 "quantity": 1, "receipt": "deliver"})
+    assert not loop._step_allowed(transfer, backend.state)
+    if routes != "none":
+        costly = Step("factory_wait", "crafting_idle", costs={"coal": 1})
+        assert not loop._step_allowed(costly, backend.state)
+        assert not loop._step_allowed(Step("factory_wait", "research_progress"), backend.state)
     assert not loop._job().permits(transfer)
     assert [action for action, _ in backend.calls] == ["factory_craft_job", "factory_wait"]
+
+    backend.complete()
+    for key in ("solid_routes", "coal_supply"):
+        if key in backend.state.factory:
+            backend.state.factory[key]["tick"] = backend.state.tick
+    assert loop.step()["status"] == "completed"
+    assert loop._job() is None
+    assert len(backend.calls) == 2
