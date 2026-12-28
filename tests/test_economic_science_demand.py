@@ -18,6 +18,11 @@ def invalid_case(data, state, case):
     if case == 'missing_progress': state.factory.pop('research_progress')
     elif case == 'unresolved_pack':
         tech['ingredients'].append({'name': 'unknown-science-pack', 'amount': 1})
+    elif case == 'disabled': tech['enabled'] = False
+    elif case == 'overflowing_shortage':
+        tech['ingredients'][0]['amount'] = 10 ** 305
+        data.recipes['automation-science-pack']['ingredients'].append(
+            {'name': 'wood', 'type': 'item', 'amount': 10.0})
     elif case == 'completed': state.factory['research_progress'] = 1
     elif case == 'researched': state.researched.append('study')
     elif case == 'catalog_researched': tech['researched'] = True
@@ -51,7 +56,8 @@ def invalid_case(data, state, case):
     elif case == 'lab_bad_mapping': state.factory['entities']['utility:lab']['input'] = None
 
 
-INVALID = ['missing_progress', 'unresolved_pack', 'completed', 'researched', 'catalog_researched', 'ninth', 'too_many',
+INVALID = ['disabled', 'overflowing_shortage', 'missing_progress',
+           'unresolved_pack', 'completed', 'researched', 'catalog_researched', 'ninth', 'too_many',
            'duplicate', 'empty', 'fluid', 'bad_row', 'count_zero', 'count_fraction',
            'count_bool', 'count_huge', 'amount_zero', 'amount_fraction', 'amount_bool',
            'amount_huge', 'range', 'probability', 'independent_probability', 'shared_probability',
@@ -188,12 +194,13 @@ def test_missing_manufactured_input_blocks_entire_capacity_forecast():
 
 
 @pytest.mark.parametrize('route', ['plan', 'wait', 'background'])
-def test_lead_time_reserve_requires_valid_forecast(route):
+@pytest.mark.parametrize('case', ['missing_progress', 'disabled'])
+def test_lead_time_reserve_requires_valid_forecast(route, case):
     data, state = economic_catalog(), economic_state()
     state._lead_time_supply = True
     valid = ReadyWorkPlanner(data, state, 'rocket_launch').plan()
     assert valid.steps[0].action == 'factory_place'
-    invalid_case(data, state, 'missing_progress')
+    invalid_case(data, state, case)
     planner = ReadyWorkPlanner(data, state, 'rocket_launch')
     if route == 'background':
         plans = independent_candidates('rocket_launch', state, data)
@@ -222,3 +229,23 @@ def test_reserve_does_not_inflate_immediate_ingredient_work():
     plan = ReadyWorkPlanner(data, state, 'rocket_launch').plan()
     assert plan.steps[0].action == 'factory_craft'
     assert plan.steps[0].parameters['recipe'] == 'iron-gear-wheel'
+
+
+@pytest.mark.parametrize('route', ['plan', 'background'])
+def test_next_research_ingredients_are_not_immediate_work(route):
+    data, state = economic_catalog(), economic_state()
+    invalid_case(data, state, 'missing_progress')
+    state.factory['entities']['utility:lab']['input'] = {'automation-science-pack': 200}
+    state.inventory['iron-plate'] = 80
+    pack = 'logistic-science-pack'
+    data.technologies['rocket-silo']['ingredients'] = [{'name': pack, 'amount': 1}]
+    data.recipes[pack] = recipe(pack, {'iron-gear-wheel': 2})
+    data.recipes['iron-gear-wheel']['energy'] = 5
+
+    planner = ReadyWorkPlanner(data, state, 'rocket_launch')
+    plans = ([planner.plan()] if route == 'plan'
+             else independent_candidates('rocket_launch', state, data))
+    assert plans and all(plan.steps[0].action != 'factory_place' for plan in plans)
+    assert plans[0].steps[0].action == 'factory_craft'
+    assert plans[0].steps[0].parameters['recipe'] == 'iron-gear-wheel'
+    assert planner._need('iron-gear-wheel', 40).steps[0].action == 'factory_place'

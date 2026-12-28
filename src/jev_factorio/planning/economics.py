@@ -79,6 +79,7 @@ def remaining_products(snapshot, catalog):
         count = tech.get('count')
         ingredients = tech.get('ingredients')
         if (not isinstance(research, str) or not research or not tech
+                or tech.get('enabled', True) is not True
                 or research in (snapshot.researched or []) or tech.get('researched')
                 or tech.get('trigger') or type(progress) not in {int, float}
                 or not math.isfinite(progress) or not 0 <= progress < 1
@@ -116,7 +117,8 @@ def remaining_products(snapshot, catalog):
                   for row in ingredients}
         bill = catalog.material_demands(demand, SupplyLedger.capture(snapshot, catalog).forecast_stock(),
                                         snapshot.researched or [])
-        if names.intersection(bill.shortages) or set(bill.shortages) - RAW - RAW_FLUIDS:
+        shortages = quantities(bill.shortages)
+        if names.intersection(shortages) or set(shortages) - RAW - RAW_FLUIDS:
             return {}
         return _bill_products(catalog, bill)
     except (ValueError, KeyError, TypeError, AttributeError, ArithmeticError):
@@ -234,12 +236,14 @@ class EconomicProduction:
 
         # Recursive ingredient requests also include the reserve. Bound their
         # immediate work against the same inventory as the actual crafting walk.
-        try:
-            bill = self.catalog.material_plan(item, refill, self.snapshot.inventory, self.researched)
-            limits = _bill_products(self.catalog, bill)
-        except (ValueError, KeyError, TypeError, AttributeError, ArithmeticError):
-            limits = {}
-        limits[item] = max(0, math.ceil(refill - self.snapshot.inventory.get(item, 0)))
+        limits = {}
+        if refill > 0:
+            try:
+                bill = self.catalog.material_plan(item, refill, self.snapshot.inventory, self.researched)
+                limits = _bill_products(self.catalog, bill)
+            except (ValueError, KeyError, TypeError, AttributeError, ArithmeticError):
+                limits = {}
+            limits[item] = max(0, math.ceil(refill - self.snapshot.inventory.get(item, 0)))
         original_focus = self.focus
         previous = self._refill_limits
         self._refill_limits = limits

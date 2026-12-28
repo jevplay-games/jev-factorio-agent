@@ -282,7 +282,8 @@ def future_research_plan(planner, item, amount):
     eligibility = future_research_eligibility(planner.snapshot, planner.catalog)
     if not eligibility['eligible']:
         return None
-    plan = planner._need(item, amount)
+    # The entire next batch, including its ingredients, is lookahead.
+    plan = planner._research_need({'item': item, 'amount': amount, 'immediate_amount': 0})
     if plan and eligibility.get('collection_only'):
         step = plan.steps[0]
         if (len(plan.steps) != 1 or step.action != 'factory_extract'
