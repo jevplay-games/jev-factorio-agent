@@ -8,6 +8,7 @@ import time
 from collections import Counter
 from copy import deepcopy
 from contextlib import contextmanager
+from decimal import Decimal
 from pathlib import Path
 from .iteration_timing import measured, span, native_io, request_size
 
@@ -277,28 +278,65 @@ def parse_snapshot(raw: str, profile: ObservationProfile, *, schemas: tuple[int,
 
 
 def host_pressure(root: Path = Path("/proc")) -> dict:
-    """Read only fixed non-identifying host counters, never environment or argv."""
+    """Read fixed host counters; malformed evidence invalidates the whole sample."""
     result = {"schema": 1, "sampled_monotonic_ns": time.monotonic_ns(), "available": False}
     try:
         memory = {}
         for line in (root / "meminfo").read_text().splitlines():
-            key, value = line.split(":", 1)
-            if key in {"MemAvailable", "MemTotal", "SwapTotal", "SwapFree"}:
-                memory[key + "_kib"] = int(value.split()[0])
+            if match := re.match(r"\s*(MemAvailable|MemTotal|SwapTotal|SwapFree)\b", line):
+                key, separator, value = line.partition(":")
+                if not separator or key != match.group(1):
+                    raise ValueError("Invalid memory counter name")
+                parts = value.split()
+                if (key + "_kib" in memory or len(parts) != 2 or parts[1] != "kB"
+                        or not re.fullmatch(r"[0-9]+", parts[0])):
+                    raise ValueError("Invalid memory counter")
+                memory[key + "_kib"] = int(parts[0])
+        if not {"MemTotal_kib", "MemAvailable_kib"} <= memory.keys():
+            raise ValueError("Missing memory counter")
+        for available, total in (("MemAvailable_kib", "MemTotal_kib"),
+                                 ("SwapFree_kib", "SwapTotal_kib")):
+            if available in memory and total in memory and memory[available] > memory[total]:
+                raise ValueError("Impossible memory counter")
         pressure = {}
         for kind in ("cpu", "memory", "io"):
-            path = root / "pressure" / kind
-            if path.is_file():
-                rows = {}
-                for line in path.read_text().splitlines():
-                    parts = line.split()
-                    if parts and parts[0] in {"some", "full"}:
-                        values = dict(part.split("=", 1) for part in parts[1:])
-                        row = {key: float(values[key]) for key in ("avg10", "avg60", "avg300", "total") if key in values}
-                        if all(math.isfinite(v) and v >= 0 for v in row.values()):
-                            rows[parts[0]] = row
-                pressure[kind] = rows
+            try:
+                content = (root / "pressure" / kind).read_text()
+            except FileNotFoundError:
+                continue
+            rows = {}
+            for line in content.splitlines():
+                parts = line.split()
+                if not parts:
+                    continue
+                if parts[0] not in {"some", "full"}:
+                    raise ValueError("Unknown pressure row")
+                if parts[0] in rows:
+                    raise ValueError("Duplicate pressure row")
+                values = {}
+                for part in parts[1:]:
+                    key, separator, value = part.partition("=")
+                    if not separator or key in values:
+                        raise ValueError("Invalid pressure field")
+                    values[key] = value
+                if set(values) != {"avg10", "avg60", "avg300", "total"}:
+                    raise ValueError("Incomplete pressure row")
+                row = {}
+                for key in ("avg10", "avg60", "avg300"):
+                    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", values[key]):
+                        raise ValueError("Invalid pressure percentage")
+                    percentage = Decimal(values[key])
+                    if not 0 <= percentage <= 100:
+                        raise ValueError("Pressure percentage out of range")
+                    row[key] = float(percentage)
+                if not re.fullmatch(r"[0-9]+", values["total"]):
+                    raise ValueError("Invalid pressure total")
+                row["total"] = int(values["total"])
+                rows[parts[0]] = row
+            if not rows:
+                raise ValueError("Missing pressure row")
+            pressure[kind] = rows
         result.update(available=True, memory=memory, pressure=pressure)
-    except (OSError, ValueError, IndexError):
+    except (OSError, ValueError, OverflowError):
         result["reason"] = "host_counters_unavailable"
     return result
