@@ -68,10 +68,12 @@ class ObservedFactory(NativeFactory):
             targets = {}
         if not isinstance(targets, dict) or set(targets) - {"wood", "coal", "iron-ore", "copper-ore", "stone"}:
             raise ValueError("Invalid discovery targets")
+        resources = self.backend._resources.copy()
+        distances = snapshot.nearby_resources.copy()
         factory["fair_resource_targets"] = {}
         for item in ("wood", "coal", "iron-ore", "copper-ore", "stone"):
-            self.backend._resources.pop(item, None)
-            snapshot.nearby_resources.pop(item, None)
+            resources.pop(item, None)
+            distances.pop(item, None)
             value = targets.get(item)
             if value is None:
                 continue
@@ -84,17 +86,17 @@ class ObservedFactory(NativeFactory):
                     or (item != "wood" and value["name"] != item)):
                 raise ValueError("Invalid consolidated discovery identity")
             location = Position(x=coordinates[0], y=coordinates[1])
-            self.backend._resources[item] = location
-            snapshot.nearby_resources[item] = math.hypot(
+            resources[item] = location
+            distances[item] = math.hypot(
                 location.x - snapshot.player_position[0], location.y - snapshot.player_position[1])
             factory["fair_resource_targets"][item] = {key: value[key] for key in ("position", "surface_index", "name")}
         for item, resource in (("water", Resource.Water), ("crude-oil", Resource.CrudeOil)):
-            self.backend._resources.pop(item, None)
-            snapshot.nearby_resources.pop(item, None)
+            resources.pop(item, None)
+            distances.pop(item, None)
             try:
                 location = self.backend._tools.nearest(resource)
-                self.backend._resources[item] = location
-                snapshot.nearby_resources[item] = math.hypot(
+                resources[item] = location
+                distances[item] = math.hypot(
                     location.x - snapshot.player_position[0], location.y - snapshot.player_position[1])
             except Exception:
                 pass  # Unknown discovery never becomes free material or an execution precondition.
@@ -109,15 +111,27 @@ class ObservedFactory(NativeFactory):
                     break
         if not isinstance(factory.get("entities"), dict) or not isinstance(factory.get("receipts"), (dict, list)):
             raise ValueError("Invalid authoritative factory observation")
-        snapshot.factory = factory
-        snapshot.game_version = self.catalog.version
-        snapshot.researched = factory["researched"] or []
-        snapshot.victory = factory["rockets_launched"] > factory["rocket_baseline"]
-        snapshot.victory_source = "native:base-game-rocket-launch" if snapshot.victory else None
-        snapshot.tick = factory["tick"]
+        researched = factory["researched"] or []
+        victory = factory["rockets_launched"] > factory["rocket_baseline"]
+        game_version = self.catalog.version
         counts = result.get("cache", {})
+        increments = {}
         for key in ("hits", "misses"):
             if type(counts.get(key)) is not int or not 0 <= counts[key] <= 5:
                 raise ValueError("Invalid discovery cache diagnostics")
-            profile.cache[key] += counts[key]
+            increments[key] = profile.cache[key] + counts[key]
+
+        # Publish only after every field and diagnostic has been evaluated.
+        self.backend._resources.clear()
+        self.backend._resources.update(resources)
+        snapshot.nearby_resources.clear()
+        snapshot.nearby_resources.update(distances)
+        snapshot.factory = factory
+        snapshot.game_version = game_version
+        snapshot.researched = researched
+        snapshot.victory = victory
+        snapshot.victory_source = "native:base-game-rocket-launch" if victory else None
+        snapshot.tick = factory["tick"]
+        for key, value in increments.items():
+            profile.cache[key] = value
         return snapshot

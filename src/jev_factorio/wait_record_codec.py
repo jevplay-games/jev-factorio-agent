@@ -210,12 +210,12 @@ def _measure_patch(node: Any, base: Any, anchor: Any, budget: list[int],
         if set(node) != {"k", "v"}:
             raise ValueError("Malformed inline wait delta")
         _validate_json(node["v"])
-        return _measure_value(node["v"], budget)
+        return _measure_value(node["v"], budget, depth)
     if kind == "r":
         if set(node) != {"k", "p", "h"} or type(node["p"]) is not list:
             raise ValueError("Malformed wait delta reference")
         ref = _at_path(anchor, node["p"])
-        measured = _measure_value(ref, budget)
+        measured = _measure_value(ref, budget, depth)
         if type(node["h"]) is not str or digest(ref) != node["h"]:
             raise ValueError("Wait delta reference hash mismatch")
         return measured
@@ -374,6 +374,10 @@ class Encoder:
         if type(row) is not dict or MARKER in row:
             raise ValueError("Wait records must be ordinary JSON objects")
         _validate_json(row)
+        # Build the wire, scope and retained source from the same detached tree.
+        # The patch may share inline values with this snapshot; large referenced
+        # subtrees therefore need not be copied again during preparation.
+        row = copy.deepcopy(row)
         scope = _scope(self.channel, row)
         full_size = len(canonical(row))
         can_reference = (
@@ -395,9 +399,9 @@ class Encoder:
             if (self.bytes_since_anchor + wire_size <= MAX_REFERENCE_BYTES
                     and wire_size - 1 <= full_size - MIN_SAVINGS_BYTES
                     and wire_size - 1 <= full_size * (1 - MIN_SAVINGS_RATIO)):
-                return PreparedRecord(wire, copy.deepcopy(row), False, scope, True)
+                return PreparedRecord(wire, row, False, scope, True)
         eligible_scope = scope if anchor_candidate and _anchor_eligible(row) else None
-        return PreparedRecord(row, copy.deepcopy(row), eligible_scope is not None,
+        return PreparedRecord(row, row, eligible_scope is not None,
                               eligible_scope, False)
 
     def commit(self, prepared: PreparedRecord, written_bytes: int) -> None:
@@ -473,7 +477,7 @@ class Decoder:
                 if scope is not None and _anchor_eligible(wire):
                     self.anchor = copy.deepcopy(wire)
                     self.anchor_hash = digest(wire)
-                    self.scope = scope
+                    self.scope = _scope(self.channel, self.anchor)
                     self.rows_since_anchor = 0
                     self.bytes_since_anchor = raw_size
                     self.last_was_anchor = True

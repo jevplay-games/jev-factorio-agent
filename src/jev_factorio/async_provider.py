@@ -150,6 +150,24 @@ class AsyncProviderPayloadError(ProviderPayloadError, _RequestErrorContext):
 
 def snapshot_json(value: Any) -> Any:
     """Validate and detach JSON data before any admission await."""
+    pending = [value]
+    seen: set[int] = set()
+    while pending:
+        item = pending.pop()
+        if isinstance(item, (dict, list, tuple)):
+            if id(item) in seen:
+                continue
+            seen.add(id(item))
+            if isinstance(item, dict):
+                if any(not isinstance(key, str) for key in item):
+                    raise ValueError("provider request object keys must be strings")
+                pending.extend(item.values())
+            else:
+                pending.extend(item)
+    return _snapshot_json(value)
+
+
+def _snapshot_json(value: Any) -> Any:
     try:
         encoded = json.dumps(value, ensure_ascii=False, allow_nan=False,
                              separators=(",", ":"))
@@ -180,9 +198,9 @@ def make_result(identity: RequestIdentity, answers: dict[str, Any], usage: Any,
     if not isinstance(answers, dict):
         raise AsyncProviderPayloadError(identity)
     try:
-        frozen_answers = _freeze_json(snapshot_json(answers))
-        frozen_usage = _freeze_json(snapshot_json(usage)) if usage is not None else None
-        frozen_model = (_freeze_json(snapshot_json(resolved_model))
+        frozen_answers = _freeze_json(_snapshot_json(answers))
+        frozen_usage = _freeze_json(_snapshot_json(usage)) if usage is not None else None
+        frozen_model = (_freeze_json(_snapshot_json(resolved_model))
                         if resolved_model is not None else None)
     except (TypeError, ValueError, OverflowError) as error:
         raise AsyncProviderPayloadError(identity) from error

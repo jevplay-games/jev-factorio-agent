@@ -836,7 +836,7 @@ class Monitor:
         # older sidecar current again; a coherent observation clears this latch.
         self._research_observation_incomplete = False
 
-    def accept(self, event: dict) -> None:
+    def accept(self, event: dict) -> bool:
         if (event.get("schema") != SCHEMA or not isinstance(event.get("run_id"), str)
                 or type(event.get("seq")) is not int or event["seq"] < 1
                 or type(event.get("stage")) is not int or not 1 <= event["stage"] <= 8
@@ -844,7 +844,7 @@ class Monitor:
                 or type(event.get("time")) not in (int, float)
                 or not -8640000000000 <= event["time"] <= 8640000000000):
             self.rejected += 1
-            return
+            return False
         if event["run_id"] != self.last_run:
             self.view, self.last_seq, self.research_seen = {}, 0, None
             self.research_seen_version = None
@@ -852,7 +852,7 @@ class Monitor:
             self.last_run = event["run_id"]
         if event["seq"] <= self.last_seq:
             self.rejected += 1
-            return
+            return False
         gap = event["seq"] != self.last_seq + 1
         self.last_seq = event["seq"]
         kind, data = event["kind"], event["data"]
@@ -971,6 +971,7 @@ class Monitor:
                             "tick": recorded.get("tick", recorded_state.get("tick")),
                             "outcome": recorded.get("outcome"),
                             "verified": recorded.get("verified")})
+        return True
 
     def _note_research(self, state: Any) -> None:
         """Keep the first observed tick of each milestone technology in this run.
@@ -1053,18 +1054,19 @@ class Monitor:
                     self.rejected += 1
                     self._mark_reconstruction_gap()
                     continue
-                if decoded_anchor:
-                    self.reconstruction_status = "ok"
-                    self.view["reconstruction_status"] = "ok"
                 if self.legacy:
                     # Legacy records expose completed decisions, NOT in-flight model phases.
                     if "action" not in row:
                         self.rejected += 1
+                        if decoded_anchor:
+                            self._legacy_decoder.reset()
                         continue
                     has_after_state = "after_state" in row
                     state = row.get("after_state") if has_after_state else row.get("state")
                     if not has_after_state and not isinstance(state, dict):
                         self.rejected += 1
+                        if decoded_anchor:
+                            self._legacy_decoder.reset()
                         continue
                     state_identity = state if isinstance(state, dict) else {}
                     identity = str(row.get("session_id") or state_identity.get("session_id") or "legacy")
@@ -1080,7 +1082,14 @@ class Monitor:
                            "time": timestamp, "at": recorded_at, "kind": "decision_recorded", "stage": 7,
                            "data": {"record": project_record(row), "record_timestamp": bool(recorded_at),
                                     "_dashboard_legacy_after_state_absent": not has_after_state}}
-                self.accept(sanitize(row, self.secrets))
+                accepted = self.accept(sanitize(row, self.secrets))
+                if decoded_anchor:
+                    if accepted:
+                        self.reconstruction_status = "ok"
+                        self.view["reconstruction_status"] = "ok"
+                    else:
+                        decoder = self._legacy_decoder if self.legacy else self._dashboard_decoder
+                        decoder.reset()
             self._read_supervisor()
             self._read_research()
             self.version += 1

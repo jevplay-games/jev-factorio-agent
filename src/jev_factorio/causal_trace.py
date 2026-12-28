@@ -120,6 +120,7 @@ class CausalTrace:
             'clock_sample_after_model_response_event_emission_to_clock_sample_after_next_model_request_emission_before_client_evaluate')
 
     def _start_inter_request_timing(self) -> None:
+        self._model_gap_start = None
         if self.profile_latency:
             self._model_gap_start = self._timing_clock()
 
@@ -264,7 +265,12 @@ class CausalTrace:
                 # work too. Preserve the actual operation failure unchanged.
                 self._failed = True
             if self.profile_latency and event_type == 'model_response':
-                self._start_inter_request_timing()
+                try:
+                    self._start_inter_request_timing()
+                except BaseException:
+                    # An optional clock must not replace the operation error.
+                    # The start was cleared before attempting the sample.
+                    pass
             raise
         try:
             elapsed = time.perf_counter_ns() - start
@@ -274,9 +280,10 @@ class CausalTrace:
             raise
         if not self.enabled:
             return value
-        capture_start, capture_cpu = time.perf_counter_ns(), time.process_time_ns()
+        capture_start = capture_cpu = None
         capture_failed = False
         try:
+            capture_start, capture_cpu = time.perf_counter_ns(), time.process_time_ns()
             with span("trace_capture"):
                 captured = result(value) if result else {}
                 # Assembly is part of capture, not the native operation. A bad
@@ -291,8 +298,9 @@ class CausalTrace:
             self._failed = True
             raise
         finally:
-            self._record_metrics('trace_capture', capture_start, capture_cpu,
-                                 failed=capture_failed, preserve_error=capture_failed)
+            if capture_start is not None and capture_cpu is not None:
+                self._record_metrics('trace_capture', capture_start, capture_cpu,
+                                     failed=capture_failed, preserve_error=capture_failed)
         self.emit(event_type, event)
         return value
 

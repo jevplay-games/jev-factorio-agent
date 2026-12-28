@@ -227,7 +227,8 @@ def read_sample(*, proc_root: Path = Path('/proc'), cgroup_root: Path = Path('/s
     if status is not None:
         matches = [line.split(':',1)[1].strip() for line in status.splitlines()
                    if line.startswith('Cpus_allowed_list:')]
-        if len(matches) == 1:
+        # A blank process field is unavailable, not an observed empty CPU set.
+        if len(matches) == 1 and matches[0]:
             try:
                 affinity = parse_cpu_set(matches[0])
             except ValueError:
