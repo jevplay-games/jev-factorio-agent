@@ -139,11 +139,11 @@ def decode(raw, result, attachment):
             or type(value["native_pending"]) is not bool
             or any(value[k] != result[k] for k in ("tick", "session_id", "actor_unit"))):
         raise ValueError("Bootstrap output crossed observation identity")
-    result['factory']['bootstrap_output_pending'] = value['native_pending']
     row = value["output"]
     if row is False:
         if ROLE in result["factory"]["entities"]:
             raise ValueError("Unbound bootstrap output registration")
+        result['factory']['bootstrap_output_pending'] = value['native_pending']
         return None
     if not isinstance(row, dict):
         raise ValueError("Invalid bootstrap output sidecar")
@@ -151,4 +151,5 @@ def decode(raw, result, attachment):
         raise ValueError("Bootstrap output pending journal changed")
     if row.get("output") == []:
         row["output"] = {}
+    result['factory']['bootstrap_output_pending'] = value['native_pending']
     return row

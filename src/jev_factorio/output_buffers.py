@@ -180,7 +180,8 @@ def validate(parameters: dict) -> None:
         raise ValueError("Invalid furnace-buffer command")
 
 
-def sources(snapshot) -> dict:
+def source_envelope_rows(snapshot) -> dict:
+    """Check envelope freshness only, so evidence can diagnose invalid rows."""
     data = snapshot.factory.get("output_buffers", {})
     if (not isinstance(data, dict) or type(data.get("protocol")) is not int
             or data["protocol"] != 1 or data.get("session_id") != snapshot.session_id
@@ -190,11 +191,37 @@ def sources(snapshot) -> dict:
     return data["sources"]
 
 
+def sources(snapshot) -> dict:
+    rows = source_envelope_rows(snapshot)
+    validate_source_rows(rows)
+    return rows
+
+
+def validate_source_rows(rows: dict) -> None:
+    for source, row in rows.items():
+        if not isinstance(row, dict) or not isinstance(row.get("parts"), dict):
+            raise ValueError("Invalid furnace-buffer row")
+        if ("chest" not in row["parts"]
+                and (row.get("state") == "ready" or "inserter" in row["parts"])):
+            raise ValueError("Missing paid furnace-buffer chest")
+        chest = row["parts"].get("chest")
+        if "chest" in row["parts"] and (
+                not isinstance(chest, dict)
+                or source not in SOURCES | SUCCESSOR_SOURCES
+                or row.get("source") != source
+                or row.get("item") != source.split(":", 1)[1]
+                or not isinstance(chest.get("role"), str)
+                or not chest["role"]
+                or row.get("chest_role") != chest["role"]):
+            raise ValueError("Inconsistent paid furnace-buffer identity")
+
+
 def current(row: dict, snapshot) -> bool:
     if not isinstance(row, dict):
         return False
     source = snapshot.factory.get("entities", {}).get(row.get("source", ""), {})
     return (type(row.get("source_unit")) is int and row["source_unit"] > 0
+            and type(source.get("unit_number")) is int and source["unit_number"] > 0
             and source.get("unit_number") == row["source_unit"]
             and row.get("state") in {"proposed", "building", "ready"})
 
@@ -227,6 +254,7 @@ def component_complete(parameters: dict, snapshot) -> bool:
                 and part.get("receipt") == parameters["receipt"]
                 and part.get("paid") == 1 and type(part.get("paid")) is int
                 and type(part.get("unit_number")) is int and part["unit_number"] > 0
+                and type(entity.get("unit_number")) is int and entity["unit_number"] > 0
                 and entity.get("unit_number") == part["unit_number"]
                 and entity.get("name") == PARTS[parameters["part"]])
 
@@ -243,6 +271,7 @@ def flow_complete(source: str, layout: str, snapshot) -> bool:
         part = row.get("parts", {}).get(name, {})
         entity = snapshot.factory.get("entities", {}).get(part.get("role", ""), {})
         if (type(part.get("unit_number")) is not int or part["unit_number"] <= 0
+                or type(entity.get("unit_number")) is not int or entity["unit_number"] <= 0
                 or entity.get("unit_number") != part["unit_number"]
                 or entity.get("name") != prototype):
             return False
@@ -261,7 +290,10 @@ def flow_complete(source: str, layout: str, snapshot) -> bool:
 
 def permits(action: str, parameters: dict, snapshot) -> bool:
     """Never let the actor race the inserter or seed its output evidence."""
-    rows = sources(snapshot)
+    try:
+        rows = sources(snapshot)
+    except ValueError:
+        return False
     for source, row in rows.items():
         if row.get("state") == "fault":
             return False

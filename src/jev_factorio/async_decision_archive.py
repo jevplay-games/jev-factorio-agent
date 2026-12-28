@@ -160,7 +160,10 @@ def _duplicate_free(pairs: list[tuple[str, Any]]) -> dict:
 def _read_document(path: Path) -> dict | None:
     if path.is_symlink() or path.parent.is_symlink() or not path.parent.is_dir():
         raise AsyncDecisionArchiveError("Async decision archive path is not a real file location")
-    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    # A path can be swapped after inspection.  Open nonblocking so a FIFO
+    # cannot stall before the descriptor's type and identity are checked.
+    flags = (os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+             | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     try:
         descriptor = os.open(path, flags)
     except FileNotFoundError:
@@ -380,9 +383,14 @@ class AsyncDecisionArchive:
 
     def records(self) -> list[dict]:
         """Read every immutable archive record from this bounded directory."""
-        paths = sorted(self.directory.glob("*.json"), key=lambda item: item.name)
-        if len(paths) > MAX_ARCHIVE_RECORDS:
-            raise AsyncDecisionArchiveError("Async decision archive exceeds its record bound")
+        paths = []
+        with os.scandir(self.directory) as entries:
+            for entry in entries:
+                if os.path.normcase(entry.name).endswith(".json"):
+                    paths.append(self.directory / entry.name)
+                    if len(paths) > MAX_ARCHIVE_RECORDS:
+                        raise AsyncDecisionArchiveError("Async decision archive exceeds its record bound")
+        paths.sort(key=lambda item: item.name)
         records = []
         for path in paths:
             if path.is_symlink() or path.name != f"{path.stem}.json" or not _is_hash(path.stem):

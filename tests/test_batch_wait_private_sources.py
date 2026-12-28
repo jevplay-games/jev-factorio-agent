@@ -22,16 +22,22 @@ def waiting_state():
 
 
 @pytest.mark.parametrize('private_role', [GROWTH, 'out:chest'])
+@pytest.mark.parametrize('include_alias', [False, True])
 @pytest.mark.parametrize('public_amount, expected', [(4, 4), (40, 20)])
 def test_wait_scan_skips_private_output_and_collects_later_public_stock(
-        private_role, public_amount, expected):
+        private_role, public_amount, expected, include_alias):
     state, _ = waiting_state()
     for role in (GROWTH, 'out:chest'):
         state.factory['entities'][role]['output'] = (
             {'iron-plate': 30} if role == private_role else {})
-    state.factory['entities']['z:public'] = machine(
-        'wooden-chest', output={'iron-plate': public_amount},
+    entities = state.factory['entities']
+    if include_alias:
+        entities['alias:private'] = deepcopy(entities[private_role])
+    entities['z:public'] = machine(
+        'wooden-chest', unit_number=99999, output={'iron-plate': public_amount},
         position={'x': 10000, 'y': 10000})
+    assert entities['z:public']['unit_number'] not in {
+        entities[GROWTH]['unit_number'], entities['out:chest']['unit_number']}
     before = deepcopy(state)
     step = ReadyWorkPlanner(native_catalog(), state, 'rocket_launch')._need('iron-plate', 20).steps[0]
     assert step.action == 'factory_extract'

@@ -72,3 +72,14 @@ def test_ordinary_bills_match_indexing_reference(seed):
     new = Catalog.from_dict(copy.deepcopy(data))
     assert dataclasses.asdict(new.material_demands(demand, inventory, researched)) == dataclasses.asdict(
         old.material_demands(demand, inventory, researched))
+
+
+@pytest.mark.parametrize('recipes, demand, inventory', [
+    ([Recipe('a', {}, {'a': 1, 'byproduct': 1e308})], {'a': 2}, {}),
+    ([Recipe('a', {}, {'a': 1, 'byproduct': 1e308})], {'a': 1}, {'byproduct': 1e308}),
+    ([Recipe('a', {'ore': 1e308}, {'a': 1}),
+      Recipe('b', {'ore': 1e308}, {'b': 1})], {'a': 1, 'b': 1}, {}),
+])
+def test_unrepresentable_product_or_accumulated_quantity_is_rejected(recipes, demand, inventory):
+    with pytest.raises(ValueError, match='quantity'):
+        requirements(demand, inventory, recipes)

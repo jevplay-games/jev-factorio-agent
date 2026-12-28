@@ -28,6 +28,33 @@ def measured(state, lead=100, samples=2):
             'lead_ticks': lead, 'observed_tick': state.tick, 'basis': 'demand_to_verified_lab_receipt'}
 
 
+@pytest.mark.parametrize('available', [20, 15])
+def test_larger_reserve_stays_due_when_only_the_initial_refill_is_available(available):
+    state, data = scenario(available=available, energy=20)
+    state._lead_time_supply = True
+    state.nearby_resources.pop('iron-ore')
+    state.inventory['red'] = 20 - available
+    row = research_schedule(state, data)[0]
+    assert row['target'] == (30 if available == 20 else 45)
+    assert row['amount'] == row['target'] - available
+    assert row['coverage_ticks'] == available * 20
+    assert row['lead_ticks'] is None and row['deadline_tick'] is None
+    assert row['due']
+
+
+@pytest.mark.parametrize('sample', [None, 100, 1200])
+def test_new_reserve_uses_larger_of_final_refill_estimate_and_measurement(sample):
+    state, data = scenario(available=20, energy=20)
+    state._lead_time_supply = True
+    state.inventory['red'] = 100
+    if sample:
+        state._measured_replenishment = {'red': measured(state, sample)}
+    row = research_schedule(state, data)[0]
+    assert row['amount'] == 10 + (sample or 0) // 20
+    assert row['lead_ticks'] == max(300, sample or 0)
+    assert row['deadline_tick'] == state.tick and row['due']
+
+
 def test_lead_time_reserves_are_opt_in_and_bounded_by_stack_and_remaining():
     state, data = scenario(available=0, energy=60)
     state._measured_replenishment = {'red': measured(state, 216000)}

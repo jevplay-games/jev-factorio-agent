@@ -105,19 +105,11 @@ def test_sixteen_distinct_units_are_admitted_with_primary_alias_deduplicated(rev
 
 
 @pytest.mark.parametrize('reverse', [False, True])
-def test_seventeenth_distinct_due_unit_fails_closed_without_acquisition(reverse):
-    state, planner, _ = grouped_routes([1] * 17, reverse=reverse)
-    before = deepcopy(state)
-    calls = []
-
-    def acquire(*args):
-        calls.append(args)
-        raise AssertionError('Overlarge group must not acquire coal')
-
-    with pytest.raises(ValueError, match='Fuel service group unavailable or over budget'):
-        service_plan(planner, PRIMARY, None, (), acquire)
-    assert calls == []
-    assert state == before
+@pytest.mark.parametrize('count', [17, 18])
+def test_excess_distinct_due_units_are_deferred(reverse, count):
+    _, planner, roles = grouped_routes([1] * count, reverse=reverse)
+    fuel = assert_group(plan_group(planner), roles[:16], 16)
+    assert fuel['deferred'] == {'consumer_limit': count - 16}
 
 
 @pytest.mark.parametrize('reverse', [False, True])
