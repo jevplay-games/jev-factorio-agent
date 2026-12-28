@@ -16,10 +16,11 @@ def scenario(offset=0):
     state.factory['entities'][cell['chest_role']]['position'] = {'x': 2, 'y': 0}
     state.factory['entities'][cell['source']]['position'] = {'x': 4, 'y': 0}
     state.factory.update(research='study', research_progress=0)
-    # With one red pack and no red recipe, coverage alone gives the deadline:
-    # tick + energy - 600. Green has twice the coverage and a later deadline.
+    # Carried refills at the player position take 300 ticks. One red pack
+    # covers both services (680), the refill (300) and the safety margin (600).
+    state.inventory.update(red=19, green=18)
     data.technologies['study'] = {
-        'enabled': True, 'count': 100, 'energy_ticks': 1280 + offset,
+        'enabled': True, 'effects': [], 'count': 100, 'energy_ticks': 1580 + offset,
         'ingredients': [{'name': 'green', 'amount': 1}, {'name': 'red', 'amount': 1}],
     }
     state.factory['entities']['utility:lab'] = machine(
@@ -63,17 +64,20 @@ def test_refusal_does_not_move_cursor_or_spend_time_for_shorter_proposal():
     assert budget.summary()['rejections'] == {'research_refill_deadline': 1}
 
 
-def test_unknown_required_pack_blocks_even_with_other_known_slack(monkeypatch):
+def test_unknown_required_pack_blocks_even_with_other_known_slack():
     state, data, cell, planner, first = scenario(1)
-    rows = research_schedule(state, data)
-    assert all(row['amount'] and row['deadline_tick'] is not None for row in rows)
-    next(row for row in rows if row['item'] == 'green')['deadline_tick'] = None
-    monkeypatch.setattr('jev_factorio.planning.service_policy.research_schedule', lambda *_: rows)
+    del state.inventory['green']
+    rows = {row['item']: row for row in research_schedule(state, data)}
+    green = rows['green']
+    assert green['amount'] == 18 and green['coverage_ticks'] == 3162
+    assert green['lead_ticks'] is None and green['deadline_tick'] is None
+    assert rows['red']['deadline_tick'] == state.tick + 681
     budget, step = budget_and_step(state, cell, planner, first)
     assert budget.deadline == state.tick + 681
     assert not budget.admit(step)
     assert budget.origin == (2, 0) and budget.extra_ticks == 0
     assert budget.summary()['rejections'] == {'unknown_research_deadline': 1}
+    assert service_visit(planner, first, max_steps=2) == first
 
 
 @pytest.mark.parametrize(('offset', 'grouped'), [(0, False), (1, True)])
