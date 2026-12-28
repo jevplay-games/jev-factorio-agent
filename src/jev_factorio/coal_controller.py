@@ -16,7 +16,6 @@ from . import coal_supply as coal, solid_routes as solid
 from .backends.coal_supply import CoalSupplyFactory
 from .planning.coal_supply import MARKER, candidates
 from .planning import coal_admission, coal_funding, solid_funding, solid_investment
-from .planning.demand import SupplyLedger
 from .research_log import RunConfiguration, ResearchLogError
 from .skills import Plan
 from .solid_controller import UNBOUND_FAULT as SOLID_UNBOUND
@@ -409,9 +408,7 @@ class CoalSupplyMixin:
             for owner, held in self.memory.reservations.items():
                 if owner != active:
                     reserved.update(held)
-            ledger = SupplyLedger.capture(snapshot, self.catalog, reserved=dict(reserved),
-                                           job=getattr(self, "_job", lambda: None)())
-            if any(ledger.carried.get(item, 0) < n for item, n in bill.items()):
+            if not self._route_supply_allows(step, snapshot, reserved, bill):
                 return False
         except (ValueError, KeyError, TypeError, AttributeError):
             return False

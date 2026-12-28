@@ -15,7 +15,7 @@ from . import solid_routes as routes, coal_supply as coal
 from .backends.solid_routes import SolidRouteFactory, validate_intents
 from .planning.solid_routes import candidates
 from .planning import solid_investment, solid_funding
-from .planning.demand import SupplyLedger
+from .planning.demand import SupplyAliasConflict, SupplyLedger
 from .skills import Plan
 from .research_log import ResearchLogError, RunConfiguration
 from .telemetry import phase, fingerprint
@@ -367,8 +367,10 @@ class SolidRouteMixin:
             try:
                 if solid_funding.catalog_digest(row, snapshot, self.catalog) != state["catalog_sha256"]:
                     reason = "kit_catalog_changed"
-                demand, _ = solid_investment.requirements(snapshot, self.catalog,
+                demand, status = solid_investment.requirements(snapshot, self.catalog,
                     reserved=self._solid_reservations(), job=getattr(self, "_job", lambda: None)())
+                if reason is None and status == SupplyAliasConflict.reason:
+                    return  # Recheck payback when the machine observations agree.
                 if not solid_investment.offer_value(row, snapshot, self.catalog, demand,
                                                     self.memory.attempt_outcomes).get("eligible"):
                     reason = reason or "kit_demand_or_payback_changed"
@@ -411,6 +413,18 @@ class SolidRouteMixin:
         return (self._persistence_failed or self._solid_resume_observing or self._solid_fault
                 or super()._execution_barrier(snapshot))
 
+    def _route_supply_allows(self, step, snapshot, reserved, needed):
+        job = getattr(self, "_job", lambda: None)()
+        try:
+            ledger = SupplyLedger.capture(snapshot, self.catalog, reserved=dict(reserved), job=job)
+        except SupplyAliasConflict:
+            # A passive poll spends nothing. Both route controllers still
+            # delegate to the background job and normal dispatch checks.
+            return (job is not None and step.action == "factory_wait"
+                    and step.effect == "crafting_idle" and not step.costs
+                    and step.parameters is None)
+        return all(ledger.carried.get(item, 0) >= count for item, count in needed.items())
+
     def _step_allowed(self, step, snapshot):
         if self._execution_barrier(snapshot) or not routes.permits(step.action, step.parameters or {}, snapshot):
             return False
@@ -426,10 +440,8 @@ class SolidRouteMixin:
             for owner, held in self.memory.reservations.items():
                 if owner != active:
                     reserved.update(held)
-            job = getattr(self, "_job", lambda: None)()
-            ledger = SupplyLedger.capture(snapshot, self.catalog, reserved=dict(reserved), job=job)
-            needed = (routes.remaining(routes.routes(snapshot)[own]) if own else step.costs or {})
-            if any(ledger.carried.get(item, 0) < count for item, count in needed.items()):
+            needed = routes.remaining(routes.routes(snapshot)[own]) if own else step.costs or {}
+            if not self._route_supply_allows(step, snapshot, reserved, needed):
                 return False
         except (ValueError, KeyError, TypeError, AttributeError):
             return False

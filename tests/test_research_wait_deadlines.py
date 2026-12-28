@@ -15,8 +15,8 @@ def deadline_case(monkeypatch):
     state, data = scenario(available=12, energy=80)
     data.technologies['study']['ingredients'].append({'name': 'green', 'amount': 1})
     state.factory['entities']['utility:lab']['input']['green'] = 18
-    monkeypatch.setattr('jev_factorio.planning.scheduling.replenishment_ticks',
-                        lambda snapshot, catalog, item, amount: 300)
+    monkeypatch.setattr('jev_factorio.planning.scheduling._refill_ticks',
+                        lambda snapshot, catalog, item, amount, ledger: 300)
     return state, data
 
 

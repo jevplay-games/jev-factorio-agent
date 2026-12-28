@@ -139,3 +139,81 @@ def test_missing_catalog_or_snapshot_preserves_shape_without_scheduling(monkeypa
     supply = loop._record_extras()['research_supply']
     assert supply['schedule'] == []
     assert supply['lookahead'] == {'reason': 'no_catalog'}
+
+
+def test_conflicting_aliases_preserve_history_and_report_unavailable_supply():
+    from jev_factorio.planning.demand import SupplyAliasConflict
+
+    state, catalog = scenario(available=0)
+    loop = make_loop(state, catalog)
+    loop.memory.pending = {'dispatch': 'awaiting receipt'}
+    loop.memory.active_plan = {'id': 'tracked'}
+    loop._observe_snapshot()
+    pending_history = deepcopy(loop._supply_history.pending)
+    assert 'red' in pending_history
+    original = state.factory['entities']['recipe:iron-plate']
+    alias = deepcopy(original)
+    alias['output'] = {'iron-plate': 4}
+    state.factory['entities']['alias:iron-plate'] = alias
+    state.tick += 1
+
+    observed = loop._observe_snapshot()
+    assert loop._supply_history.pending == pending_history
+    assert loop.memory.pending == {'dispatch': 'awaiting receipt'}
+    assert loop.memory.active_plan == {'id': 'tracked'}
+    record = loop._record(observed, 'factory_wait', 'waiting')
+    assert record['campaign_progress']['starved_science'] is None
+    assert record['campaign_progress']['supply_unavailable_reason'] == SupplyAliasConflict.reason
+    assert record['research_supply']['schedule'] is None
+    assert record['research_supply']['lookahead'] == {
+        'eligible': False, 'reason': SupplyAliasConflict.reason, 'supplies': None}
+
+    del state.factory['entities']['alias:iron-plate']
+    state.tick += 1
+    loop._observe_snapshot()
+    assert loop._supply_history.pending == pending_history
+    record = loop._record(state, 'observe', 'ok')
+    assert record['campaign_progress']['starved_science'] == ['red']
+    assert record['campaign_progress']['supply_unavailable_reason'] is None
+    assert record['research_supply']['schedule'][0]['item'] == 'red'
+
+
+@pytest.mark.parametrize('available, alias_available', [(100, 0), (0, 100)])
+def test_conflicting_lab_inputs_block_coverage_in_either_role(available, alias_available):
+    from jev_factorio.planning.demand import SupplyAliasConflict
+
+    state, catalog = scenario(available=available)
+    entities = state.factory['entities']
+    entities['alias:lab'] = dict(entities['utility:lab'], input={'red': alias_available})
+    loop = make_loop(state, catalog)
+    observed = loop._observe_snapshot()
+    record = loop._record(observed, 'observe', 'ok')
+
+    assert record['research_supply']['lookahead'] == {
+        'eligible': False, 'reason': SupplyAliasConflict.reason, 'supplies': None}
+    assert record['research_supply']['schedule'] is None
+    assert record['campaign_progress']['starved_science'] is None
+    assert record['campaign_progress']['supply_unavailable_reason'] == SupplyAliasConflict.reason
+
+
+@pytest.mark.parametrize('available', [100, 0])
+def test_invalid_supply_preserves_history_and_disables_lookahead(available):
+    state, catalog = scenario(available=0)
+    loop = make_loop(state, catalog)
+    loop._observe_snapshot()
+    pending = deepcopy(loop._supply_history.pending)
+    assert 'red' in pending
+    entities = state.factory['entities']
+    entities['utility:lab']['input']['red'] = available
+    entities['recipe:iron-plate']['output'] = {'iron-plate': 2**53 + 1}
+    state.tick += 1
+    observed = loop._observe_snapshot()
+    assert loop._supply_history.pending == pending
+    record = loop._record(observed, 'observe', 'ok')
+    assert record['research_supply']['schedule'] is None
+    assert record['research_supply']['lookahead'] == {
+        'eligible': False, 'reason': 'Invalid supply evidence', 'supplies': None}
+    assert record['campaign_progress']['starved_science'] is None
+    assert record['campaign_progress']['supply_unavailable_reason'] == 'Invalid supply evidence'
+    with pytest.raises(ValueError, match='Invalid supply evidence'):
+        scheduling.research_schedule(state, catalog)

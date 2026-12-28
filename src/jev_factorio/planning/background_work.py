@@ -9,7 +9,7 @@ from ..craft_jobs import CraftJob
 from ..skills import Plan, Step
 from ..factory_contract import connected
 from .ready_work import ReadyWorkPlanner
-from .demand import SupplyLedger
+from .demand import SupplyAliasConflict, SupplyLedger
 from .scheduling import research_schedule, future_research_demands, future_research_plan
 
 RESEARCH_PREFETCH_BINDING = "background_research_prefetch"
@@ -34,7 +34,10 @@ def independent_candidates(goal, snapshot, catalog, job: CraftJob | None = None,
         view.factory["crafting_queue"] = 0  # Permit planning, never dispatch permission.
         for item, amount in job.outputs.items():
             view.inventory[item] = max(view.inventory.get(item, 0), job.baseline[item] + amount)
-    ledger = SupplyLedger.capture(snapshot, catalog, job=job)
+    try:
+        ledger = SupplyLedger.capture(snapshot, catalog, job=job)
+    except SupplyAliasConflict:
+        return []  # Keep the tracked job and wait for a consistent observation.
     # Only these built-in constructors are known to forward the private keyword.
     # Unknown/custom constructors retain their original calling convention.
     from .output_buffers import OutputBufferPlanner

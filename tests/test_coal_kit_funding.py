@@ -560,3 +560,42 @@ def test_inherited_build_budget_releases_funding_only_after_pending_reconciliati
     assert len(backend.calls) == 1
     _, plans = offers(loop)
     assert not any(funding.MARKER in (p.materials or {}) for p in plans)
+
+
+def test_unrelated_alias_conflict_does_not_block_paid_receipt(tmp_path):
+    backend = Backend()
+    backend.lose_kit_ack = True
+    loop = controller(backend, tmp_path)
+    assert not loop.step()['verified']
+    attempt = loop.memory.attempt['id']
+    backend.lose_kit_ack = False
+    for count in (1, 2):
+        backend.state.factory['entities'][f'other:{count}'] = {
+            'name': 'wooden-chest', 'unit_number': 90001, 'output': {'iron-plate': count}}
+    resumed = controller(backend, tmp_path, resume=True)
+    assert resumed.step()['verified']
+    assert resumed.memory.pending is None
+    assert resumed.memory.attempt_outcomes[-1]['id'] == attempt
+    assert resumed.memory.coal_funding['held']['electric-mining-drill'] == 2
+    assert len(backend.calls) == 1
+
+    backend.state.inventory['electric-mining-drill'] -= 1
+    resumed._observe()
+    assert resumed.memory.status == 'uncertain'
+
+
+def test_held_stock_excludes_reservations_payload_and_job_during_conflict(monkeypatch):
+    from types import SimpleNamespace
+    from jev_factorio import launch_readiness
+    from jev_factorio.planning.demand import SupplyAliasConflict, SupplyLedger
+
+    backend = Backend()
+    state = backend.state
+    state.inventory = {'wooden-chest': 3, 'inserter': 2, 'electric-mining-drill': 2}
+    monkeypatch.setattr(launch_readiness, 'reserved', lambda snapshot: {'inserter': 1})
+    job = SimpleNamespace(outputs={'electric-mining-drill': 1}, baseline={'electric-mining-drill': 2})
+    state.factory['entities']['alias'] = dict(state.factory['entities']['kit:storage'], output={})
+    assert funding.held_stock(state, backend.data, state.inventory, {'wooden-chest': 2}, job) == {
+        'wooden-chest': 1, 'inserter': 1}
+    with pytest.raises(SupplyAliasConflict):
+        SupplyLedger.capture(state, backend.data)
