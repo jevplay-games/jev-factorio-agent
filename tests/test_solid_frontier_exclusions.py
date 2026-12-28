@@ -1282,7 +1282,8 @@ def test_coal_release_evicts_receipt_before_bill_deferral(tmp_path, reason):
 
 @pytest.mark.parametrize('early', [True, False])
 @pytest.mark.parametrize('dispatch', [True, False])
-def test_expired_coal_kit_budget_at_selection(tmp_path, early, dispatch):
+@pytest.mark.parametrize('cause', ['deadline', 'catalog'])
+def test_released_coal_kit_budget_at_selection(tmp_path, early, dispatch, cause):
     from test_coal_kit_funding import Backend, controller
     from test_coal_funding_ownership_composition import advance_past_deadline
     from jev_factorio.operational_safety import StoragePressure
@@ -1301,7 +1302,10 @@ def test_expired_coal_kit_budget_at_selection(tmp_path, early, dispatch):
 
     def before_observe():
         if early or loop.memory.active_plan:
-            advance_past_deadline(backend, initial['coal_funding'])
+            if cause == 'deadline':
+                advance_past_deadline(backend, initial['coal_funding'])
+            else:
+                loop.catalog = replace(loop.catalog, version='2.0.99')
 
     def execute(action, parameters):
         if not dispatch:
@@ -1363,7 +1367,8 @@ def test_pending_coal_kit_defers_expiry_until_reconciled(tmp_path):
     assert 'solid_funding_coal_transition_unproven' in funding_history_issues(initial, rows, final)
 
 
-def test_selected_coal_kit_expires_before_dispatch(tmp_path):
+@pytest.mark.parametrize('cause', ['deadline', 'catalog'])
+def test_selected_coal_kit_released_before_dispatch(tmp_path, cause):
     from test_coal_kit_funding import Backend, controller
     from test_coal_funding_ownership_composition import advance_past_deadline
 
@@ -1374,7 +1379,10 @@ def test_selected_coal_kit_expires_before_dispatch(tmp_path):
 
     def expire_on_next_observation():
         if loop.memory.coal_funding:
-            advance_past_deadline(backend, loop.memory.coal_funding)
+            if cause == 'deadline':
+                advance_past_deadline(backend, loop.memory.coal_funding)
+            else:
+                loop.catalog = replace(loop.catalog, version='2.0.99')
 
     backend.before_observe = expire_on_next_observation
     row = loop.step()
@@ -1385,3 +1393,104 @@ def test_selected_coal_kit_expires_before_dispatch(tmp_path):
     assert not funding_history_issues(initial, [row], final)
     row['failure_budgets'][key] = final['failures'][key] = 2
     assert 'solid_funding_coal_transition_unproven' in funding_history_issues(initial, [row], final)
+
+
+def test_bill_deferral_requires_unmet_inventory_demand(tmp_path):
+    initial, record, final, _, _ = _capture_deferral(tmp_path, 'commit')
+    for label in ('state', 'after_state'):
+        record[label]['inventory']['lab'] = 1
+    assert funding_history_issues(initial, [record], final) == ['solid_funding_ordinary_frontier_unproven']
+
+
+def test_bill_deferral_requires_unmet_demand_across_whole_horizon(bill_deferral):
+    record, plan = bill_deferral
+    shared = record['planning_diagnostics']['candidate_evidence'][plan['id']]['shared_bill_craft']
+    shared['bounded_workload_demands'] = {'lab': 1, 'science': 2}
+    record['state']['factory'].update(research='study', research_progress=0.5)
+    stock = record['state']['inventory']
+    stock.update(lab=1, science=1)
+    assert _ordinary_frontier_matches(record, plan, {}, {}, {}, None)
+    stock['science'] = 2
+    assert not _ordinary_frontier_matches(record, plan, {}, {}, {}, None)
+    stock['science'] = 1
+    record['state']['factory']['entities']['store'] = {'output': {'science': 1}}
+    assert not _ordinary_frontier_matches(record, plan, {}, {}, {}, None)
+
+
+@pytest.mark.parametrize('cause, reason', [
+    ('extract', 'kit_acquisition_failure_budget'),
+    ('craft', 'kit_acquisition_failure_budget'),
+    ('version', 'kit_catalog_changed'),
+    ('recipe', 'kit_catalog_changed'),
+    ('cycle', 'kit_catalog_unavailable'),
+    ('missing_ingredients', 'kit_catalog_unavailable'),
+    ('missing_products', 'kit_catalog_unavailable'),
+])
+def test_coal_bill_release_requires_observed_inputs(tmp_path, cause, reason):
+    from collections import Counter
+    import json
+    from jev_factorio.complete_capture import project_record
+    from jev_factorio.planning import coal_funding, solid_funding
+    from jev_factorio.research_log import Redactor
+    from test_coal_kit_funding import Backend, controller
+
+    backend = Backend('craft' if cause == 'craft' else 'output')
+    loop = controller(backend, tmp_path, solid_science_policy=True)
+    snapshot = loop._observe()
+    kit = next(p for p in loop._compile_candidates(snapshot)[0] if p.id.startswith('coal-kit:'))
+    loop._commit_solid(kit, snapshot)
+    original = coal_funding.bill_catalog_inputs(loop.memory.coal_funding['kit'], loop.catalog)
+    drill = loop.catalog.recipes['electric-mining-drill']
+    if cause == 'extract':
+        loop.memory.failures['factory:factory_extract:kit:storage'] = 2
+    elif cause == 'craft':
+        # The exhausted craft is later in the bill. Its budget includes the kit failure.
+        assert kit.steps[0].item != 'electric-mining-drill'
+        loop.memory.failures.update({kit.id: 1, 'factory:factory_craft:electric-mining-drill': 1})
+    elif cause == 'version':
+        loop.catalog = replace(loop.catalog, version='2.0.99')
+    elif cause == 'recipe':
+        drill['energy'] *= 2
+    elif cause.startswith('missing_'):
+        del drill[cause.removeprefix('missing_')]
+    else:
+        drill['ingredients'][0]['name'] = 'electric-mining-drill'
+    initial = asdict(loop.memory)
+    row = loop.step()
+    final = asdict(loop.memory)
+    assert row['decision'] is None and final['coal_funding'] is None
+    row = project_record(json.loads(json.dumps(row)), Redactor({}), Counter(), initial['solid_intents'])
+    assert final['failures'][kit.id] == 2
+    release = row['history'][-1]
+    assert release['kind'] == 'coal_kit_abandoned' and release['reason'] == reason
+    assert not funding_history_issues(initial, [row], final)
+    assert set(loop._model_history()[-1]) == {'kind', 'reason', 'tick', 'key'}
+
+    issue = 'solid_funding_coal_transition_unproven'
+    for wrong in {'kit_acquisition_failure_budget', 'kit_catalog_changed', 'kit_catalog_unavailable'} - {reason}:
+        release['reason'] = final['history'][-1]['reason'] = wrong
+        assert issue in funding_history_issues(initial, [row], final)
+    release['reason'] = final['history'][-1]['reason'] = reason
+    if cause in {'extract', 'craft'}:
+        # A post-selection count cannot prove exhaustion at observation time.
+        previous = deepcopy(initial)
+        previous['failures'].clear()
+        assert issue in funding_history_issues(previous, [row], final)
+    else:
+        # Even a matching hash cannot turn an unchanged catalog into a release.
+        unchanged, checkpoint = deepcopy(row), deepcopy(final)
+        inputs = unchanged['coal_kit_evidence']['release_inputs']
+        inputs['catalog'] = original
+        for history in (unchanged['history'], checkpoint['history']):
+            history[-1]['inputs_sha256'] = solid_funding.digest(inputs)
+        assert issue in funding_history_issues(initial, [unchanged], checkpoint)
+    if cause == 'extract':
+        stale = deepcopy(row)
+        for label in ('state', 'after_state'):
+            stale[label]['factory']['entities']['kit:storage']['output'].clear()
+        assert issue in funding_history_issues(initial, [stale], final)
+    proof = row['coal_kit_evidence'].pop('release_inputs')
+    assert issue in funding_history_issues(initial, [row], final)
+    proof['catalog']['version'] = '2.0.98'
+    row['coal_kit_evidence']['release_inputs'] = proof
+    assert issue in funding_history_issues(initial, [row], final)

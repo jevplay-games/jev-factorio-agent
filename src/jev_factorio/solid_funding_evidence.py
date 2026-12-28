@@ -365,8 +365,17 @@ def _bill_deferral_matches(record, selected):
     shared = row.get('shared_bill_craft')
     start = row.get('craft_start_evidence')
     demands = shared.get('bounded_workload_demands') if isinstance(shared, dict) else None
-    return (isinstance(shared, dict) and isinstance(start, dict)
-            and _bounded_demands_match(demands, local, factory)
+    if not _bounded_demands_match(demands, local, factory):
+        return False
+    # The scheduler expands only the shortfall against forecast stock. Even
+    # without recipes, unreserved inventory and collectible outputs are known.
+    from .planning.demand import SupplyLedger
+    try:
+        stock = SupplyLedger.capture(snapshot, SimpleNamespace(recipes={})).forecast_stock()
+    except (ValueError, TypeError, KeyError, AttributeError, ArithmeticError):
+        return False
+    return (isinstance(start, dict)
+            and any(stock.get(item, 0) < amount for item, amount in demands.items())
             and shared.get('basis') == 'current_catalog_shared_material_bill_and_native_recipe'
             and shared.get('forecast_is_not_paid_stock_or_completed_output') is True
             and shared.get('background_overlap_requires_native_admission') is True
@@ -1270,7 +1279,31 @@ def _goal_clears(target, previous, active, record, fresh, pending):
     return goals, current, clear_before, clear_after
 
 
-def _coal_observation(state, observation, budgets, active_id, pending, reservations, job):
+def _coal_bill_release(state, snapshot, budgets, reserved, job, inputs):
+    from .planning.catalog import Catalog
+
+    data = inputs['catalog']
+    if (not isinstance(data, dict) or set(data) != {'recipes', 'technologies', 'version', 'hand_categories'}
+            or not isinstance(data['version'], str) or not data['version'].startswith('2.0.')
+            or not isinstance(data['hand_categories'], dict)
+            or not isinstance(data['recipes'], dict) or len(data['recipes']) > coal_funding.MAX_BILL_RECIPES
+            or not isinstance(data['technologies'], dict) or len(data['technologies']) > 10000
+            or any(not isinstance(name, str) or _budget(budgets, name) is None for name in budgets)):
+        raise ValueError('Invalid coal bill inputs')
+    # Replay even a failed expansion (e.g. a cycle). A missing proof or a
+    # decoding error is never itself evidence that the catalog was unavailable.
+    catalog = Catalog(**data, machines={})
+    if not _same(coal_funding.bill_catalog_inputs(state['kit'], catalog), data):
+        raise ValueError('Unrelated coal catalog entries')
+    reason = coal_funding.bill_release_reason(state, snapshot, catalog, reserved=reserved,
+                                             job=job, failures=budgets)
+    if reason is None:
+        raise ValueError('No coal bill release at this observation')
+    return dict(kind='coal_kit_abandoned', key=state['key'], reason=reason, tick=snapshot.tick,
+                inputs_sha256=solid_funding.digest(inputs))
+
+
+def _coal_observation(state, observation, budgets, active_id, pending, reservations, job, inputs=None):
     """Return the release proved by a native observation, before any plan failure."""
     from . import coal_supply
     from .craft_jobs import CraftJob
@@ -1288,11 +1321,11 @@ def _coal_observation(state, observation, budgets, active_id, pending, reservati
             raise ValueError('Coal handoff changed bundle')
         return dict(kind='coal_kit_paid_handoff', key=key, tick=snapshot.tick)
 
-    # Only carried stock contributes to holds. Recipe forecasts are unavailable
-    # in this log and cannot add inventory or prove a catalog-based release.
+    # Only carried stock contributes to holds. The replayed reservations
+    # already exclude the unpaid kit's own holds.
     reserved = _observed_reservations(snapshot, reservations, exclude=active_id if pending else None)
-    held = coal_funding.held_stock(snapshot, SimpleNamespace(recipes={}), state['kit'], reserved,
-                                   CraftJob.from_dict(job) if job else None)
+    job = CraftJob.from_dict(job) if job else None
+    held = coal_funding.held_stock(snapshot, SimpleNamespace(recipes={}), state['kit'], reserved, job)
     if any(held.get(item, 0) < count for item, count in state['held'].items()):
         raise ValueError('Coal kit lost held stock')
     state['held'] = held
@@ -1308,6 +1341,8 @@ def _coal_observation(state, observation, budgets, active_id, pending, reservati
         reason = 'kit_build_failure_budget'
     elif state['actions'] >= coal_funding.MAX_ACTIONS and active_id is None and held != state['kit']:
         reason = 'kit_action_budget'
+    elif inputs is not None:
+        return _coal_bill_release(state, snapshot, budgets, reserved, job, inputs)
     else:
         return None
     return dict(kind='coal_kit_abandoned', key=key, reason=reason, tick=snapshot.tick)
@@ -1324,6 +1359,13 @@ def _coal_transitions(state, record, fresh, budgets, active_id, pending, reserva
                  or definition.get('id', '').startswith('coal-kit:'))
     events = [event for event in fresh if isinstance(event.get('kind'), str)
               and event['kind'].startswith('coal_kit_')]
+    inputs = record.get('coal_kit_evidence', {}).get('release_inputs')
+    if inputs is not None:
+        if (not isinstance(inputs, dict) or inputs.get('stage') not in {'observe', 'pre_dispatch_observe'}
+                or set(inputs) != ({'stage', 'catalog'} if inputs['stage'] == 'observe'
+                                   else {'stage', 'catalog', 'observation'})
+                or pending is not None or not any(e.get('kind') == 'coal_kit_abandoned' for e in events)):
+            raise ValueError('Unexpected coal release evidence')
     if state is None and not events and not acquiring:
         return None, False, budgets, None
     if record.get('coal_supply_fault') or record.get('solid_route_fault'):
@@ -1339,9 +1381,11 @@ def _coal_transitions(state, record, fresh, budgets, active_id, pending, reserva
     expected = []
     first = None
     selection_budgets = budgets
+    predispatch = inputs is not None and inputs['stage'] == 'pre_dispatch_observe'
     if state is not None:
         first = _coal_observation(state, record['state'], budgets, active_id,
-                                  (pending or {}).get('action'), reservations, job)
+                                  (pending or {}).get('action'), reservations, job,
+                                  None if predispatch else inputs)
         if first is not None:
             if first['kind'] == 'coal_kit_paid_handoff':
                 state = None
@@ -1382,8 +1426,26 @@ def _coal_transitions(state, record, fresh, budgets, active_id, pending, reserva
         action = (pending or {}).get('action') or record.get('action')
         now = record['after_state']['tick']
         attempts = (_current_dispatch_attempts(record, record['state']['tick'], now, seen)
-                    if pending is None and now >= state['deadline_tick'] else [])
-        if (attempts and attempts[0]['plan_id'] == active_id
+                    if pending is None and (predispatch or now >= state['deadline_tick']) else [])
+        if predispatch:
+            observation = inputs['observation']
+            supply = observation['factory']['coal_supply']
+            before = record['state']
+            if (active_id is None or observation['session_id'] != before['session_id']
+                    or any(not _same(supply[k], before['factory']['coal_supply'][k])
+                           for k in ('actor_index', 'surface_index', 'force_index', 'targets'))
+                    or not _tick(observation['tick']) or not before['tick'] <= observation['tick'] <= now):
+                raise ValueError('Coal pre-dispatch observation changed ownership')
+            if attempts:
+                if (attempts[0]['plan_id'] != active_id or attempts[0]['started_tick'] != observation['tick']
+                        or active_id == key):
+                    raise ValueError('Coal release does not match dispatch')
+            elif (action not in {'observe', 'verify'} or not _same(
+                    observation, coal_funding.bill_observation(GameSnapshot(**record['after_state'])))):
+                raise ValueError('Missing coal pre-dispatch observation')
+            later = _coal_observation(state, observation, selection_budgets, active_id,
+                                      None, reservations, job, inputs)
+        elif (attempts and attempts[0]['plan_id'] == active_id
                 and attempts[0]['started_tick'] >= state['deadline_tick']):
             # The attempt anchors the pre-dispatch observation even when the
             # post-action record has advanced beyond the deadline.
@@ -1408,6 +1470,8 @@ def _coal_transitions(state, record, fresh, budgets, active_id, pending, reserva
         raise ValueError('Unowned coal failure')
     expected.extend(failures)
     observed = [e for e in fresh if e in events or e in commits or e in failures]
+    if inputs is not None and not any('inputs_sha256' in event for event in expected):
+        raise ValueError('Unused coal release inputs')
     if not _same(observed, expected) or _budget(record['failure_budgets'], key) != count + len(failures):
         raise ValueError('Coal events or failure budget disagree with observations')
     return state, locked, selection_budgets, first

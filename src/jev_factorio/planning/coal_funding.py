@@ -28,6 +28,7 @@ from .service_policy import position
 MARKER = 'coal_kit'
 MAX_ACTIONS = funding.MAX_ACTIONS
 MAX_TICKS = funding.MAX_TICKS
+MAX_BILL_RECIPES = 512
 STATE_FIELDS = {'schema', 'key', 'bundle', 'kit', 'held', 'catalog_sha256',
                 'started_tick', 'deadline_tick', 'actions'}
 MARKER_FIELDS = {'schema', 'key', 'bundle_sha256', 'catalog_sha256', 'observed_tick'}
@@ -210,6 +211,77 @@ def spendable_reservations(reserved: dict | None, state: dict | None) -> dict:
     if any(value < 0 for value in result.values()):
         raise ValueError('Coal funding holds missing from reservation accounting')
     return {key: value for key, value in result.items() if value}
+
+
+def bill_release_reason(state: dict, snapshot: GameSnapshot, catalog: Catalog, *,
+                        reserved: dict, job, failures: dict) -> str | None:
+    """Recheck the bound catalog before pricing any remaining acquisition."""
+    try:
+        if funding.bill_catalog_digest(state['kit'], snapshot, catalog) != state['catalog_sha256']:
+            return 'kit_catalog_changed'
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return 'kit_catalog_unavailable'
+    try:
+        funding._acquire_bill(state['kit'], state['key'], snapshot, catalog,
+                              reserved=reserved, job=job, failures=failures,
+                              budget_check=failure_count, protect_final_stock=True)
+    except funding.KitBudgetExhausted:
+        return 'kit_acquisition_failure_budget'
+    except (ValueError, KeyError, TypeError, AttributeError):
+        pass  # Temporary stock/queue visibility is not budget exhaustion.
+    return None
+
+
+def bill_observation(snapshot: GameSnapshot) -> dict:
+    """Keep just the ownership, stock and action gates used at fresh dispatch."""
+    state = snapshot.for_jev()
+    fields = ('session_id', 'tick', 'world_kind', 'game_version', 'player_position',
+              'inventory', 'researched', 'victory')
+    factory = ('entities', 'coal_supply', 'solid_routes', 'successors', 'mining_outposts',
+               'output_buffers', 'input_routes', 'production_sites', 'player_connected',
+               'player_bound', 'crafting_queue', 'craft_jobs_protocol', 'craft_job_actor',
+               'launch_readiness', 'bootstrap_output_pending', 'inventory_insertable')
+    return {**{k: state[k] for k in fields},
+            'factory': {k: state['factory'][k] for k in factory if k in state['factory']}}
+
+
+def bill_catalog_inputs(kit: dict, catalog: Catalog) -> dict:
+    """Retain all producer choices and unlocks reachable from this kit.
+
+    Following only selected batches would lose ambiguous or cyclic recipes
+    precisely when material expansion fails.
+    """
+    producers, ingredients = {}, {}
+    recipes = {}
+    for name, recipe in catalog.recipes.items():
+        try:
+            ingredients[name] = [item['name'] for item in recipe['ingredients']]
+            for product in recipe['products']:
+                producers.setdefault(product['name'], set()).add(name)
+        except (KeyError, TypeError):
+            # The native catalog indexes every recipe before expansion. Keep
+            # the broken row itself if it cannot be indexed by product.
+            recipes[name] = recipe
+    pending = set(kit)
+    while pending:
+        for name in producers.get(pending.pop(), ()):
+            if name not in recipes:
+                recipes[name] = catalog.recipes[name]
+                pending.update(ingredients[name])
+    if len(recipes) > MAX_BILL_RECIPES:
+        raise ValueError('Coal bill recipe evidence exceeds bound')
+    technologies = {}
+    for name, tech in catalog.technologies.items():
+        try:
+            effects = [effect for effect in tech['effects']
+                       if effect.get('type') == 'unlock-recipe' and effect.get('recipe') in recipes]
+        except (KeyError, TypeError, AttributeError):
+            technologies[name] = {'effects': tech['effects']} if isinstance(tech, dict) and 'effects' in tech else {}
+        else:
+            if effects:
+                technologies[name] = {'effects': effects}
+    return deepcopy({'version': catalog.version, 'hand_categories': catalog.hand_categories,
+                     'recipes': recipes, 'technologies': technologies})
 
 
 def candidate(snapshot: GameSnapshot, catalog: Catalog, *, reserved=None, job=None,
