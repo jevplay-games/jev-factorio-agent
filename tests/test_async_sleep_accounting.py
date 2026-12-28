@@ -226,23 +226,59 @@ def test_oversized_tick_uses_deadline_clipped_wait(controlled, monkeypatch, prof
         check_gap(final(loop), 1, 0, 1_000_000_000)
 
 
-def test_unprofiled_oversized_wait_is_not_rejected(controlled, monkeypatch):
+@pytest.mark.parametrize('profile, scheduling_mode', [
+    (True, 'serial'), (False, 'serial'), (False, 'ready-work'),
+])
+def test_oversized_tick_remains_cancellable(monkeypatch, profile, scheduling_mode):
     loop = Controller()
-    loop.profile_latency = False
+    loop.profile_latency = profile
+    loop.factory_scheduling = scheduling_mode
     loop.tick_seconds = 10_000_000_000
-    monkeypatch.setattr(scheduling, 'poll_delay', lambda loop: loop.tick_seconds)
-    asyncio.run(loop.run_async(steps=1))
-    assert controlled == [10_000_000_000]
-    assert not hasattr(loop, '_timing_pending')
+    slices = []
+    caught = []
+
+    async def sleep(delay):
+        slices.append(delay)
+        asyncio.current_task().cancel('interrupted')
+        try:
+            await asyncio.sleep(0)
+        except asyncio.CancelledError as exc:
+            caught.append(exc)
+            raise
+
+    monkeypatch.setattr(loop_module, 'asyncio', SimpleNamespace(sleep=sleep))
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(run_with_cancellation_check(loop, 1, caught))
+    assert slices == [60.0]
+    assert loop.previous == [None]
+    assert getattr(loop, '_timing_pending', None) is None
+    capture = SetupTiming(None)
+    capture.capture_final_iteration(loop)
+    assert capture.final_iteration is None
 
 
-def test_oversized_dynamic_delay_rejected_before_sleep(controlled):
+@pytest.mark.parametrize('delay', [10_000_000_000, sys.float_info.max])
+def test_oversized_recovery_wait_omits_only_affected_iteration(controlled, delay):
     loop = Controller()
-    loop.persistent_recovery_wait_seconds = lambda: 10_000_000_000
-    with pytest.raises(ValueError, match='signed 64-bit nanoseconds'):
-        asyncio.run(loop.run_async(steps=1))
-    assert not controlled
-    check_gap(final(loop), 0, 0, 0)
+    waits = iter([delay, 0])
+    loop.persistent_recovery_wait_seconds = lambda: next(waits)
+    asyncio.run(loop.run_async(steps=2))
+    assert controlled == [delay, 3]
+    assert loop.previous == [None, None]
+    check_gap(final(loop), 1, 0, 3_000_000_000)
+
+
+def test_accumulated_sleep_overflow_keeps_wait(controlled):
+    loop = Controller()
+
+    def after_step(loop, completed, record):
+        loop._timing_pending['requested_sleep_ns'] = 2**63 - 1
+        return True
+
+    asyncio.run(loop.run_async(steps=2, after_step=after_step))
+    assert controlled == [3, 3]
+    assert loop.previous == [None, None]
+    check_gap(final(loop), 1, 0, 3_000_000_000)
 
 
 def test_cancelled_sleep_at_largest_representable_float_delay(controlled, monkeypatch):
