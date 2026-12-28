@@ -304,7 +304,9 @@ def current(row, snapshot) -> bool:
     for name, unit in ((power["pole_role"], power["pole_unit"]), (power["witness_role"], power["witness_unit"])):
         actual = entities.get(name, {})
         if (not isinstance(actual, dict) or type(actual.get("unit_number")) is not int
-                or actual["unit_number"] != unit or actual.get("electric_network_id") != power["network_id"]
+                or actual["unit_number"] != unit
+                or not solid.integer(actual.get("electric_network_id"), 1)
+                or actual["electric_network_id"] != power["network_id"]
                 or any(other != name and isinstance(e, dict) and e.get("unit_number") == unit for other, e in entities.items())):
             return False
     witness = entities[power["witness_role"]]
