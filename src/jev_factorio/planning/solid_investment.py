@@ -31,32 +31,40 @@ RECIPES = PACKS | {"iron-gear-wheel", "inserter", "transport-belt",
 
 
 def finite(value: object) -> bool:
-    return type(value) in (int, float) and math.isfinite(value) and 0 <= value <= 2**53 - 1
+    return type(value) in (int, float) and 0 <= value <= 2**53 - 1 and math.isfinite(value)
 
 
 def requirements(snapshot, catalog, *, reserved=None, job=None) -> tuple[dict, str]:
     """A current research horizon, not inferred progress or an unbounded rocket BOM."""
-    tech = catalog.technologies.get(snapshot.factory.get("research", ""), {})
+    research = snapshot.factory.get("research")
+    if not isinstance(research, str) or not isinstance(catalog.technologies, dict):
+        return {}, "current_research_unknown_or_complete"
+    tech = catalog.technologies.get(research, {})
     progress = snapshot.factory.get("research_progress")
-    if (not tech or tech.get("trigger") or not finite(progress) or progress >= 1
+    if (not isinstance(tech, dict) or not tech or tech.get("trigger") or not finite(progress) or progress >= 1
             or not finite(tech.get("count")) or tech["count"] == 0
-            or snapshot.factory.get("research") in (snapshot.researched or [])):
+            or research in (snapshot.researched or [])):
         return {}, "current_research_unknown_or_complete"
     ingredients = tech.get("ingredients")
     if not isinstance(ingredients, list) or not 1 <= len(ingredients) <= 8:
         return {}, "unsupported_research_ingredients"
-    lab = snapshot.factory.get("entities", {}).get("utility:lab", {})
-    if (lab.get("name") != "lab" or not contract.integer(lab.get("unit_number"), 1)
+    entities = snapshot.factory.get("entities")
+    lab = entities.get("utility:lab") if isinstance(entities, dict) else None
+    if (not isinstance(lab, dict) or lab.get("name") != "lab" or not contract.integer(lab.get("unit_number"), 1)
             or not finite(lab.get("energy")) or lab["energy"] <= 0):
         return {}, "research_delivery_unavailable"
+    lab_input = lab.get("input", {})
+    if not isinstance(lab_input, dict):
+        return {}, "invalid_science_stock"
     roots = {}
     for ingredient in ingredients:
-        if (not isinstance(ingredient, dict) or ingredient.get("name") not in PACKS
+        if (not isinstance(ingredient, dict) or not isinstance(ingredient.get("name"), str)
+                or ingredient["name"] not in PACKS
                 or ingredient["name"] in roots or not finite(ingredient.get("amount"))
                 or ingredient["amount"] == 0):
             return {}, "unsupported_research_ingredients"
         name = ingredient["name"]
-        stock = lab.get("input", {}).get(name, 0)
+        stock = lab_input.get(name, 0)
         if not finite(stock):
             return {}, "invalid_science_stock"
         roots[name] = min(HORIZON_PACKS, max(0, math.ceil(
@@ -109,6 +117,7 @@ def service_cost(row, outcomes, now_tick: int) -> tuple[int, str, dict]:
         receipt = outcome["receipt"]
         prefix = receipt[:-len(suffix)] if receipt.endswith(suffix) else ""
         if (not prefix.isascii() or not prefix.isdigit() or len(prefix) > 16
+                or (len(prefix) > 1 and prefix[0] == "0")
                 or not 0 <= int(prefix) <= start or start < last_finish):
             continue
         if (outcome["origin"] != "new" or outcome["outcome"] != "verified"
@@ -289,7 +298,7 @@ def candidates(snapshot, catalog, goal, *, outcomes=(), reserved=None, job=None,
                     diagnostics["routes"][key] = {**value, "eligible": False,
                                                   "reason": "kit_observed_stock_or_recipe_unavailable"}
                     continue
-        except (ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
             diagnostics["routes"][key] = {"eligible": False, "reason": "reservation_or_supply_invalid"}
             continue
         plan = builders.get(key)

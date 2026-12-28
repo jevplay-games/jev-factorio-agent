@@ -17,8 +17,8 @@ import re
 import statistics
 
 from .observation import LABELS
-from .performance import (CALLS, CHECKPOINT_STATUSES, CHECKPOINT_TIMINGS,
-                          CHECKPOINT_IO_OPERATIONS)
+from .performance import (CHECKPOINT_STATUSES, CHECKPOINT_TIMINGS,
+                          CHECKPOINT_IO_OPERATIONS, _validate_call_table)
 from .iteration_timing import validate_timing, CLOCKS
 from .telemetry import STAGES, validate_phase
 
@@ -255,7 +255,9 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                         raise ValueError('Unsupported attribution schema')
                     else:
                         samples['observation_process_cpu'].append(nonnegative(profile['process_cpu_ns']))
-                        if profile.get('partition_complete') is True:
+                        if type(profile.get('partition_complete')) is not bool:
+                            raise ValueError('Invalid partition completeness')
+                        if profile['partition_complete']:
                             for key, total_key, label in (
                                     ('wall_partition_ns', 'total_ns', 'observation_exclusive_wall:'),
                                     ('process_cpu_partition_ns', 'process_cpu_ns', 'observation_exclusive_cpu:')):
@@ -266,8 +268,16 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                                     raise ValueError('Partition does not reconcile')
                                 for name, value in parts.items():
                                     samples[label + name].append(value)
+                            if ('unattributed_wall_ns' in profile
+                                    and nonnegative(profile['unattributed_wall_ns'])
+                                    != profile['wall_partition_ns']['unattributed']):
+                                raise ValueError('Wall residual does not match partition')
                             partitions_seen += 1
                         else:
+                            if any(profile.get(key) is not None for key in (
+                                    'wall_partition_ns', 'process_cpu_partition_ns',
+                                    'unattributed_wall_ns')):
+                                raise ValueError('Incomplete partition contains measurements')
                             incomplete += 1
                     for group in ('calls', 'subcalls'):
                         table = profile.get(group, {})
@@ -329,10 +339,16 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                 if metrics is not None:
                     if not isinstance(metrics, dict) or type(metrics.get('schema')) is not int or metrics['schema'] != 1:
                         raise ValueError('Unsupported performance schema')
+                    # Older checkpoint-only records may omit either call table.
+                    # Validate both supplied tables before collecting samples.
                     for group in ('calls', 'cpu_calls'):
                         table = metrics.get(group, {})
-                        if not isinstance(table, dict) or set(table) - CALLS:
-                            raise ValueError('Unknown performance label')
+                        _validate_call_table(table, cpu=group == 'cpu_calls')
+                        for entry in table.values():
+                            if entry['total_ns'] > entry['count'] * entry['max_ns']:
+                                raise ValueError('Impossible timed-call total')
+                    for group in ('calls', 'cpu_calls'):
+                        table = metrics.get(group, {})
                         for name, entry in table.items():
                             samples['per_record_' + group + ':' + name].append(nonnegative(entry['total_ns']))
                             counts['per_record_' + group + ':' + name + ':count'] += nonnegative(entry['count'])

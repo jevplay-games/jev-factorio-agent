@@ -85,11 +85,12 @@ class FactoryPlanner:
 
     def _recipe(self, item, path):
         recipe = self.catalog.recipe_for(item)
-        if not self.catalog.enabled(recipe, self.researched):
+        if not recipe["enabled"]:
             unlocks = self.catalog.unlocks(recipe["name"])
-            if not unlocks:
-                raise ValueError(f"No native technology unlocks {recipe['name']}")
-            return recipe, self._research(unlocks[0], path, required_recipe=recipe["name"])
+            if not (set(unlocks) & set(self.researched)):
+                if not unlocks:
+                    raise ValueError(f"No native technology unlocks {recipe['name']}")
+                return recipe, self._research(unlocks[0], path, required_recipe=recipe["name"])
         return recipe, None
 
     def _fair_resource_identity(self, item: str, target: int) -> str | None:

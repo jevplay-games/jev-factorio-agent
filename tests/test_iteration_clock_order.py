@@ -126,3 +126,37 @@ def test_sleep_regression_does_not_replace_exception(monkeypatch):
     previous = loop.step()
     assert previous['partition_complete'] and not previous['gap']['complete']
     assert previous['gap']['sleep_failed'] == 1
+
+@pytest.mark.parametrize('index', range(3))
+def test_iteration_and_sleep_regressions_stay_independently_unknown(monkeypatch, index):
+    clock = Clock()
+    monkeypatch.setattr(timing, 'Ledger', lambda: make_ledger(clock.functions()))
+
+    class Loop:
+        profile_latency = True
+
+        @timing.profiled_iteration
+        def step(self, regress=False):
+            if regress:
+                clock.set(index, 10)
+                with timing.span('observe'):
+                    clock.set(index, 20)
+                clock.set(index, 19)
+            return timing.previous_timing(self)
+
+    loop = Loop()
+    loop.step(regress=True)
+    clock.set(index, 30)
+    timing.loop_sleep(loop, 0, lambda: clock.set(index, 31))
+    first = loop.step()
+    timing.validate_timing(first)
+    assert not first['partition_complete']
+    clock.set(index, 32)
+    timing.loop_sleep(loop, 0, lambda: clock.set(index, 40))
+    clock.set(index, 39)
+    timing.loop_sleep(loop, 0, lambda: clock.set(index, 41))
+    report = loop.step()
+    timing.validate_timing(report)
+    assert report['partition_complete']
+    assert not report['gap']['complete']
+    assert report['gap']['sleep_calls'] == 2
