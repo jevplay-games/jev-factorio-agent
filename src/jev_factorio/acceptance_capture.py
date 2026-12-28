@@ -10,9 +10,10 @@ import os
 from pathlib import Path
 import re
 
-from .acceptance_io import MAX_JSON, MAX_LOG, canonical, hash_file, load_json, records, sha256, stable_read, write_new
+from .acceptance_io import MAX_JSON, MAX_LOG, MAX_RECORDS, canonical, hash_file, load_json, records, sha256, stable_read, write_new
 from .dev_preflight import checkpoint_read
 from .research_log import Redactor
+from .wait_record_codec import iter_stream
 
 SCHEMA = 'jev-factorio.acceptance-capture.v1'
 FILES = {'capture-manifest.json', 'trial.json', 'preflight.json', 'initial-checkpoint.json',
@@ -34,6 +35,13 @@ FACTORY_FIELDS = set('tick entities produced consumed researched research resear
 DENIED = {'password', 'api_key', 'authorization', 'headers', 'environment', 'endpoint', 'endpoints',
           'prompt', 'prompts', 'questions', 'answers', 'request', 'response', 'raw_request', 'raw_response',
           'provider_body', 'provider_response', 'provider_request', 'access_token', 'refresh_token', 'secret'}
+# Fields emitted by SolidRouteMixin and the coal controller's record extras.
+EXPERIMENTAL_RECORD_FIELDS = set('solid_routes solid_route_evidence solid_route_fault solid_science_policy '
+    'solid_investment_evidence solid_funding_schema solid_funding coal_supply coal_supply_evidence '
+    'coal_supply_fault coal_kit_policy coal_kit_evidence coal_economic_admission coal_admission_evidence'.split())
+EXPERIMENTAL_CONFIGURATION_FIELDS = set('solid_routes solid_science_policy coal_supply coal_kit_policy '
+                                        'coal_economic_admission'.split())
+EXPERIMENTAL_NATIVE_FIELDS = {'solid_routes', 'coal_supply'}
 TRIAL_KEYS = {'schema', 'experiment_id', 'trial_id', 'pair_id', 'arm', 'expected_commit', 'expected_policy',
               'expected_model', 'initial_save_sha256', 'initial_checkpoint_sha256', 'vm_uuid',
               'production_vm_uuid', 'goal', 'configuration', 'expected_source_sha256'}
@@ -63,18 +71,19 @@ def project_record(row: dict, redactor: Redactor, counts: Counter) -> dict:
     # Never strip their ownership/flow evidence and certify the remaining record
     # under the older trial schema. A future capture version must preserve and
     # validate the complete treatment, native identities and immutable intent.
-    unsupported = bool({'solid_routes', 'solid_route_evidence', 'solid_route_fault', 'solid_science_policy', 'solid_investment_evidence'} & row.keys())
+    unsupported = bool(EXPERIMENTAL_RECORD_FIELDS & row.keys())
     for label in ('acceptance_configuration', 'campaign_treatment'):
         configuration = row.get(label)
-        unsupported |= isinstance(configuration, dict) and 'solid_routes' in configuration
+        unsupported |= isinstance(configuration, dict) and bool(EXPERIMENTAL_CONFIGURATION_FIELDS & configuration.keys())
     for label in ('state', 'after_state'):
         observation = row.get(label)
         factory = observation.get('factory') if isinstance(observation, dict) else None
-        unsupported |= isinstance(factory, dict) and 'solid_routes' in factory
+        unsupported |= isinstance(factory, dict) and bool(EXPERIMENTAL_NATIVE_FIELDS & factory.keys())
     if unsupported:
         raise ValueError('Experimental solid-route evidence requires a qualified acceptance schema')
     result = {key: deepcopy(row[key]) for key in RECORD_FIELDS if key in row}
-    counts.update('top:' + k for k in row.keys() - RECORD_FIELDS - {'state', 'after_state', 'decision'})
+    counts.update('top:' + redactor.text(k)
+                  for k in sorted(row.keys() - RECORD_FIELDS - {'state', 'after_state', 'decision'}))
     for label in ('state', 'after_state'):
         state = row.get(label)
         if not isinstance(state, dict): raise ValueError('Missing before/after observation')
@@ -82,7 +91,7 @@ def project_record(row: dict, redactor: Redactor, counts: Counter) -> dict:
         factory = state.get('factory', {})
         if not isinstance(factory, dict): raise ValueError('Invalid factory observation')
         value['factory'] = {key: deepcopy(factory[key]) for key in FACTORY_FIELDS if key in factory}
-        counts.update('factory:' + k for k in factory.keys() - FACTORY_FIELDS)
+        counts.update('factory:' + redactor.text(k) for k in sorted(factory.keys() - FACTORY_FIELDS))
         result[label] = value
     decision = row.get('decision') or {}
     result['decision'] = {k: deepcopy(decision[k]) for k in ('plan_id', 'source') if k in decision}
@@ -126,19 +135,33 @@ def capture(*, gameplay: Path, initial_checkpoint: Path, final_checkpoint: Path,
             or preflight.get('production_vm_uuid') != trial['production_vm_uuid']):
         raise ValueError('Preflight is not bound to this trial boundary')
     raw = stable_read(gameplay, MAX_LOG)
-    rows = records(raw)
+    if not raw or not raw.endswith(b'\n'):
+        raise ValueError('Expected a bounded complete JSONL stream')
     redactor = Redactor(dict(os.environ if environ is None else environ))
     dropped = Counter()
-    projected = [project_record(row, redactor, dropped) for row in rows]
+    rows = iter_stream(io.BytesIO(raw), 'gameplay', max_line=MAX_JSON, max_records=MAX_RECORDS)
+    projected = io.BytesIO()
+    count = 0
+    while True:
+        try:
+            row = next(rows)
+        except StopIteration:
+            break
+        except ValueError as error:
+            raise ValueError('Invalid, oversized, or unreconstructable gameplay JSONL') from error
+        line = canonical(project_record(row, redactor, dropped))
+        if projected.tell() + len(line) > MAX_LOG:
+            raise ValueError('Projected gameplay exceeds capture budget')
+        projected.write(line)
+        count += 1
     # Checkpoints remain private evidence. Preserve their entire validated schema,
     # including history/ownership, while redacting recognizable secrets defensively.
     initial_safe, final_safe = redactor.clean(initial), redactor.clean(final)
-    payload = b''.join(canonical(row) for row in projected)
-    if len(payload) > MAX_LOG: raise ValueError('Projected gameplay exceeds capture budget')
+    payload = projected.getvalue()
     content = {'trial.json': canonical(redactor.clean(trial)), 'preflight.json': canonical(redactor.clean(preflight)),
         'initial-checkpoint.json': canonical(initial_safe), 'final-checkpoint.json': canonical(final_safe),
         'gameplay.jsonl.gz': gzip.compress(payload, mtime=0)}
-    manifest = {'schema': SCHEMA, 'records': len(projected),
+    manifest = {'schema': SCHEMA, 'records': count,
         'decompressed_bytes': len(payload), 'decompressed_sha256': sha256(payload),
         'source_gameplay_sha256': sha256(raw), 'source_initial_checkpoint_sha256': initial_hash,
         'source_final_checkpoint_sha256': final_hash, 'source_preflight_sha256': sha256(probe_raw),
@@ -157,8 +180,9 @@ def verify(directory: Path) -> dict:
     if directory.is_symlink(): raise ValueError('Capture directory cannot be a symlink')
     if {p.name for p in directory.iterdir()} != FILES | {'SHA256SUMS'}:
         raise ValueError('Unexpected or missing capture files')
+    checksum_bytes = stable_read(directory / 'SHA256SUMS')
     entries = {}
-    for line in stable_read(directory / 'SHA256SUMS').decode().splitlines():
+    for line in checksum_bytes.decode().splitlines():
         match = re.fullmatch(r'([0-9a-f]{64})  ([a-zA-Z0-9._-]+)', line)
         if not match or match[2] in entries: raise ValueError('Invalid checksum manifest')
         entries[match[2]] = match[1]
@@ -182,7 +206,9 @@ def verify(directory: Path) -> dict:
         raise ValueError('Capture record count mismatch')
     result = {name[:-5]: load_json(value) for name, value in content.items() if name.endswith('.json')}
     validate_trial(result['trial'])
-    result.update(rows=rows, bundle_sha256=sha256(stable_read(directory / 'SHA256SUMS')))
+    if stable_read(directory / 'SHA256SUMS') != checksum_bytes:
+        raise ValueError('Capture checksum file changed during verification')
+    result.update(rows=rows, bundle_sha256=sha256(checksum_bytes))
     return result
 
 

@@ -80,6 +80,20 @@ def test_duplicate_nested_endpoint_coordinate_rejected():
     assert observation == before
 
 
+@pytest.mark.parametrize('extra', ['1e9999', '[' * 127 + '0' + ']' * 127])
+def test_invalid_nested_json_preserves_pending_flag(extra):
+    row = deepcopy(snapshot().factory['bootstrap_output'])
+    row['native_pending'] = True
+    payload = json.dumps(sidecar(row, True))
+    # The sidecar and output objects already consume two nesting levels.
+    payload = payload.replace('"output": {', '"output": {"extra": ' + extra + ', ', 1)
+    observation = result(True)
+    before = deepcopy(observation)
+    with pytest.raises(ValueError):
+        decode(reply(payload), observation, {'modules': {MODULE: True}})
+    assert observation == before
+
+
 @pytest.mark.parametrize('outer,inner', [(True, False), (False, True)])
 def test_inconsistent_pending_rejected_without_mutating_result(outer, inner):
     row = deepcopy(snapshot().factory['bootstrap_output'])

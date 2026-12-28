@@ -34,14 +34,36 @@ def _binding(memory):
     return _hash(json.dumps(data, sort_keys=True, allow_nan=False).encode())
 
 
+def _exact(left, right):
+    """Compare retained JSON evidence without numeric type coercion."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return (left.keys() == right.keys()
+                and all(_exact(value, right[key]) for key, value in left.items()))
+    if isinstance(left, list):
+        return len(left) == len(right) and all(_exact(a, b) for a, b in zip(left, right))
+    return left == right
+
+
+def _counts(values):
+    return isinstance(values, dict) and all(type(n) is int and n >= 0 for n in values.values())
+
+
 def _identity(snapshot, session, actor, machine, inventory, receipts, job, *, exhausted=False):
     factory = snapshot["factory"]
     entity = factory["entities"]["recipe:iron-plate"]
+    _require(type(snapshot["tick"]) is int and snapshot["tick"] >= 0
+             and type(factory["crafting_queue"]) is int and factory["crafting_queue"] >= 0
+             and _counts(snapshot["inventory"]) and _counts(entity["input"])
+             and type(entity["products_finished"]) is int and entity["products_finished"] >= 0
+             and type(entity["unit_number"]) is int and entity["unit_number"] > 0,
+             "invalid count or machine identity")
     _require(snapshot["session_id"] == session and snapshot["world_kind"] == "fle",
              "session or backend differs")
     _require(factory["player_bound"] is True and factory["player_connected"] is True,
              "original player is not bound")
-    _require(factory["craft_job_actor"] == actor and actor["session_id"] == session
+    _require(_exact(factory["craft_job_actor"], actor) and actor["session_id"] == session
              and type(actor["unit_number"]) is int and actor["unit_number"] > 0,
              "actor differs")
     _require(all(entity[k] == machine[k] for k in
@@ -50,10 +72,10 @@ def _identity(snapshot, session, actor, machine, inventory, receipts, job, *, ex
              (exhausted and entity["recipe"] == "" and entity["input"] == {}
               and entity["crafting"] is False and entity["crafting_progress"] == 0),
              "machine recipe differs")
-    _require(snapshot["inventory"] == inventory and factory["receipts"] == receipts,
+    _require(_exact(snapshot["inventory"], inventory) and _exact(factory["receipts"], receipts),
              "inventory or receipts differ")
     _require(not snapshot["craft_queue"] and factory["crafting_queue"] == 0
-             and factory["craft_job"] == job and job.get("status") == "completed",
+             and _exact(factory["craft_job"], job) and job.get("status") == "completed",
              "craft work could alter inventory")
     _require(factory["input_routes"]["sources"] == {}, "automatic input route exists")
     return entity
@@ -89,7 +111,7 @@ def _historical(memory, run_dir):
                           ("step_index", memory.step_index), ("parameters", parameters),
                           ("factorio_tick", attempt["started_tick"]),
                           ("action", "factory_insert"), ("checkpointed", True)):
-        _require(action.get(key) == expected, "prepared action differs: " + key)
+        _require(_exact(action.get(key), expected), "prepared action differs: " + key)
     before_index = max(i for i in range(index) if events[i]["event_type"] == "observation")
     before_event = events[before_index]["payload"]
     _require(before_event["phase"] == "before_dispatch"
@@ -101,7 +123,7 @@ def _historical(memory, run_dir):
     _require(len(returned) == 1, "missing or duplicate action return")
     returned_index = returned[0]
     result = events[returned_index]["payload"]
-    _require(result["status"] == "error" and all(result.get(k) == action.get(k)
+    _require(result["status"] == "error" and all(_exact(result.get(k), action.get(k))
              for k in ("action_id", "attempt_id", "plan_id", "step_index", "parameters",
                        "session_id", "supervisor_provenance")), "action return differs")
     after_index = next(i for i in range(returned_index + 1, len(events))
@@ -124,14 +146,18 @@ def _historical(memory, run_dir):
                               cwd=root, check=True, capture_output=True, timeout=10).stdout
     _require(original == (root / lua_path).read_bytes(), "native transfer source changed")
     before, after = before_event["snapshot"], after_event["snapshot"]
-    _require(before["tick"] == attempt["started_tick"] < after["tick"], "invalid observation ticks")
+    _require(type(before["tick"]) is int and type(after["tick"]) is int
+             and type(attempt["started_tick"]) is int
+             and before["tick"] == attempt["started_tick"] < after["tick"], "invalid observation ticks")
     factory = before["factory"]
     machine = factory["entities"]["recipe:iron-plate"]
     actor, inventory, receipts = factory["craft_job_actor"], before["inventory"], factory["receipts"]
-    _require(machine["unit_number"] == attempt["expected_unit_number"]
+    _require(type(machine["unit_number"]) is int and machine["unit_number"] > 0
+             and type(attempt["expected_unit_number"]) is int
+             and machine["unit_number"] == attempt["expected_unit_number"]
              and machine["name"] == "stone-furnace" and machine["recipe"] == "iron-plate",
              "not the original iron furnace")
-    _require(parameters["receipt"] not in receipts and inventory["iron-ore"] >= 50,
+    _require(_counts(inventory) and parameters["receipt"] not in receipts and inventory["iron-ore"] >= 50,
              "receipt exists or reserved source is absent")
     job = factory["craft_job"]
     _identity(before, memory.session_id, actor, machine, inventory, receipts, job)
@@ -166,7 +192,7 @@ def check_recovery(memory, snapshot) -> dict | None:
         return None
     try:
         proof, before, after = _historical(memory, Path(reference["run_dir"]))
-        _require(proof == reference, "reference or checkpoint changed")
+        _require(_exact(proof, reference), "reference or checkpoint changed")
         current = asdict(snapshot)
         factory = before["factory"]
         machine = factory["entities"]["recipe:iron-plate"]

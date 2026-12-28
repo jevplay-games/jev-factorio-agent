@@ -60,12 +60,15 @@ def capture(native, receipt, row):
     for offset in range(1, count + 1, 64):
         page = _page(native, receipt, offset, min(64, count - offset + 1))
         if (not isinstance(page, dict) or page.get('id') != receipt
-                or page.get('valid') is not True or page.get('cell_count') != count
-                or page.get('offset') != offset or not isinstance(page.get('cells'), list)
+                or page.get('valid') is not True
+                or type(page.get('cell_count')) is not int or page['cell_count'] != count
+                or type(page.get('offset')) is not int or page['offset'] != offset
+                or not isinstance(page.get('cells'), list)
                 or len(page['cells']) != min(64, count - offset + 1)):
             raise ValueError("Connector detail page changed")
         for index, cell in enumerate(page['cells'], offset):
-            if not isinstance(cell, dict) or cell.get('index') != index:
+            if (not isinstance(cell, dict) or type(cell.get('index')) is not int
+                    or cell['index'] != index):
                 raise ValueError("Connector cell order changed")
             pos = cell.get('position')
             if (not isinstance(pos, dict) or set(pos) != {'x', 'y'}
@@ -76,10 +79,12 @@ def capture(native, receipt, row):
             if unit is not None:
                 _integer(unit, 1)
             is_paid = cell.get('paid') == 1 and type(cell.get('paid')) is int
-            is_external = cell.get('external') is True
+            if type(cell.get('external')) is not bool:
+                raise ValueError("Invalid connector cell external flag")
+            is_external = cell['external']
             if is_paid and is_external or is_paid and unit is None or is_external and unit is None:
                 raise ValueError("Connector cell ownership changed")
-            if cell.get('paid') not in {0, 1} or type(cell.get('paid')) is not int:
+            if type(cell.get('paid')) is not int or cell['paid'] not in {0, 1}:
                 raise ValueError("Invalid connector cell payment")
             cells.append({'index': index, 'position': dict(pos), 'unit_number': unit,
                           'paid': is_paid, 'external': is_external})
@@ -124,7 +129,8 @@ def validate_binding(binding, session):
         for index, cell in enumerate(row['cells'], 1):
             if (not isinstance(cell, dict) or set(cell) != {'index', 'position', 'unit_number',
                                                             'paid', 'external'}
-                    or cell['index'] != index or type(cell['paid']) is not bool
+                    or type(cell['index']) is not int or cell['index'] != index
+                    or type(cell['paid']) is not bool
                     or type(cell['external']) is not bool or cell['paid'] and cell['external']):
                 raise ValueError("Invalid connector checkpoint cell")
             pos = cell['position']

@@ -934,6 +934,8 @@ def cli() -> None:
             reevaluate_blocked_once=args.reevaluate_blocked_once,
             persist_recoverable_blocks=args.persist_recoverable_blocks,
             two_stage_decisions=args.two_stage_decisions,
+            async_decisions=args.async_decisions,
+            async_decision_timeout_seconds=async_decision_timeout,
             initialize_persistent_campaign=args.initialize_persistent_campaign,
             persistent_idle_observations=persistent_idle_observations,
             exact_checkpoint_sha256=args.exact_checkpoint_sha256,

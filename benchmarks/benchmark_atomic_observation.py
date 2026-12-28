@@ -6,6 +6,7 @@ import hashlib
 import json
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -15,6 +16,12 @@ from jev_factorio.backends.craft_jobs import CraftJobFactory
 from jev_factorio.latency_report import distribution
 
 ROOT = Path(__file__).resolve().parents[1]
+EXPECTED_OPERATIONS = {
+    'legacy_v1': {'calls': {'fair_state': 1, 'player_state': 1, 'campaign_snapshot': 1},
+                  'subcalls': {'entities': 1, 'output_inventory': 1, 'nearest': 2}},
+    'atomic_v2': {'calls': {'campaign_snapshot': 1}, 'subcalls': {}},
+}
+
 WIRE_ONLY_DIAGNOSTICS = ('observation_snapshot_schema', 'observation_query_bounds',
                          'observation_anchor_diagnostics')
 
@@ -43,7 +50,7 @@ def benchmark(samples: int = 100) -> dict:
     sys.modules['fle.env'] = env
     try:
         arms = {}
-        meanings = []
+        legacy_fingerprints = []
         for atomic in (False, True):
             payload = envelope()
             payload['factory']['craft_job_inventory'] = {'tick':10, 'items':{'coal':8}}
@@ -62,16 +69,31 @@ def benchmark(samples: int = 100) -> dict:
             legacy['schema'] = 1
             wire = 'JEV_SNAPSHOT|' + json.dumps(payload if atomic else legacy)
             live = json.dumps({'tick':10,'session_id':'atomic-fixture','position':[3,4]})
+            actual_calls, actual_helpers = Counter(), Counter()
             class Client:
                 def send_command(self, command):
-                    return wire if 'observation_snapshot' in command else live
+                    if 'observation_snapshot' in command:
+                        name = 'campaign_snapshot'
+                    elif 'fair.observe' in command:
+                        name = 'fair_state'
+                    elif 'position={agent.position' in command:
+                        name = 'player_state'
+                    else:
+                        name = 'other'
+                    actual_calls[name] += 1
+                    return wire if name == 'campaign_snapshot' else live
             class Tools:
-                def inspect_inventory(self, entity=None): return {'iron-ore':7} if entity else {'coal':8}
+                def inspect_inventory(self, entity=None):
+                    actual_helpers['output_inventory' if entity is not None else 'inventory'] += 1
+                    return {'iron-ore':7} if entity else {'coal':8}
                 def get_entities(self, names):
+                    actual_helpers['entities'] += 1
                     return [NS(name='burner-mining-drill',unit_number=51,
                         position=NS(x=0,y=0),drop_position=NS(x=2,y=0),fuel={'coal':3},status=NS(value='working')),
                         NS(name='wooden-chest',unit_number=52,position=NS(x=2,y=0))]
-                def nearest(self, name): return NS(**payload['anchors'][name]['position'])
+                def nearest(self, name):
+                    actual_helpers['nearest'] += 1
+                    return NS(**payload['anchors'][name]['position'])
             backend=FleBackend();backend.consolidated_observations=True
             backend._instance=NS(namespace=Tools(),rcon_client=Client())
             # Count the same fair-control transport path as production instead
@@ -87,24 +109,38 @@ def benchmark(samples: int = 100) -> dict:
             wrapper=CraftJobFactory.__new__(CraftJobFactory);wrapper.native=native
             backend._factory=wrapper
             wall,cpu,counts=[],[],[]
-            for _ in range(samples):
+            arm = 'atomic_v2' if atomic else 'legacy_v1'
+            for sample in range(samples):
+                actual_calls.clear()
+                actual_helpers.clear()
                 start, cstart=time.perf_counter_ns(),time.process_time_ns()
                 result=backend.observe()
                 cpu.append(time.process_time_ns()-cstart);wall.append(time.perf_counter_ns()-start)
                 profile=backend.last_observation_profile
-                counts.append({'rpc':sum(row['count'] for row in profile['calls'].values()),
-                    'helpers':sum(row['count'] for row in profile['subcalls'].values())})
-            meaning=result.for_jev()
+                measured = {key: {name: row['count'] for name, row in profile[key].items()}
+                            for key in ('calls', 'subcalls')}
+                actual = {'calls': dict(actual_calls), 'subcalls': dict(actual_helpers)}
+                if actual != EXPECTED_OPERATIONS[arm] or measured != actual:
+                    raise AssertionError(f'operation counts differ for {arm} sample {sample + 1}')
+                counts.append({'rpc':sum(actual_calls.values()),
+                    'helpers':sum(actual_helpers.values())})
+                meaning=result.for_jev()
+                # Canonical JSON distinguishes booleans from numbers; retain only
+                # a fixed-size digest per legacy sample, outside the timed call.
+                facts=json.dumps(game_facts(meaning), sort_keys=True, separators=(',', ':'),
+                                 allow_nan=False).encode('utf-8')
+                fingerprint=hashlib.sha256(facts).digest()
+                if not atomic:
+                    legacy_fingerprints.append(fingerprint)
+                elif fingerprint != legacy_fingerprints[sample]:
+                    raise AssertionError(f'fixture facts differ at sample {sample + 1}')
             anchor_diagnostics=copy.deepcopy(meaning['factory'].get('observation_anchor_diagnostics'))
-            meanings.append(game_facts(meaning))
-            assert all(count==counts[0] for count in counts)
-            arms['atomic_v2' if atomic else 'legacy_v1']={
+            arms[arm]={
                 'wall_ns':distribution(wall),'process_cpu_ns':distribution(cpu),
                 'logical_operations_per_observation':counts[0],
                 'wire_response_bytes':len(wire.encode()),
                 'anchor_diagnostics':anchor_diagnostics,
             }
-        assert meanings[0]==meanings[1], 'fixture facts differ'
         paths=['src/jev_factorio/backends/fle.py','src/jev_factorio/backends/observed_factory.py',
                'src/jev_factorio/backends/atomic_observation.py','src/jev_factorio/backends/craft_jobs.py',
                'src/jev_factorio/lua/observation_v2.lua','benchmarks/benchmark_atomic_observation.py']

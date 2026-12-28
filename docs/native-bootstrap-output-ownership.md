@@ -35,15 +35,16 @@ launcher verifies the full installer prepared/result evidence and pins this
 file through `JEV_NATIVE_BOOTSTRAP_OUTPUT_WITNESS` and
 `JEV_NATIVE_BOOTSTRAP_OUTPUT_WITNESS_SHA256`. The original native attachment
 receipt is retained. The source reads and checks this witness; it does not
-substitute that file for signature verification.
+substitute that file for signature verification. Both the pinned witness and the
+atomic sidecar reject duplicate JSON keys at any depth, nonfinite numbers and
+JSON nesting deeper than 128 containers before publishing an observation.
+A rejected sidecar leaves the input observation’s pending-work flag unchanged.
 
 The atomic observation appends a read sidecar in the same native command. It
 binds current full normal-quality output and separately typed iron-ore actor
 capacity to the same tick/session/actor/force/surface. Existing coal capacity
 evidence remains intact. Pickup quantities are bounded by current stock, current
 headroom, current planner deficit and the ordinary 200-item transfer bound.
-The sidecar and pinned witness reject duplicate JSON object members at every
-depth. A rejected sidecar does not update the input's pending-work flag.
 Native preflight shares the existing approach lookup RPC, then pickup uses the
 retained native transfer callback, ordinary reachability and real receipt.
 
