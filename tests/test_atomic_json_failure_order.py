@@ -95,16 +95,17 @@ def test_stream_failure_with_sharing_denial_retains_temporary(tmp_path, monkeypa
         os.fstat(descriptors[0])
 
 
-def test_replace_failure_survives_unlink(tmp_path, monkeypatch):
+def test_replace_failure_retains_unverifiable_temporary(tmp_path, monkeypatch):
     target = tmp_path / 'state.json'
     target.write_text('old')
-    primary, cleanup = OSError('replace'), OSError('unlink')
+    primary = OSError('replace')
     monkeypatch.setattr(safety.os, 'replace', lambda *args, **kwargs: (_ for _ in ()).throw(primary))
-    monkeypatch.setattr(safety.os, 'unlink', lambda *args: (_ for _ in ()).throw(cleanup))
     with pytest.raises(OSError) as raised:
         safety.atomic_json(target, {'new': True})
     assert raised.value is primary
     assert target.read_text() == 'old'
+    temporary, = tmp_path.glob('.safety-*')
+    assert safety.read_json(temporary) == {'new': True}
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='directory sync is POSIX only')
@@ -274,7 +275,6 @@ def test_identity_failure_closes_raw_descriptor(tmp_path, monkeypatch):
         fstat(descriptors[0])
 
 
-@pytest.mark.skipif(os.name != 'posix', reason='substitution requires unlinking an open file')
 def test_replace_failure_keeps_substituted_temporary(tmp_path, monkeypatch):
     target = tmp_path / 'state.json'
     target.write_text('old')
@@ -318,7 +318,6 @@ def test_parent_directory_close_failure_stops_before_write(tmp_path, monkeypatch
     assert list(target.parent.glob('.safety-*')) == []
 
 
-@pytest.mark.skipif(os.name != 'posix', reason='POSIX pins an unlinked open inode')
 def test_replace_failure_keeps_immediately_recreated_temporary(tmp_path, monkeypatch):
     target = tmp_path / 'state.json'
     target.write_text('old')
@@ -327,10 +326,8 @@ def test_replace_failure_keeps_immediately_recreated_temporary(tmp_path, monkeyp
 
     def substitute(source, destination):
         temporary.append(Path(source))
-        original_inode = os.stat(source).st_ino
         os.unlink(source)
         Path(source).write_text('evidence')
-        assert os.stat(source).st_ino != original_inode
         raise primary
 
     monkeypatch.setattr(safety.os, 'replace', substitute)
@@ -341,20 +338,35 @@ def test_replace_failure_keeps_immediately_recreated_temporary(tmp_path, monkeyp
     assert temporary[0].read_text() == 'evidence'
 
 
-def test_raw_close_failure_is_reported(tmp_path, monkeypatch):
+@pytest.mark.parametrize('existing', [False, True])
+def test_raw_close_failure_prevents_replace(tmp_path, monkeypatch, existing):
+    target = tmp_path / 'state.json'
+    if existing:
+        target.write_text('old')
     failure = OSError('raw close')
     close = os.close
+    closed = []
 
     def fail_file_close(fd):
-        is_file = stat.S_ISREG(os.fstat(fd).st_mode)
+        closed.append(fd)
         close(fd)
-        if is_file:
-            raise failure
+        raise failure
+
+    def unexpected_replace(*args):
+        pytest.fail('replacement attempted before successful close')
 
     monkeypatch.setattr(safety.os, 'close', fail_file_close)
+    monkeypatch.setattr(safety.os, 'replace', unexpected_replace)
     with pytest.raises(OSError) as raised:
-        safety.atomic_json(tmp_path / 'state.json', {'new': True})
+        safety.atomic_json(target, {'new': True})
     assert raised.value is failure
+    assert len(closed) == 1
+    if existing:
+        assert target.read_text() == 'old'
+    else:
+        assert not target.exists()
+    temporary, = tmp_path.glob('.safety-*')
+    assert safety.read_json(temporary) == {'new': True}
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='directory sync is POSIX only')
@@ -389,35 +401,4 @@ def test_directory_sync_with_one_descriptor_available(tmp_path, monkeypatch):
     monkeypatch.setattr(safety.os, 'close', record_close)
     safety.atomic_json(target, {'new': True})
     assert events == ['file close', 'directory open']
-    assert safety.read_json(target) == {'new': True}
-
-
-@pytest.mark.skipif(os.name != 'posix', reason='directory sync is POSIX only')
-@pytest.mark.parametrize('sync_fails', [False, True])
-def test_file_close_failure_still_syncs_directory(tmp_path, monkeypatch, sync_fails):
-    target = tmp_path / 'state.json'
-    close_error, sync_error = OSError('file close'), OSError('directory sync')
-    close, fsync = os.close, os.fsync
-    events = []
-
-    def fail_file_close(fd):
-        is_file = stat.S_ISREG(os.fstat(fd).st_mode)
-        close(fd)
-        if is_file:
-            events.append('file close')
-            raise close_error
-
-    def record_sync(fd):
-        if stat.S_ISDIR(os.fstat(fd).st_mode):
-            events.append('directory sync')
-            if sync_fails:
-                raise sync_error
-        fsync(fd)
-
-    monkeypatch.setattr(safety.os, 'close', fail_file_close)
-    monkeypatch.setattr(safety.os, 'fsync', record_sync)
-    with pytest.raises(OSError) as raised:
-        safety.atomic_json(target, {'new': True})
-    assert raised.value is close_error
-    assert events == ['file close', 'directory sync']
     assert safety.read_json(target) == {'new': True}

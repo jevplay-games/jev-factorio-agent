@@ -94,7 +94,6 @@ def atomic_json(path: Path, value: dict) -> None:
         payload = json.dumps(value, sort_keys=True, allow_nan=False).encode()
     fd, temporary = tempfile.mkstemp(prefix=".safety-", dir=path.parent)
     identity = None
-    failed = False
     try:
         info = os.fstat(fd)
         identity = (info.st_dev, info.st_ino)
@@ -104,48 +103,27 @@ def atomic_json(path: Path, value: dict) -> None:
                 stream.flush()
             with span("operational_file_sync"):
                 os.fsync(stream.fileno())
-        if os.name != "posix":
-            # Some platforms cannot replace an open file. Once closed, its
-            # identity no longer proves ownership of the temporary entry.
-            owned_fd, fd = fd, None
-            identity = None
-            os.close(owned_fd)
-        with span("operational_replace"):
-            os.replace(temporary, path)
-        temporary = None
-        if fd is not None:
-            owned_fd, fd = fd, None
-            try:
-                os.close(owned_fd)
-            except BaseException:
-                # The rename already happened, so sync its directory even if
-                # closing the file failed. The close error remains primary.
-                try:
-                    _directory_sync(path.parent)
-                except BaseException:
-                    pass
-                raise
-        _directory_sync(path.parent)
     except BaseException:
-        failed = True
-        raise
-    finally:
+        # Only attempt cleanup while the open descriptor pins the inode.
         try:
-            if temporary is not None and identity is not None and fd is not None:
-                try:
-                    info = os.stat(temporary, follow_symlinks=False)
-                    if (info.st_dev, info.st_ino) == identity:
-                        os.unlink(temporary)
-                except BaseException:
-                    if not failed:
-                        raise
-        finally:
-            if fd is not None:
-                try:
-                    os.close(fd)
-                except BaseException:
-                    if not failed:
-                        raise
+            if identity is not None:
+                info = os.stat(temporary, follow_symlinks=False)
+                if (info.st_dev, info.st_ino) == identity:
+                    os.unlink(temporary)
+        except BaseException:
+            pass
+        try:
+            os.close(fd)
+        except BaseException:
+            pass
+        raise
+
+    # A close error must prevent publication. Once close is attempted we
+    # cannot safely retry it or verify ownership of the temporary entry.
+    os.close(fd)
+    with span("operational_replace"):
+        os.replace(temporary, path)
+    _directory_sync(path.parent)
 
 
 def _unique_json_object(pairs):
