@@ -192,6 +192,10 @@ def read_sample(*, proc_root: Path = Path('/proc'), cgroup_root: Path = Path('/s
     process = proc_root / pid
     explicit_leaf = leaf is not None
     membership = _unified_membership(_text(process / 'cgroup'))
+    if membership is not None and sum(part not in ('', '.') for part in membership.split('/')) >= MAX_LEVELS:
+        if not explicit_leaf:
+            raise ValueError('Cgroup hierarchy exceeds audit budget')
+        membership = None
     member_leaf = cgroup_root / membership.lstrip('/') if membership is not None else None
     if not explicit_leaf:
         leaf = member_leaf
@@ -199,10 +203,17 @@ def read_sample(*, proc_root: Path = Path('/proc'), cgroup_root: Path = Path('/s
     if leaf is not None:
         leaf = Path(leaf)
         leaf = (leaf if leaf.is_absolute() else cgroup_root / leaf).resolve()
-        if leaf != cgroup_root and cgroup_root not in leaf.parents:
+        root_parts = cgroup_root.parts
+        if leaf.parts[:len(root_parts)] != root_parts:
             raise ValueError('Selected cgroup is outside the visible root')
-        paths = [leaf] + list(leaf.parents)[:len(leaf.parts)-len(cgroup_root.parts)]
-        if len(paths) > MAX_LEVELS:
+        paths = []
+        path = leaf
+        for _ in range(MAX_LEVELS):
+            paths.append(path)
+            if path == cgroup_root:
+                break
+            path = path.parent
+        else:
             raise ValueError('Cgroup hierarchy exceeds audit budget')
         for index, path in enumerate(paths):
             start = time.monotonic_ns()
@@ -246,6 +257,9 @@ def read_sample(*, proc_root: Path = Path('/proc'), cgroup_root: Path = Path('/s
     # Bracket the complete sequential sample, not just individual cgroup files.
     # Stable directory inodes do not prove that the selected PID stayed in them.
     final_membership = _unified_membership(_text(process / 'cgroup'))
+    if (final_membership is not None
+            and sum(part not in ('', '.') for part in final_membership.split('/')) >= MAX_LEVELS):
+        final_membership = None
     if membership is None or final_membership is None:
         binding_state = 'unknown'
     elif membership != final_membership:
