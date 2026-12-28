@@ -24,7 +24,14 @@ ANSWERS = {"ready": {"type": "choice", "choice": "yes",
                      "probabilities": {"yes": 1.0}, "confidence": 1.0}}
 
 
-@pytest.mark.parametrize("failure", ["file_sync", "directory_sync", "none"])
+@pytest.mark.parametrize("failure", [
+    "file_sync",
+    pytest.param(
+        "directory_sync",
+        marks=pytest.mark.skipif(os.name != "posix", reason="Directory fsync requires POSIX"),
+    ),
+    "none",
+])
 def test_response_write_interruption_restarts_without_resending(tmp_path, monkeypatch, failure):
     calls = []
     injections = []
@@ -163,3 +170,19 @@ def test_response_write_interruption_restarts_without_resending(tmp_path, monkey
                 await restarted_client.aclose()
 
     asyncio.run(exercise())
+
+
+def test_only_directory_sync_is_platform_restricted():
+    parametrization = next(
+        mark for mark in test_response_write_interruption_restarts_without_resending.pytestmark
+        if mark.name == "parametrize"
+    )
+    file_sync, directory_sync, control = parametrization.args[1]
+    assert file_sync == "file_sync"
+    assert control == "none"
+    assert directory_sync.values == ("directory_sync",)
+    assert len(directory_sync.marks) == 1
+    skip = directory_sync.marks[0]
+    assert skip.name == "skipif"
+    assert skip.args == (os.name != "posix",)
+    assert skip.kwargs["reason"] == "Directory fsync requires POSIX"
