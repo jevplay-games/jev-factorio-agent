@@ -123,6 +123,57 @@ def test_alternative_kit_requires_open_construction_budget(ordinary_frontier, pa
     assert 'solid_funding_ordinary_frontier_unproven' in funding_history_issues(initial, [record], final)
 
 
+@pytest.mark.parametrize('expired_at_selection', [False, True])
+def test_expired_kit_budget_at_ordinary_selection(tmp_path, expired_at_selection):
+    loop, backend = kit_loop(tmp_path)
+    assert loop.step()['verified']
+    funding = loop.memory.solid_funding
+    kit = next(p for p in loop._work_candidates(backend.observe())[0] if p.id == funding['key'] + ':kit')
+    craft = Plan('ordinary-gears', 'rocket_launch', 'Ordinary production', (
+        Step('factory_craft', 'inventory', 'iron-gear-wheel',
+             backend.state.inventory.get('iron-gear-wheel', 0) + 1,
+             costs={'iron-plate': 2}, parameters={'recipe': 'iron-gear-wheel', 'batches': 1}),))
+    loop.memory.failures[craft.id] = 1
+    initial = asdict(loop.memory)
+    assert kit.id not in initial['failures']
+    loop._work_candidates = lambda snapshot: ([craft, kit], '')
+    loop._fallback_plan = lambda plans: next(p for p in plans if p.id == craft.id)
+
+    # Both budgets end at two. Only the kit can already be spent at selection.
+    def before_observe():
+        if expired_at_selection or loop.memory.active_plan:
+            backend.state.tick = backend.state.factory['solid_routes']['tick'] = funding['deadline_tick']
+        if loop.memory.active_plan:
+            backend.state.inventory['iron-plate'] = 0
+
+    backend.before_observe = before_observe
+    record = loop.step()
+    final = asdict(loop.memory)
+    assert record['decision']['plan_id'] == craft.id
+    assert record['failure_budgets'] == {kit.id: 2, craft.id: 2}
+    assert not funding_history_issues(initial, [record], final)
+    assert initial['failures'] == {craft.id: 1}
+    d = record['planning_diagnostics']
+    if expired_at_selection:
+        assert d['failure_budget_rejections'] == [
+            {'plan_id': kit.id, 'reason': 'plan_failure_budget', 'failures': 2}]
+        d['failure_budget_rejections'].clear()
+        d['eligible_plan_ids'].append(kit.id)
+        d['ranked_plan_ids'].append(kit.id)
+        d['candidate_frontier'].append({'id': kit.id, 'sha256': fingerprint(kit.to_dict())})
+        assert funding_history_issues(initial, [record], final) == ['solid_funding_ordinary_frontier_unproven']
+    else:
+        assert kit.id in d['ranked_plan_ids']
+
+    # Swapping the release and commit either postpones a release already due
+    # or brings a later pre-dispatch observation forward into selection.
+    history = final['history']
+    assert {e['kind'] for e in history[-3:-1]} == {'solid_kit_abandoned', 'plan_committed'}
+    history[-3], history[-2] = history[-2], history[-3]
+    record['history'] = history[-8:]
+    assert 'solid_funding_abandonment_not_reconciled' in funding_history_issues(initial, [record], final)
+
+
 @pytest.mark.parametrize('count', [3, 4])
 def test_ordinary_rejection_count_must_match_budget(ordinary_frontier, count):
     initial, record, final = deepcopy(ordinary_frontier)
@@ -560,18 +611,22 @@ def test_remainder_uses_checkpoint_history_before_commit(ordinary_frontier, bill
 
 @pytest.fixture(scope='module', params=['commit', 'background_completion', 'kit_release'])
 def deferral_capture(tmp_path_factory, request):
+    return _capture_deferral(tmp_path_factory.mktemp('deferral'), request.param)
+
+
+def _capture_deferral(tmp_path, mode):
     import test_bill_craft_defer as bill
     from jev_factorio.operational_safety import StoragePressure
     from test_hierarchical import CountingModel
     from test_solid_funding_background_terminal import background_loop
 
-    loop, backend = background_loop(tmp_path_factory.mktemp('deferral'))
-    if request.param == 'background_completion':
+    loop, backend = background_loop(tmp_path)
+    if mode == 'background_completion':
         assert loop.step()['background_job']
     previous_state = backend.observe().for_jev()
-    if request.param == 'background_completion':
+    if mode == 'background_completion':
         backend.complete()
-    elif request.param == 'kit_release':
+    elif mode == 'kit_release':
         from jev_factorio.planning import solid_funding
         from solid_routes_fixtures import row
 
@@ -592,6 +647,10 @@ def deferral_capture(tmp_path_factory, request):
     backend.state.factory['entities'].update(state.factory['entities'])
     loop.catalog = data
     loop.policy, loop.jev = 'jev', CountingModel()
+    if mode == 'persistent':
+        from test_blocked_persistence import SOURCE
+        loop.persist_recoverable_blocks = True
+        loop.provenance = {'code_revision': SOURCE}
     loop._refresh_goals = lambda observation: None
     step = replace(gather.steps[0], parameters={'resource': 'iron-ore', 'quantity': 3})
     remaining = replace(gather, steps=(step,))
@@ -606,17 +665,31 @@ def deferral_capture(tmp_path_factory, request):
                    observed_inventory=1, plan=gather.to_dict())
     older = [dict(kind='observation', n=i) for i in range(63 - len(loop.memory.history))]
     # A prior recovery still visible in the record must not block a new deferral.
-    older[-1] = dict(kind='blocked_recovery_attempt', tick=0)
+    older[-1] = dict(kind='blocked_decision_reevaluation_consumed', tick=0)
     loop.memory.history = [receipt, *older, *loop.memory.history]
     initial = asdict(loop.memory)
     record = loop.step()
     final = asdict(loop.memory)
     d = record['planning_diagnostics']
-    expected = gather.id + ':remainder-quantity:3' if request.param == 'commit' else gather.id
+    expected = gather.id + ':remainder-quantity:3' if mode in {'commit', 'persistent'} else gather.id
     assert d['deferred_plan_ids'] == [expected]
     assert receipt not in final['history']
     assert not funding_history_issues(initial, [record], final)
     return initial, record, final, gather.id, previous_state
+
+
+def test_running_persistent_selection_can_defer_gather(tmp_path):
+    initial, record, final, _, _ = _capture_deferral(tmp_path, 'persistent')
+    assert initial['status'] == record['status'] == 'running'
+    assert record['policy'] == 'jev' and record['model_call']
+    attempt = final['blocked_recovery']['attempts'][-1]
+    assert attempt['outcome'] == 'selected'
+    events = record['history']
+    request = next(i for i, e in enumerate(events)
+                   if e['kind'] == 'blocked_recovery_attempt'
+                   and e.get('decision_input_sha256') == attempt['decision_input_sha256'])
+    assert events[request + 1]['kind'] == 'plan_committed'
+    assert events[request + 1]['plan'] == record['decision']['plan_id']
 
 
 def test_remainder_eviction_at_compilation(deferral_capture):
@@ -628,7 +701,7 @@ def test_remainder_eviction_at_compilation(deferral_capture):
     assert 'solid_funding_ordinary_frontier_unproven' in funding_history_issues(initial, [record], final)
 
 
-@pytest.mark.parametrize('blocked', ['checkpoint', 'previous_record', 'blocked_recovery_attempt',
+@pytest.mark.parametrize('blocked', ['checkpoint', 'previous_record', 'legacy_capability_block_resumed',
                                      'blocked_decision_reevaluation_consumed'])
 def test_bill_deferral_requires_running_at_selection(deferral_capture, blocked):
     initial, record, final, _, previous_state = deepcopy(deferral_capture)

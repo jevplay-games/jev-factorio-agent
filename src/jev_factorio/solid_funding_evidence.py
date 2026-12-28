@@ -1346,11 +1346,11 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
                                 and policy and value.get('plan') not in selected_kits]
             selection_memory = None
             partial_gather = False
-            # Recovery restores running status only after selection. Old recovery
-            # events can remain in the ring long after normal planning resumes.
+            # Only fresh recovery-specific events override the preceding status.
+            # Running Jev selections also persist a blocked_recovery_attempt.
             blocked_selection = any(entry.get('kind') in {
-                'blocked_decision_reevaluation_consumed', 'blocked_recovery_attempt',
-                'legacy_capability_block_resumed'} for entry in fresh)
+                'blocked_decision_reevaluation_consumed', 'legacy_capability_block_resumed'}
+                for entry in fresh)
             # Apply observation and goal events before freezing the ring.
             # The plan commit itself can evict an already used receipt.
             precompile = {'goal_completed', 'goal_activated'}
@@ -1378,37 +1378,6 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
                         continue
                 if kind != 'paid_duplicate_selection_reconciled':
                     replay_memory.event(**entry)
-            if ordinary_commits:
-                if ordinary_plan is not None or active_kit or previous_pending is not None or len(ordinary_commits) != 1:
-                    issues.add('solid_funding_ordinary_plan_replaced')
-                event = ordinary_commits[0]
-                count = _budget(previous_budgets, event.get('plan'))
-                if count is None or count >= 2:
-                    issues.add('solid_funding_ordinary_budget_exhausted')
-                if (set(event) != {'kind', 'plan', 'source', 'tick', 'definition'}
-                        or not isinstance(event.get('source'), str)
-                        or not _tick(event.get('tick')) or event['tick'] != before_tick
-                        or not _selection_matches(record, event.get('plan'), event.get('source'))):
-                    issues.add('solid_funding_ordinary_selection_unproven')
-                funding_at_selection = working
-                for transition in fresh[:fresh.index(event)]:
-                    if transition.get('kind') == 'solid_kit_committed':
-                        funding_at_selection = transition.get('funding')
-                    elif transition.get('kind') in {'solid_kit_abandoned', 'solid_kit_paid_handoff'}:
-                        funding_at_selection = None
-                if not isinstance(event.get('definition'), dict) or not _ordinary_frontier_matches(
-                        record, event['definition'], previous_budgets,
-                        initial.get('connection_failure_attribution', {}),
-                        final.get('connection_failure_attribution', {}), funding_at_selection,
-                        selection_memory=selection_memory,
-                        committed=bool(reservations or dispatch_job or recovery
-                                       or _has_route_commitments(initial))):
-                    issues.add('solid_funding_ordinary_frontier_unproven')
-                ordinary_plan = deepcopy(event.get('definition'))
-                ordinary_index = 0
-                if not isinstance(ordinary_plan, dict) or ordinary_plan.get('id') != event.get('plan'):
-                    issues.add('solid_funding_ordinary_plan_definition_missing')
-                    ordinary_plan = {'id': event.get('plan')}
             if any(value.get('kind') == 'plan_committed' and (
                     not _tick(value.get('tick')) or value['tick'] > now) for value in history):
                 issues.add('solid_funding_plan_history_invalid')
@@ -1425,6 +1394,11 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
             handed_off = False
             new_commits = 0
             committed_proof = None
+            # The observer can release funding before an ordinary selection.
+            # Replay only those transitions, leaving later dispatch failures out.
+            before_selection = fresh[:fresh.index(ordinary_commits[0])] if ordinary_commits else []
+            funding_at_selection = working
+            selection_budgets = previous_budgets
             abandoned_keys: set[str] = set()
             for event in _funding_events(record.get('history', [])):
                 event_digest = hashlib.sha256(_encoded(event)).digest()
@@ -1457,7 +1431,7 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
                             or previous_pending is not None
                             or dispatch_job is not None or record.get('background_job') is not None
                             or active_kit
-                            or ordinary_plan is not None
+                            or ordinary_plan is not None or ordinary_commits
                             or proof['key'] in abandoned_keys
                             or not _tick(before_tick) or event_tick != before_tick
                             or event_tick >= proof['deadline_tick']
@@ -1474,21 +1448,30 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
                     if working is None or not _same(working, proof):
                         issues.add('solid_funding_release_proof_mismatch')
                         continue
+                    released_before_selection = event in before_selection
                     if kind == 'solid_kit_abandoned':
-                        count = _budget(current_budgets, proof['key'] + ':kit')
+                        count = _budget(current_budgets, event['key'])
                         reason = event.get('reason')
                         if (count is None or count < 2 or not isinstance(reason, str)
                                 or not 0 < len(reason) <= 128 or not _tick(before_tick)
-                                or event_tick < before_tick):
+                                or event_tick < before_tick
+                                or released_before_selection and event_tick != before_tick):
                             issues.add('solid_funding_abandonment_not_reconciled')
                             continue
+                        # A release already required by the first observation
+                        # cannot be moved past an ordinary commit at the same tick.
+                        if (ordinary_commits and not released_before_selection
+                                and (prior_unbound or action_budget_due or before_tick >= proof['deadline_tick'])):
+                            issues.add('solid_funding_abandonment_not_reconciled')
                         expected_count = _abandonment_count(proof, event, record,
-                                _budget(previous_budgets, proof['key'] + ':kit'), fresh, active_kit, active_step,
+                                _budget(previous_budgets, event['key']), fresh, active_kit, active_step,
                                 kit_terminal_clear and _same(prior, proof))
                         if expected_count is None:
                             issues.add('solid_funding_abandonment_trigger_unproven')
                         elif count != expected_count:
                             issues.add('solid_funding_abandonment_budget_mismatch')
+                        elif released_before_selection:
+                            selection_budgets = {**selection_budgets, event['key']: expected_count}
                         # Later events cannot reuse the pre-record budget after
                         # this transition established that the project is spent.
                         abandoned_keys.add(proof['key'])
@@ -1502,6 +1485,33 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
                             continue
                         handed_off = True
                     working = None
+                    if released_before_selection:
+                        funding_at_selection = None
+            if ordinary_commits:
+                if ordinary_plan is not None or active_kit or previous_pending is not None or len(ordinary_commits) != 1:
+                    issues.add('solid_funding_ordinary_plan_replaced')
+                event = ordinary_commits[0]
+                count = _budget(selection_budgets, event.get('plan'))
+                if count is None or count >= 2:
+                    issues.add('solid_funding_ordinary_budget_exhausted')
+                if (set(event) != {'kind', 'plan', 'source', 'tick', 'definition'}
+                        or not isinstance(event.get('source'), str)
+                        or not _tick(event.get('tick')) or event['tick'] != before_tick
+                        or not _selection_matches(record, event.get('plan'), event.get('source'))):
+                    issues.add('solid_funding_ordinary_selection_unproven')
+                if not isinstance(event.get('definition'), dict) or not _ordinary_frontier_matches(
+                        record, event['definition'], selection_budgets,
+                        initial.get('connection_failure_attribution', {}),
+                        final.get('connection_failure_attribution', {}), funding_at_selection,
+                        selection_memory=selection_memory,
+                        committed=bool(reservations or dispatch_job or recovery
+                                       or _has_route_commitments(initial))):
+                    issues.add('solid_funding_ordinary_frontier_unproven')
+                ordinary_plan = deepcopy(event.get('definition'))
+                ordinary_index = 0
+                if not isinstance(ordinary_plan, dict) or ordinary_plan.get('id') != event.get('plan'):
+                    issues.add('solid_funding_ordinary_plan_definition_missing')
+                    ordinary_plan = {'id': event.get('plan')}
             if handoff_due and not handed_off:
                 issues.add('solid_funding_paid_handoff_missing')
             deferred_release = (current is not None and _same(prior, current) and _deferred_release(
