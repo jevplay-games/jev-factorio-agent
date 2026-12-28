@@ -30,20 +30,29 @@ def invalid_case(data, state, case):
     elif case == 'amount_fraction': tech['ingredients'][0]['amount'] = 0.5
     elif case == 'amount_bool': tech['ingredients'][0]['amount'] = True
     elif case == 'amount_huge': tech['ingredients'][0]['amount'] = 10 ** 400
+    elif case == 'range': tech['ingredients'][0].update(amount_min=1, amount_max=3)
+    elif case in ('probability', 'independent_probability', 'shared_probability',
+                  'extra_count_fraction', 'percent_spoiled', 'quality_min',
+                  'quality_max', 'quality_change'):
+        tech['ingredients'][0][case] = 0.5
     elif case == 'progress_bool': state.factory['research_progress'] = True
     elif case == 'progress_nan': state.factory['research_progress'] = float('nan')
     elif case == 'progress_negative': state.factory['research_progress'] = -0.1
     elif case == 'lab_negative': state.factory['entities']['utility:lab']['input'] = {'automation-science-pack': -1}
     elif case == 'lab_nan': state.factory['entities']['utility:lab']['input'] = {'automation-science-pack': float('nan')}
     elif case == 'lab_bool': state.factory['entities']['utility:lab']['input'] = {'automation-science-pack': True}
+    elif case == 'lab_fraction': state.factory['entities']['utility:lab']['input'] = {'automation-science-pack': 0.5}
+    elif case == 'other_lab_fraction': state.factory['entities']['utility:lab']['input'] = {'other-pack': 0.5}
     elif case == 'lab_bad_mapping': state.factory['entities']['utility:lab']['input'] = None
 
 
 INVALID = ['missing_progress', 'completed', 'researched', 'catalog_researched', 'ninth', 'too_many',
            'duplicate', 'empty', 'fluid', 'bad_row', 'count_zero', 'count_fraction',
            'count_bool', 'count_huge', 'amount_zero', 'amount_fraction', 'amount_bool',
-           'amount_huge', 'progress_bool', 'progress_nan', 'progress_negative',
-           'lab_negative', 'lab_nan', 'lab_bool', 'lab_bad_mapping']
+           'amount_huge', 'range', 'probability', 'independent_probability', 'shared_probability',
+           'extra_count_fraction', 'percent_spoiled', 'quality_min', 'quality_max', 'quality_change',
+           'progress_bool', 'progress_nan', 'progress_negative',
+           'lab_negative', 'lab_nan', 'lab_bool', 'lab_fraction', 'other_lab_fraction', 'lab_bad_mapping']
 
 
 @pytest.mark.parametrize('case', INVALID)
@@ -79,6 +88,16 @@ def test_fully_supplied_lab_needs_no_products_or_extra_placement():
     state.factory['entities']['utility:lab']['input'] = {'automation-science-pack': 200}
     assert remaining_products(state, data) == {}
     assert not expansion_ready(state, data, ROLE)
+
+
+def test_neutral_modifiers_and_integral_float_lab_count_are_supported():
+    data, state = fixture()
+    warm(data, state)
+    data.technologies['study']['ingredients'][0].update(
+        probability=1, independent_probability=1, extra_count_fraction=0)
+    state.factory['entities']['utility:lab']['input'] = {'automation-science-pack': 1.0}
+    assert remaining_products(state, data)
+    assert expansion_ready(state, data, ROLE)
 
 
 def test_unsupported_arithmetic_in_expansion_is_optional(monkeypatch):

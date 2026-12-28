@@ -81,12 +81,22 @@ def remaining_products(snapshot, catalog):
             name, amount = row.get('name'), row.get('amount')
             if (not isinstance(name, str) or not name or name in names
                     or row.get('type', 'item') != 'item'
-                    or type(amount) is not int or amount <= 0 or not math.isfinite(amount)):
+                    or type(amount) is not int or amount <= 0 or not math.isfinite(amount)
+                    or any(row.get(key) is not None for key in (
+                        'amount_min', 'amount_max', 'shared_probability', 'percent_spoiled',
+                        'quality_min', 'quality_max', 'quality_change'))
+                    or any(row.get(key) is not None and
+                           (type(row[key]) not in {int, float} or row[key] != expected)
+                           for key, expected in (('probability', 1), ('independent_probability', 1),
+                                                 ('extra_count_fraction', 0)))):
                 return {}
             names.add(name)
         lab = factory.get('entities', {}).get('utility:lab', {})
         inputs = lab.get('input', {})
         if not isinstance(inputs, dict):
+            return {}
+        if any(type(value) not in {int, float} or not math.isfinite(value)
+               or value < 0 or value % 1 != 0 for value in inputs.values()):
             return {}
         inputs = quantities(inputs)
         units = min(MAX_RESEARCH_UNITS, count * (1 - progress))
