@@ -389,6 +389,8 @@ class EconomicProduction:
         role = f'capacity:{recipe["name"]}:{MAX_EXTRA_CELLS + 1}'
         extra = self.entities.get(role)
         workload = self._workload(item)
+        if extra and self._private_successor_output(role):
+            return primary
         if extra:
             # Continue a paid investment even if the original forecast changed.
             available = extra.get('output', {}).get(item, 0)

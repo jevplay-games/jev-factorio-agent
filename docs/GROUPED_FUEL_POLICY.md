@@ -44,7 +44,11 @@ native consumer identity, type and position. Refills, empty/censored fuel,
 identity changes, conflicting aliases, missing/invalid fields, regressing clocks,
 gaps over 7,200 ticks and ambiguous/prepared mutations discard history. Refill
 and same-tick conflict detection use the latest observation, including
-observations between spaced samples. Restart starts cold. The dynamic snapshot attribute is excluded from `for_jev()`.
+observations between spaced samples. Each attached rate also records the observed
+consumer type, position and coal stock; use rechecks these facts and all aliases
+within the same entity and consumer bounds. Changed or missing evidence yields
+no rate even when the snapshot tick is unchanged. Restart starts cold. The
+dynamic snapshot attribute is excluded from `for_jev()`.
 
 The rate is explicitly an **observed inventory-depletion proxy**, not an
 attributed burner-consumption counter. Simultaneous consumption and insertion

@@ -214,8 +214,34 @@ def test_position_mismatch_or_nonfinite_rejected(monkeypatch, where):
 
 def test_crafting_wrapper_must_agree_with_coherent_inventory(monkeypatch):
     backend, native, payload, _ = setup(monkeypatch, craft=True)
+    runtime = payload['factory']['acceptance_runtime']
+    runtime['player_index'] = 7
     payload['factory']['craft_job_inventory']['items']['coal'] = 7
-    with pytest.raises(ValueError, match='inventory'): backend.observe()
+    with pytest.raises(ValueError, match='inventory'):
+        backend.observe()
+    assert getattr(native, '_coherent_player_index', None) is None
+
+    payload['factory']['craft_job_inventory']['items']['coal'] = 8
+    runtime['player_index'] = 8
+    backend.observe()
+    assert native._coherent_player_index == 8
+
+
+@pytest.mark.parametrize('marker', ['_coherent_observation_verified', '_atomic_inventory_verified'])
+def test_failed_backend_verification_does_not_bind_player(monkeypatch, marker):
+    backend, native, payload, _ = setup(monkeypatch, craft=True)
+    observe = backend._factory.observe
+
+    def unverified(snapshot):
+        snapshot = observe(snapshot)
+        delattr(snapshot, marker)
+        return snapshot
+
+    payload['factory']['acceptance_runtime']['player_index'] = 7
+    monkeypatch.setattr(backend._factory, 'observe', unverified)
+    with pytest.raises(ValueError, match='provider did not validate'):
+        backend.observe()
+    assert getattr(native, '_coherent_player_index', None) is None
 
 
 def test_empty_native_maps_are_valid_but_nonempty_arrays_are_not(monkeypatch):

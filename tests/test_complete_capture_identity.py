@@ -7,7 +7,7 @@ import pytest
 
 from jev_factorio.acceptance_io import canonical
 from jev_factorio.complete_capture import capture, verify
-from test_complete_capture import test_complete_capture_v2_admission_roundtrip as _fixture
+from test_complete_capture import seed_complete_trial as _fixture
 
 
 def _rewrite_bundle(directory, final, rows):

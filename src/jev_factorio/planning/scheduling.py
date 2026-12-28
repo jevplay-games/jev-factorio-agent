@@ -72,6 +72,11 @@ def replenishment_ticks(snapshot, catalog, item: str, amount: int) -> int | None
     return min(MAX_LEAD_TICKS, math.ceil(total))
 
 
+def _refill_lead(snapshot, catalog, item, amount, measured):
+    estimate = replenishment_ticks(snapshot, catalog, item, amount)
+    return max((value for value in (estimate, measured) if value is not None), default=None)
+
+
 def research_schedule(snapshot, catalog, *, early: bool = False) -> list[dict]:
     """Refill deadlines; opt-in lead-time reserves stay stack/remaining bounded."""
     factory = snapshot.factory
@@ -91,33 +96,34 @@ def research_schedule(snapshot, catalog, *, early: bool = False) -> list[dict]:
             continue
         available = lab.get('input', {}).get(item, 0)
         remaining = max(0, math.ceil(tech['count'] * (1 - progress) * each))
-        amount = max(0, math.ceil(min(20, remaining) - available))
-        immediate_amount = amount
-        coverage = available / each * energy / speed if energy else None
-        lead = replenishment_ticks(snapshot, catalog, item, amount) if amount else 0
-        measured = measured_lead(snapshot, item)
         target = min(20, remaining)
-        if getattr(snapshot, '_lead_time_supply', False):
-            known = [value for value in (lead, measured) if value is not None]
-            lead = max(known) if known else None
+        initial_amount = max(0, math.ceil(target - available))
+        coverage = available / each * energy / speed if energy else None
+        lead_time_supply = getattr(snapshot, '_lead_time_supply', False)
+        measured = measured_lead(snapshot, item) if lead_time_supply else None
+        lead = _refill_lead(snapshot, catalog, item, initial_amount, measured)
+        if lead_time_supply:
             if energy and lead is not None:
                 # Cover the next measured/estimated refill opportunity, not a rocket-sized BOM.
                 stack = catalog.stack_sizes.get(item, 200)
                 stack = stack if type(stack) is int and stack > 0 else 200
                 target = min(200, stack, remaining,
                              max(target, math.ceil((lead + SAFETY_TICKS) * speed / energy * each)))
-            amount = max(0, math.ceil(target - available))
+        amount = max(0, math.ceil(target - available))
         due = bool(amount and (early or available <= min(5, remaining)
                    or (coverage is not None and lead is not None and coverage <= lead + SAFETY_TICKS)))
+        # Keep the trigger that requested the reserve, but time the actual refill.
+        if amount != initial_amount:
+            lead = _refill_lead(snapshot, catalog, item, amount, measured)
         rows.append({'item': item, 'amount': amount, 'remaining': remaining,
                      'available': available, 'coverage_ticks': coverage, 'lead_ticks': lead,
-                     'due': due, 'deadline_tick': snapshot.tick + max(0, math.floor(coverage - (lead or 0) - SAFETY_TICKS))
-                     if coverage is not None else None,
+                     'due': due, 'deadline_tick': snapshot.tick + max(0, math.floor(coverage - lead - SAFETY_TICKS))
+                     if coverage is not None and lead is not None else None,
                      'basis': 'catalog-and-policy-estimate', 'speed_assumed': 'research_speed' not in lab,
-                     **({'target': target, 'immediate_amount': immediate_amount,
+                     **({'target': target, 'immediate_amount': initial_amount,
                          'measured_lead_ticks': measured,
                          'quantity_basis': 'lead_time_coverage_with_stack_and_remaining_caps'}
-                        if getattr(snapshot, '_lead_time_supply', False) else {})})
+                        if lead_time_supply else {})})
     return sorted(rows, key=lambda row: (row['deadline_tick'] if row['deadline_tick'] is not None
                                          else snapshot.tick, row['item']))
 
@@ -341,8 +347,16 @@ def scheduled_research_wait(planner, plan):
     speed = positive(snapshot.factory.get('entities', {}).get('utility:lab', {}).get('research_speed'), 1)
     threshold = min(1, max(step.threshold, progress + interval * speed / (count * energy)))
     actual_interval = math.ceil((threshold - progress) * count * energy / speed)
+    # Observation is independent of the native progress predicate: a larger
+    # required progress threshold must not postpone a refill or heartbeat.
+    outstanding = [row for row in rows if row['amount']]
+    deadlines = [max(0, row['deadline_tick'] - snapshot.tick) for row in outstanding
+                 if row['deadline_tick'] is not None]
+    if any(row['due'] for row in outstanding):
+        deadlines.append(0)
+    wake_interval = min([interval, actual_interval, *deadlines])
     schedule = {'kind': 'research', 'technology': step.item, 'checked_tick': snapshot.tick,
-                'next_check_tick': snapshot.tick + actual_interval,
+                'next_check_tick': snapshot.tick + wake_interval,
                 'reason': 'native_progress_watch_with_refill_deadline', 'supplies': rows}
     return replace(plan, id=plan.id + ':scheduled', steps=(replace(step, threshold=threshold),),
                    materials={**(plan.materials or {}), 'scheduling': schedule})
@@ -362,4 +376,6 @@ def poll_delay(loop) -> float:
     if schedule.get('kind') != 'research' or type(next_tick) is not int:
         return base
     remaining = max(0, next_tick - memory.last_tick)
-    return max(base, min(15.0, remaining / 240))
+    if not remaining:
+        return base
+    return min(15.0, remaining / 240)

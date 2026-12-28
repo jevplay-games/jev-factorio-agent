@@ -123,6 +123,9 @@ def _pressure(text: str) -> dict:
             values[key] = value
         if set(values) != {'avg10', 'avg60', 'avg300', 'total'} or parts[0] in result:
             raise ValueError('Invalid pressure row')
+        if any(not re.fullmatch(r'[0-9]+(?:\.[0-9]+)?', values[key])
+               for key in ('avg10', 'avg60', 'avg300')):
+            raise ValueError('Invalid pressure number syntax')
         row = {key: float(values[key]) for key in ('avg10', 'avg60', 'avg300')}
         if any(not math.isfinite(value) or not 0 <= value <= 100 for value in row.values()):
             raise ValueError('Invalid pressure percentage')
@@ -145,11 +148,15 @@ def _memory(text: str) -> dict:
     result = {}
     for line in text.splitlines():
         parts = line.split()
-        key = parts[0].rstrip(':') if parts else None
+        key = parts[0].partition(':')[0] if parts else None
         if key in MEM_COUNTERS:
-            if len(parts) != 3 or parts[2] != 'kB' or key + '_bytes' in result:
+            if parts[0] != key + ':' or len(parts) != 3 or parts[2] != 'kB' or key + '_bytes' in result:
                 raise ValueError('Invalid memory counter')
             result[key + '_bytes'] = _integer(parts[1]) * 1024
+    for total, available in (('MemTotal_bytes', 'MemAvailable_bytes'),
+                             ('SwapTotal_bytes', 'SwapFree_bytes')):
+        if total in result and available in result and result[available] > result[total]:
+            raise ValueError('Memory counter exceeds total')
     return result
 
 
@@ -192,6 +199,10 @@ def read_sample(*, proc_root: Path = Path('/proc'), cgroup_root: Path = Path('/s
     process = proc_root / pid
     explicit_leaf = leaf is not None
     membership = _unified_membership(_text(process / 'cgroup'))
+    if membership is not None and sum(part not in ('', '.') for part in membership.split('/')) >= MAX_LEVELS:
+        if not explicit_leaf:
+            raise ValueError('Cgroup hierarchy exceeds audit budget')
+        membership = None
     member_leaf = cgroup_root / membership.lstrip('/') if membership is not None else None
     if not explicit_leaf:
         leaf = member_leaf
@@ -199,10 +210,17 @@ def read_sample(*, proc_root: Path = Path('/proc'), cgroup_root: Path = Path('/s
     if leaf is not None:
         leaf = Path(leaf)
         leaf = (leaf if leaf.is_absolute() else cgroup_root / leaf).resolve()
-        if leaf != cgroup_root and cgroup_root not in leaf.parents:
+        root_parts = cgroup_root.parts
+        if leaf.parts[:len(root_parts)] != root_parts:
             raise ValueError('Selected cgroup is outside the visible root')
-        paths = [leaf] + list(leaf.parents)[:len(leaf.parts)-len(cgroup_root.parts)]
-        if len(paths) > MAX_LEVELS:
+        paths = []
+        path = leaf
+        for _ in range(MAX_LEVELS):
+            paths.append(path)
+            if path == cgroup_root:
+                break
+            path = path.parent
+        else:
             raise ValueError('Cgroup hierarchy exceeds audit budget')
         for index, path in enumerate(paths):
             start = time.monotonic_ns()
@@ -227,7 +245,8 @@ def read_sample(*, proc_root: Path = Path('/proc'), cgroup_root: Path = Path('/s
     if status is not None:
         matches = [line.split(':',1)[1].strip() for line in status.splitlines()
                    if line.startswith('Cpus_allowed_list:')]
-        if len(matches) == 1:
+        # A blank process field is unavailable, not an observed empty CPU set.
+        if len(matches) == 1 and matches[0]:
             try:
                 affinity = parse_cpu_set(matches[0])
             except ValueError:
@@ -245,6 +264,9 @@ def read_sample(*, proc_root: Path = Path('/proc'), cgroup_root: Path = Path('/s
     # Bracket the complete sequential sample, not just individual cgroup files.
     # Stable directory inodes do not prove that the selected PID stayed in them.
     final_membership = _unified_membership(_text(process / 'cgroup'))
+    if (final_membership is not None
+            and sum(part not in ('', '.') for part in final_membership.split('/')) >= MAX_LEVELS):
+        final_membership = None
     if membership is None or final_membership is None:
         binding_state = 'unknown'
     elif membership != final_membership:
@@ -280,6 +302,53 @@ def _delta(before, after, *, same_epoch=True) -> dict:
     if after < before:
         return {'state': 'reset', 'value': None}
     return {'state': 'measured', 'value': after - before}
+
+
+def _binding_report(sample: dict) -> dict:
+    raw = sample.get('target_binding')
+    raw = raw if isinstance(raw, dict) else {}
+    state, selection = raw.get('state'), raw.get('selection')
+    if (selection not in ('automatic', 'explicit_leaf')
+            or state == 'explicit_unbound' and selection != 'explicit_leaf'):
+        state = 'unknown'
+    return {
+        'state': state if state in ('observed_stable', 'changed', 'unknown', 'explicit_unbound') else 'unknown',
+        'selection': selection if selection in ('automatic', 'explicit_leaf') else 'legacy',
+        'pid_reuse_checked': False,
+        'semantics': 'two_membership_reads_not_atomic_no_PID_reuse_check'
+                    if raw else 'legacy_target_binding_unverified'}
+
+
+def _interval_binding(before: dict, after: dict, boot_same) -> dict:
+    def leaf_identity(sample):
+        rows = [row for row in sample.get('levels', []) if row.get('level') == 0]
+        identity = rows[0].get('identity') if len(rows) == 1 else None
+        if (isinstance(identity, (tuple, list)) and len(identity) == 2
+                and all(type(value) is int and value >= 0 for value in identity)):
+            return tuple(identity)
+        return None
+
+    first, last = _binding_report(before), _binding_report(after)
+    states = (first['state'], last['state'])
+    result = 'unknown'
+    if 'changed' in states:
+        result = 'changed'
+    elif boot_same is False:
+        result = 'epoch_changed'
+    elif first['selection'] == last['selection'] and first['selection'] != 'legacy':
+        if 'explicit_unbound' in states:
+            result = 'explicit_unbound'
+            if (set(states) == {'observed_stable', 'explicit_unbound'}
+                    and boot_same is True):
+                old, new = leaf_identity(before), leaf_identity(after)
+                if old is not None and old == new:
+                    result = 'changed'
+        elif states == ('observed_stable', 'observed_stable') and boot_same is True:
+            old, new = leaf_identity(before), leaf_identity(after)
+            if old is not None and new is not None:
+                result = 'observed_stable' if old == new else 'changed'
+    return {'state': result, 'pid_reuse_checked': False,
+            'semantics': 'bounded_endpoint_evidence_not_atomic_or_pid_reuse_protection'}
 
 
 def compare_samples(before: dict, after: dict) -> dict:
@@ -328,21 +397,7 @@ def compare_samples(before: dict, after: dict) -> dict:
             (before['pressure'].get(resource) or {}).get(kind, {}).get('total_usec'),
             (after['pressure'].get(resource) or {}).get(kind, {}).get('total_usec'), same_epoch=boot_same)
             for kind in ('some', 'full')}
-    raw_binding = after.get('target_binding')
-    raw_binding = raw_binding if isinstance(raw_binding, dict) else {}
-    state = raw_binding.get('state')
-    selection = raw_binding.get('selection')
-    if (selection not in ('automatic', 'explicit_leaf')
-            or state == 'explicit_unbound' and selection != 'explicit_leaf'):
-        state = 'unknown'
-    # The report emits only this bounded vocabulary, never the private path or
-    # arbitrary additive input metadata. Old samples have no verified binding.
-    target_binding = {
-        'state': state if state in ('observed_stable', 'changed', 'unknown', 'explicit_unbound') else 'unknown',
-        'selection': selection if selection in ('automatic', 'explicit_leaf') else 'legacy',
-        'pid_reuse_checked': False,
-        'semantics': 'two_membership_reads_not_atomic_no_PID_reuse_check'
-                    if raw_binding else 'legacy_target_binding_unverified'}
+    target_binding = _binding_report(after)
     if target_binding.get('state') == 'observed_stable':
         capacity_scope = 'observed_target_membership'
     elif target_binding.get('selection') == 'explicit_leaf':
@@ -353,6 +408,7 @@ def compare_samples(before: dict, after: dict) -> dict:
         capacity_scope = 'target_binding_unavailable'
     return {'schema': 1, 'elapsed_ns': elapsed, 'clock': 'monotonic_ns',
         'target_binding': dict(target_binding),
+        'interval_target_binding': _interval_binding(before, after, boot_same),
         'sampling_scope': 'sequential_local_reads_not_atomic_or_cross_host_aligned',
         'capacity': {'scope': capacity_scope, 'visible_cpu_quota_ceiling': ceiling,
             'restricting_quota_levels': [level for value, level in limits if value == ceiling],

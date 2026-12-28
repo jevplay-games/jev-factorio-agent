@@ -187,9 +187,14 @@ such an operation was reconciled; retain it for native recovery review before
 using a clean measurement window. The analyzer does not perform reconciliation.
 
 Science output uses new, tick-bound receipts for every declared pack at the same
-owned lab, consumption deltas for every declared pack, and a newly completed
-declared milestone. Force
-consumption is only used while exactly one owned lab is observed. Sustained useful
+owned lab. A receipt's delivery tick must be no later than the first observation
+of its identity at either the before- or after-state boundary; a disappearance
+and later reappearance does not reset that first sighting. The same timing rule
+filters transfer receipts used by the downstream chain diagnostic. Existing
+measurement-window and ownership checks still apply, and unrelated receipt kinds
+need not contain transfer fields. The output also requires consumption deltas for
+every declared pack and a newly completed declared milestone. Force consumption is
+only used while exactly one owned lab is observed. Sustained useful
 progress requires consumption alongside advancing research within the predeclared
 stall limit. Plate accumulation and a last-minute science burst do not suffice.
 A legitimate science delivery batch may span multiple observations.
@@ -255,6 +260,15 @@ maximum observation gap. This narrow schema
 does not compare a legacy no-solid controller with a solid-enabled controller or
 permit arbitrary feature-flag changes. `unmatched` production trends are not
 accepted as controlled pairs.
+The invocation hash binds the private session, process, execution, run and segment
+identifiers independently of source metadata and treatment. Relabeling the source
+of a copied stream therefore cannot make it a separate invocation. The full
+identity, including source and treatment, must still stay consistent within each
+arm; capture and input bindings continue to cover the complete records and files.
+The invocation hash identifies a claimed invocation and does not authenticate it.
+Arm reports use `jev-factorio.integration-evidence.v2` for this hash format.
+Comparisons reject v1 arm reports; reanalyze both arms from their retained inputs
+before comparing them. `compare_files` reanalyzes both arms automatically.
 The comparison carries an aggregate binding for gameplay, trial and both composed
 checkpoints in each arm; raw file-byte hashes remain available in file-based arm
 reports. These hashes identify inputs but do not authenticate their origin.

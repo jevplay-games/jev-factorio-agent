@@ -8,6 +8,7 @@ import time
 from collections import Counter
 from copy import deepcopy
 from contextlib import contextmanager
+from decimal import Decimal
 from pathlib import Path
 from .iteration_timing import measured, span, native_io, request_size
 
@@ -115,11 +116,13 @@ class ObservationProfile:
         with self._timed('helpers', name):
             return operation()
 
-    def decode(self, raw):
+    def decode(self, raw, *, strict_snapshot=False):
         if not isinstance(raw, str) or len(raw.encode('utf-8')) > MAX_PAYLOAD_BYTES:
             raise ValueError('Observation payload exceeds the declared budget')
         with self._timed('decode', 'other'), span('native_decode'):
-            return json.loads(raw)
+            if not strict_snapshot:
+                return json.loads(raw)
+            return _decode_snapshot(raw)
 
     def summary(self):
         end, cpu_end = self._sample()
@@ -203,66 +206,197 @@ def profile_backend(backend):
     manager = getattr(instance, 'lua_script_manager', None)
     shared_manager_client = manager is not None and getattr(manager, 'rcon_client', None) is original
     profiled = ProfiledRcon(original, profile)
-    instance.rcon_client = profiled
-    if shared_manager_client:
-        manager.rcon_client = profiled
-    backend._observation_profile = profile
+    previous_profile = getattr(backend, '_observation_profile', None)
+    instance_installed = manager_installed = profile_installed = False
+    primary_error = None
     try:
-        yield profile
-    finally:
-        instance.rcon_client = original
+        instance.rcon_client = profiled
+        instance_installed = True
         if shared_manager_client:
-            manager.rcon_client = original
-        backend._observation_profile = None
-        backend.last_observation_profile = profile.summary()
+            manager.rcon_client = profiled
+            manager_installed = True
+        backend._observation_profile = profile
+        profile_installed = True
+        yield profile
+    except BaseException as error:
+        primary_error = error
+        raise
+    finally:
+        cleanup_error = None
+
+        def attempt(operation):
+            nonlocal cleanup_error
+            try:
+                operation()
+            except BaseException as error:
+                if cleanup_error is None:
+                    cleanup_error = error
+
+        if instance_installed:
+            attempt(lambda: setattr(instance, 'rcon_client', original))
+        if manager_installed:
+            attempt(lambda: setattr(manager, 'rcon_client', original))
+        if profile_installed:
+            attempt(lambda: setattr(backend, '_observation_profile', previous_profile))
+            attempt(lambda: setattr(backend, 'last_observation_profile', profile.summary()))
+        if primary_error is None and cleanup_error is not None:
+            raise cleanup_error
+
+
+def _unique_members(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('Duplicate member')
+        result[key] = value
+    return result
+
+
+def _decode_snapshot(raw: str):
+    # Keep the field context for capacity diagnostics without a second parse.
+    invalid = object()
+    nonfinite = False
+
+    def number(token):
+        nonlocal nonfinite
+        value = float(token)
+        if math.isfinite(value):
+            return value
+        nonfinite = True
+        return invalid
+
+    try:
+        result = json.loads(raw, object_pairs_hook=_unique_members,
+                            parse_constant=number, parse_float=number)
+    except (ValueError, RecursionError):
+        raise ValueError('Invalid native observation JSON') from None
+    if not nonfinite:
+        return result
+
+    def contains_invalid(value):
+        pending = [value]
+        while pending:
+            item = pending.pop()
+            if item is invalid:
+                return True
+            if isinstance(item, dict):
+                pending.extend(item.values())
+            elif isinstance(item, list):
+                pending.extend(item)
+        return False
+
+    if isinstance(result, dict) and result.get('schema') == 2:
+        if contains_invalid(result.get('inventory_capacity')):
+            raise ValueError('Invalid atomic inventory capacity')
+        factory = result.get('factory')
+        entities = factory.get('entities') if isinstance(factory, dict) else None
+        if isinstance(entities, dict):
+            for entity in entities.values():
+                if isinstance(entity, dict) and contains_invalid(entity.get('fuel_insertable')):
+                    raise ValueError('Invalid atomic capacity')
+    raise ValueError('Invalid native observation JSON')
 
 
 def parse_snapshot(raw: str, profile: ObservationProfile, *, schemas: tuple[int, ...] = (1,)) -> dict:
-    if not isinstance(raw, str) or len(raw.encode("utf-8")) > MAX_PAYLOAD_BYTES:
+    try:
+        bounded = isinstance(raw, str) and len(raw.encode("utf-8")) <= MAX_PAYLOAD_BYTES
+    except UnicodeError:
+        bounded = False
+    if not bounded:
         raise ValueError("Invalid bounded native observation")
     payloads = []
+    stages: dict[str, int | None] = {}
     for line in raw.splitlines():
         if line.startswith("JEV_SNAPSHOT|"):
             payloads.append(line.removeprefix("JEV_SNAPSHOT|"))
         elif line.startswith("JEV_NATIVE_PROFILE|"):
+            name = line.removeprefix("JEV_NATIVE_PROFILE|").partition("|")[0]
+            if name not in {"campaign_snapshot", "discovery", "serialize"}:
+                continue
+            if name in stages:
+                stages[name] = None
+                continue
+            stages[name] = None
             match = re.fullmatch(r"JEV_NATIVE_PROFILE\|(campaign_snapshot|discovery|serialize)\|\s*([0-9]+(?:\.[0-9]+)?)\s*(ms|us|s)", line)
             if match:
                 name, amount, unit = match.groups()
                 value = float(amount) * {"s": 1e9, "ms": 1e6, "us": 1e3}[unit]
                 if math.isfinite(value) and 0 <= value <= 1e15:
-                    profile.native_ns[name] = round(value)
+                    stages[name] = round(value)
             # Unrecognized localized profiler output is unknown, never zero.
     if len(payloads) != 1:
         raise ValueError("Missing or ambiguous native observation envelope")
-    result = profile.decode(payloads[0])
+    result = profile.decode(payloads[0], strict_snapshot=True)
     if not isinstance(result, dict) or type(result.get("schema")) is not int or result["schema"] not in schemas:
         raise ValueError("Unsupported native observation envelope")
+    for name, value in stages.items():
+        if value is None:
+            profile.native_ns.pop(name, None)
+        else:
+            profile.native_ns[name] = value
     return result
 
 
 def host_pressure(root: Path = Path("/proc")) -> dict:
-    """Read only fixed non-identifying host counters, never environment or argv."""
+    """Read fixed host counters; malformed evidence invalidates the whole sample."""
     result = {"schema": 1, "sampled_monotonic_ns": time.monotonic_ns(), "available": False}
     try:
         memory = {}
         for line in (root / "meminfo").read_text().splitlines():
-            key, value = line.split(":", 1)
-            if key in {"MemAvailable", "MemTotal", "SwapTotal", "SwapFree"}:
-                memory[key + "_kib"] = int(value.split()[0])
+            if match := re.match(r"\s*(MemAvailable|MemTotal|SwapTotal|SwapFree)\b", line):
+                key, separator, value = line.partition(":")
+                if not separator or key != match.group(1):
+                    raise ValueError("Invalid memory counter name")
+                parts = value.split()
+                if (key + "_kib" in memory or len(parts) != 2 or parts[1] != "kB"
+                        or not re.fullmatch(r"[0-9]+", parts[0])):
+                    raise ValueError("Invalid memory counter")
+                memory[key + "_kib"] = int(parts[0])
+        if not {"MemTotal_kib", "MemAvailable_kib"} <= memory.keys():
+            raise ValueError("Missing memory counter")
+        for available, total in (("MemAvailable_kib", "MemTotal_kib"),
+                                 ("SwapFree_kib", "SwapTotal_kib")):
+            if available in memory and total in memory and memory[available] > memory[total]:
+                raise ValueError("Impossible memory counter")
         pressure = {}
         for kind in ("cpu", "memory", "io"):
-            path = root / "pressure" / kind
-            if path.is_file():
-                rows = {}
-                for line in path.read_text().splitlines():
-                    parts = line.split()
-                    if parts and parts[0] in {"some", "full"}:
-                        values = dict(part.split("=", 1) for part in parts[1:])
-                        row = {key: float(values[key]) for key in ("avg10", "avg60", "avg300", "total") if key in values}
-                        if all(math.isfinite(v) and v >= 0 for v in row.values()):
-                            rows[parts[0]] = row
-                pressure[kind] = rows
+            try:
+                content = (root / "pressure" / kind).read_text()
+            except FileNotFoundError:
+                continue
+            rows = {}
+            for line in content.splitlines():
+                parts = line.split()
+                if not parts:
+                    continue
+                if parts[0] not in {"some", "full"}:
+                    raise ValueError("Unknown pressure row")
+                if parts[0] in rows:
+                    raise ValueError("Duplicate pressure row")
+                values = {}
+                for part in parts[1:]:
+                    key, separator, value = part.partition("=")
+                    if not separator or key in values:
+                        raise ValueError("Invalid pressure field")
+                    values[key] = value
+                if set(values) != {"avg10", "avg60", "avg300", "total"}:
+                    raise ValueError("Incomplete pressure row")
+                row = {}
+                for key in ("avg10", "avg60", "avg300"):
+                    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", values[key]):
+                        raise ValueError("Invalid pressure percentage")
+                    percentage = Decimal(values[key])
+                    if not 0 <= percentage <= 100:
+                        raise ValueError("Pressure percentage out of range")
+                    row[key] = float(percentage)
+                if not re.fullmatch(r"[0-9]+", values["total"]):
+                    raise ValueError("Invalid pressure total")
+                row["total"] = int(values["total"])
+                rows[parts[0]] = row
+            if not rows:
+                raise ValueError("Missing pressure row")
+            pressure[kind] = rows
         result.update(available=True, memory=memory, pressure=pressure)
-    except (OSError, ValueError, IndexError):
+    except (OSError, ValueError, OverflowError):
         result["reason"] = "host_counters_unavailable"
     return result

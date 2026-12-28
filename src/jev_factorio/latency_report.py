@@ -15,12 +15,13 @@ import math
 from pathlib import Path
 import re
 import statistics
+import zlib
 
 from .observation import LABELS
 from .performance import (CHECKPOINT_STATUSES, CHECKPOINT_TIMINGS,
                           CHECKPOINT_IO_OPERATIONS, _validate_call_table)
 from .iteration_timing import validate_timing, CLOCKS
-from .telemetry import STAGES, validate_phase
+from .telemetry import MAX_PHASE_EVENTS, STAGES, validate_phase
 
 MAX_LINE = 8 * 1024 * 1024
 MAX_RECORDS = 100_000
@@ -32,11 +33,19 @@ CHECKPOINT_OPERATIONS = ({'capture_calls', 'serialization_calls', 'measured_call
 
 
 def distribution(values: list[int]) -> dict:
-    ordered = sorted(values)
-    return {'count': len(ordered), 'median_ns': statistics.median(ordered) if ordered else None,
-            'p95_ns': ordered[math.ceil(0.95 * len(ordered)) - 1] if ordered else None,
-            'total_ns': sum(ordered)}
-
+    try:
+        # Every published sample must fit the floating-point median path,
+        # including samples that happen not to be part of an even median.
+        for value in values:
+            nonnegative(value)
+            if not math.isfinite(float(value)):
+                raise ValueError('Invalid duration')
+        ordered = sorted(values)
+        return {'count': len(ordered), 'median_ns': statistics.median(ordered) if ordered else None,
+                'p95_ns': ordered[math.ceil(0.95 * len(ordered)) - 1] if ordered else None,
+                'total_ns': sum(ordered)}
+    except ArithmeticError:
+        raise ValueError('Invalid latency duration arithmetic') from None
 
 def nonnegative(value) -> int:
     if type(value) is not int or value < 0:
@@ -178,7 +187,13 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
     from .wait_record_codec import Decoder as WaitRecordDecoder, parse_json as parse_wait_json
     wait_decoder = WaitRecordDecoder('gameplay')
     with opener(path, 'rb') as stream:
-        while raw := stream.readline(MAX_LINE + 1):
+        while True:
+            try:
+                raw = stream.readline(MAX_LINE + 1)
+            except (EOFError, gzip.BadGzipFile, zlib.error):
+                raise ValueError('Invalid compressed latency capture') from None
+            if not raw:
+                break
             records += 1
             try:
                 if records > max_records or not raw.endswith(b'\n') or len(raw) > MAX_LINE:
@@ -206,9 +221,27 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                 phases = row.get('phases', [])
                 if not isinstance(phases, list) or len(phases) > 1024:
                     raise ValueError('Invalid phase count')
+                # Older controllers kept the last 64 individual events. Only
+                # an unmarked full window can have lost starts to that policy.
+                legacy_tail = 'phases_truncated' not in row and len(phases) == MAX_PHASE_EVENTS
+                if 'phases_truncated' in row:
+                    if type(row['phases_truncated']) is not bool or len(phases) > MAX_PHASE_EVENTS:
+                        raise ValueError('Invalid phase retention metadata')
+                    if row['phases_truncated']:
+                        counts['phase:truncated_records'] += 1
+                starts = defaultdict(int)
                 for phase in phases:
                     validate_phase(phase)
-                    if phase['status'] != 'started':
+                    key = (phase['stage'], phase['at_utc'])
+                    if phase['status'] == 'started':
+                        starts[key] += 1
+                    else:
+                        if not starts[key]:
+                            if legacy_tail:
+                                counts['phase:legacy_unmatched_completions'] += 1
+                                continue
+                            raise ValueError('Unmatched diagnostic phase completion')
+                        starts[key] -= 1
                         samples['phase_inclusive:' + phase['stage']].append(round(phase['seconds'] * 1e9))
                     if phase['stage'] == 'observe' and phase['status'] == 'started' and phase_start is None:
                         phase_start = timestamp(phase['at_utc'])
@@ -285,16 +318,38 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                             raise ValueError('Unknown profile label')
                         for name, entry in table.items():
                             count = nonnegative(entry['count'])
+                            if not count:
+                                raise ValueError('Invalid call count')
                             failed = nonnegative(entry.get('failed', 0))
                             if failed > count:
                                 raise ValueError('Invalid failure count')
+                            total = nonnegative(entry['total_ns'])
+                            if 'max_ns' in entry:
+                                maximum = nonnegative(entry['max_ns'])
+                                if not maximum <= total <= count * maximum:
+                                    raise ValueError('Impossible timed-call total')
+                            for exclusive, inclusive in (('exclusive_ns', 'total_ns'),
+                                                         ('exclusive_process_cpu_ns', 'process_cpu_ns')):
+                                if inclusive in entry:
+                                    nonnegative(entry[inclusive])
+                                if exclusive in entry:
+                                    value = nonnegative(entry[exclusive])
+                                    if inclusive in entry and value > entry[inclusive]:
+                                        raise ValueError('Exclusive call cost exceeds inclusive cost')
                             prefix = 'observation_' + group + ':' + name
-                            samples[prefix + ':inclusive_aggregate'].append(nonnegative(entry['total_ns']))
+                            samples[prefix + ':inclusive_aggregate'].append(total)
                             counts[prefix + ':count'] += count
                             counts[prefix + ':failed'] += failed
                             for key in ('request_bytes', 'response_bytes'):
                                 if key in entry:
                                     counts[prefix + ':' + key] += nonnegative(entry[key])
+                        if profile.get('attribution_schema') == 1 and profile['partition_complete'] and group in profile:
+                            part = 'rpc' if group == 'calls' else 'helpers'
+                            for field, partition in (('exclusive_ns', 'wall_partition_ns'),
+                                                     ('exclusive_process_cpu_ns', 'process_cpu_partition_ns')):
+                                if all(field in entry for entry in table.values()):
+                                    if sum(entry[field] for entry in table.values()) != profile[partition][part]:
+                                        raise ValueError('Exclusive call costs do not reconcile')
                 prior = row.get('previous_iteration_timing')
                 if prior is None:
                     missing_prior += 1
@@ -369,8 +424,8 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                         # These are aggregates for this record. Missing fields
                         # in legacy records are unknown, never zero samples.
                         samples['per_record_checkpoint:' + key].append(nonnegative(value))
-            except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as error:
-                raise ValueError(f'Invalid latency record at line {records}') from error
+            except (KeyError, TypeError, ValueError, AttributeError, ArithmeticError):
+                raise ValueError(f'Invalid latency record at line {records}') from None
     if not records:
         raise ValueError('Empty latency capture')
     for stage in NATIVE_STAGES:
@@ -553,8 +608,8 @@ def analyze_research_run(run_dir: Path, *, max_records: int = MAX_RECORDS,
                                 unavailable.add('model_inter_request_wall_or_process_cpu')
                             if gap['thread_cpu_ns'] is None:
                                 unavailable.add('model_inter_request_thread_cpu')
-            except (KeyError, TypeError, ValueError, AttributeError, UnicodeError, OverflowError) as error:
-                raise ValueError(f'Invalid verified latency event at record {records}') from error
+            except (KeyError, TypeError, ValueError, AttributeError, UnicodeError, ArithmeticError):
+                raise ValueError(f'Invalid verified latency event at record {records}') from None
     after = verify_run(run_dir, allow_incomplete=allow_incomplete,
                        max_events=max_records)
     if before != after or records != before['event_count']:

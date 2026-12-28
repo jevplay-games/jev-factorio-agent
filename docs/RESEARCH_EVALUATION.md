@@ -44,6 +44,14 @@ as ambiguous and does not become a positive backend acknowledgment.
 Unknown session, world identity, experiment condition, seed, and initial-world
 hashes remain null. A configured mock backend alone does not invent an observed
 world identity. Missing model usage and resolved model identity remain unknown.
+For a causal model response, explicit session, observation and requested-model
+evidence must agree with the corresponding request when both are present.
+Session, observation and decision IDs in `provider_identity` must agree with
+the event's own IDs. A nested session or observation ID still counts when
+the corresponding top-level ID is absent.
+Missing evidence remains unknown, and a provider's resolved model may differ
+from the requested alias. This identity check also applies to failed calls and
+when mixed treatments are allowed.
 Lifecycle-only logs without causal instrumentation cannot establish that no
 model calls occurred: their token totals remain null, even though the recorded
 subtotal is zero.

@@ -89,12 +89,65 @@ def _model_identity(row: dict, models: set[str]) -> bool:
     return invalid
 
 
-def distribution(values: list[float]) -> dict:
+def distribution(values: list[int | float]) -> dict:
     values = sorted(values)
     if not values:
         return {"count": 0, "p50": None, "p95": None, "sum": 0}
+    try:
+        total = sum(values)
+    except OverflowError:
+        raise ValueError("Invalid timing total") from None
+    if isinstance(total, float) and not math.isfinite(total):
+        raise ValueError("Invalid timing total")
     return {"count": len(values), "p50": values[(len(values) - 1) // 2],
-            "p95": values[math.floor(.95 * (len(values) - 1))], "sum": sum(values)}
+            "p95": values[math.floor(.95 * (len(values) - 1))], "sum": total}
+
+
+def _seconds(value: object, *, nanoseconds: bool = False) -> int | float:
+    """Validate a supplied measurement before it enters a distribution."""
+    if (type(value) is not int if nanoseconds else type(value) not in {int, float}):
+        raise ValueError("Invalid timing duration")
+    try:
+        seconds = value / 1_000_000_000 if nanoseconds else value
+        finite = math.isfinite(seconds)
+    except OverflowError:
+        raise ValueError("Invalid timing duration") from None
+    if not finite or seconds < 0:
+        raise ValueError("Invalid timing duration")
+    return seconds
+
+
+def _timing_samples(row: dict, samples: dict, phase_names: set[str]) -> None:
+    phases = row.get("phases", [])
+    if type(phases) is not list:
+        raise ValueError("Invalid phases")
+    for event in phases:
+        if (type(event) is not dict or type(event.get("stage")) is not str
+                or type(event.get("status")) is not str):
+            raise ValueError("Invalid phase")
+        if event["stage"] in phase_names and event["status"] == "returned":
+            samples["phase:" + event["stage"]].append(_seconds(event.get("seconds")))
+
+    profiles = row.get("observation_profiles", [])
+    if type(profiles) is not list:
+        raise ValueError("Invalid observation profiles")
+    for profile in profiles:
+        if (type(profile) is not dict or type(profile.get("schema")) is not int
+                or profile["schema"] != 1):
+            raise ValueError("Unsupported observation profile")
+        for group in ("calls", "subcalls", "native_ns"):
+            entries = profile.get(group, {})
+            if type(entries) is not dict:
+                raise ValueError("Invalid observation timing map")
+            for name, entry in entries.items():
+                if type(name) is not str or not name:
+                    raise ValueError("Invalid observation timing name")
+                if group != "native_ns":
+                    if type(entry) is not dict:
+                        raise ValueError("Invalid observation timing entry")
+                    entry = entry.get("total_ns")
+                prefix = "native" if group == "native_ns" else group
+                samples[prefix + ":" + name].append(_seconds(entry, nanoseconds=True))
 
 
 class _DigestingReader:
@@ -108,6 +161,35 @@ class _DigestingReader:
         raw = self.stream.readline(size)
         self.digest.update(raw)
         return raw
+
+
+def _snapshots(row: dict, previous_tick: int | None) -> dict:
+    """Validate available observations in producer order and return the last."""
+    snapshots = []
+    for name in ("state", "after_state"):
+        if name not in row:
+            continue
+        state = row[name]
+        if type(state) is not dict:
+            raise ValueError("Invalid gameplay snapshot")
+        tick = state.get("tick")
+        if type(tick) is not int or tick < 0:
+            raise ValueError("Invalid native tick")
+        for key in ("session_id", "world_kind"):
+            if key in state and (type(state[key]) is not str or not state[key].strip()
+                                 or state[key] != row.get(key)):
+                raise ValueError("Snapshot identity mismatch")
+        if previous_tick is not None and tick < previous_tick:
+            raise ValueError("Time/tick regression: split the capture at its epoch boundary")
+        previous_tick = tick
+        snapshots.append(state)
+    if not snapshots:
+        raise ValueError("Missing gameplay snapshot")
+    if "state" in row and "tick" in row:
+        tick = row["tick"]
+        if type(tick) is not int or tick < 0 or tick != row["state"]["tick"]:
+            raise ValueError("Record tick does not match initial snapshot")
+    return snapshots[-1]
 
 
 def analyze(path: Path) -> dict:
@@ -124,11 +206,9 @@ def analyze(path: Path) -> dict:
             timestamp = datetime.fromisoformat(row["recorded_at_utc"].replace("Z", "+00:00"))
             if timestamp.tzinfo is None:
                 raise ValueError("Timezone required for gameplay timestamps")
-            state = row.get("after_state") or row["state"]
+            state = _snapshots(row, previous["tick"] if previous is not None else None)
             factory = state.get("factory", {})
             tick = state["tick"]
-            if type(tick) is not int or tick < 0:
-                raise ValueError("Invalid native tick")
             identity = {key: row.get(key) for key in ("session_id", "world_kind", "process_id",
                         "code_revision", "policy", "target", "requested_model", "acceptance_configuration", "campaign_treatment")}
             current_signature = json.dumps(identity, sort_keys=True, allow_nan=False)
@@ -155,24 +235,7 @@ def analyze(path: Path) -> dict:
             if (runtime.get("speed") != 1 or runtime.get("tick_paused") is not False
                     or runtime.get("session_id") != row["session_id"]):
                 unknown.add("normal_speed_native_runtime")
-            for event in row.get("phases", []):
-                value = event.get("seconds")
-                if (event.get("stage") in phase_names and event.get("status") == "returned"
-                        and type(value) in {int, float} and math.isfinite(value) and value >= 0):
-                    samples["phase:" + event["stage"]].append(value)
-            for profile in row.get("observation_profiles", []):
-                if profile.get("schema") != 1:
-                    raise ValueError("Unsupported observation profile")
-                for group in ("calls", "subcalls"):
-                    for name, entry in profile.get(group, {}).items():
-                        value = entry.get("total_ns")
-                        if type(value) is not int or value < 0:
-                            raise ValueError("Invalid observation duration")
-                        samples[group + ":" + name].append(value / 1e9)
-                for name, value in profile.get("native_ns", {}).items():
-                    if type(value) is not int or value < 0:
-                        raise ValueError("Invalid native duration")
-                    samples["native:" + name].append(value / 1e9)
+            _timing_samples(row, samples, phase_names)
             if _model_identity(row, models):
                 unknown.add("model_identity_invalid")
             if row.get("status") in {"uncertain", "blocked"}:

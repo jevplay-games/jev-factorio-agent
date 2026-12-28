@@ -11,10 +11,11 @@ from copy import deepcopy
 import gzip
 import io
 import os
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
-from .acceptance_capture import RECORD_FIELDS, STATE_FIELDS, FACTORY_FIELDS, DENIED
+from .acceptance_capture import RECORD_FIELDS, STATE_FIELDS, FACTORY_FIELDS, DENIED, validate_phase_retention
 from .acceptance_io import MAX_JSON, MAX_LOG, canonical, hash_file, load_json, records, sha256, stable_read, write_new
 from .integration_evidence import (TRIAL_SCHEMA_V2, TRIAL_SCHEMA_V3,
                                    valid_input_validation_failure, validate_trial)
@@ -42,6 +43,13 @@ NATIVE_FIELDS = FACTORY_FIELDS | {'solid_routes', 'coal_supply'}
 CRITICAL = ('coal', 'solid', 'owner', 'receipt', 'funding', 'flow', 'commitment', 'pending')
 FILES = {'capture-manifest.json', 'trial.json', 'preflight.json', 'initial-checkpoint.json',
          'final-checkpoint.json', 'gameplay.jsonl.gz'}
+SOURCE_HASHES = {'source_gameplay_sha256', 'source_initial_checkpoint_sha256',
+                 'source_final_checkpoint_sha256', 'source_trial_sha256',
+                 'source_preflight_sha256'}
+MANIFEST_FIELDS = SOURCE_HASHES | {
+    'schema', 'records', 'decompressed_bytes', 'decompressed_sha256', 'source_save',
+    'projection_omissions', 'capture_complete', 'native_acceptance', 'deployment_authorized',
+}
 FEATURE_CHECKPOINTS = {
     'background_work': ('background_schema', 'background_job', 'background_attempt', 'background_step'),
     'furnace_output_buffers': ('output_buffers_schema', 'output_commitments'),
@@ -620,6 +628,10 @@ def checked_campaign_binding(initial: dict, final: dict, rows: list[dict]) -> No
                            for key in ('player_index', 'surface_index', 'force_index'))
                     or not isinstance(runtime.get('mods'), dict)):
                 raise ValueError('Capture actor identity binding missing')
+            if any(runtime[runtime_key] != epoch[epoch_key] for runtime_key, epoch_key in (
+                    ('player_index', 'actor_index'), ('surface_index', 'surface_index'),
+                    ('force_index', 'force_index'))):
+                raise ValueError('Capture actor identity differs from checkpoint epoch')
             identity = canonical({key: runtime.get(key) for key in
                                   ('session_id', 'actor_unit', 'player_index', 'surface_index',
                                    'force_index', 'mods')})
@@ -708,10 +720,37 @@ def same(left, right):
     return canonical(left) == canonical(right)
 
 
+def checked_manifest(manifest: dict, trial: dict) -> None:
+    """Validate reported provenance, without authenticating projected source files."""
+    if not isinstance(manifest, dict) or set(manifest) != MANIFEST_FIELDS or manifest['schema'] != SCHEMA:
+        raise ValueError('Invalid complete-capture schema or manifest shape')
+    def valid_hash(value):
+        return isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value) is not None
+
+    save = manifest['source_save']
+    omissions = manifest['projection_omissions']
+    if (any(not valid_hash(manifest[field]) for field in SOURCE_HASHES | {'decompressed_sha256'})
+            or type(manifest['records']) is not int or manifest['records'] <= 0
+            or type(manifest['decompressed_bytes']) is not int
+            or not 0 < manifest['decompressed_bytes'] <= MAX_LOG
+            or not isinstance(save, dict) or set(save) != {'sha256', 'bytes'}
+            or not valid_hash(save['sha256']) or type(save['bytes']) is not int or save['bytes'] <= 0
+            or not isinstance(omissions, dict)
+            or any(not isinstance(key, str) or type(count) is not int or count < 0
+                   for key, count in omissions.items())
+            or manifest['capture_complete'] is not True
+            or manifest['native_acceptance'] != 'not_accepted'
+            or manifest['deployment_authorized'] is not False
+            or manifest['source_initial_checkpoint_sha256'] != trial['initial_checkpoint_sha256']
+            or save['sha256'] != trial['initial_save_sha256']):
+        raise ValueError('Invalid complete-capture provenance or trial binding')
+
+
 def project_record(row: dict, redactor: Redactor, omissions: Counter,
                    solid_intents: list[dict] | None = None) -> dict:
     if not isinstance(row, dict):
         raise ValueError('Invalid gameplay record')
+    validate_phase_retention(row)
     unknown = set(row) - TOP_FIELDS - {'state', 'after_state', 'decision'}
     if any(any(word in key.lower() for word in CRITICAL) for key in unknown):
         raise ValueError('Unknown treatment or ownership evidence field')
@@ -824,6 +863,7 @@ def capture(*, gameplay: Path, trial_path: Path, initial_checkpoint: Path,
                 'source_preflight_sha256': sha256(preflight_raw), 'source_save': saved,
                 'projection_omissions': dict(omissions), 'capture_complete': True,
                 'native_acceptance': 'not_accepted', 'deployment_authorized': False}
+    checked_manifest(manifest, trial)
     content['capture-manifest.json'] = canonical(manifest)
     output.mkdir(mode=0o700)
     for name, value in content.items():
@@ -845,15 +885,14 @@ def verify(directory: Path) -> dict:
     if any(sha256(content[name]) != expected[name] for name in FILES):
         raise ValueError('Capture checksum mismatch')
     manifest = load_json(content['capture-manifest.json'])
-    size = manifest.get('decompressed_bytes')
-    if manifest.get('schema') != SCHEMA or type(size) is not int or not 0 < size <= MAX_LOG:
-        raise ValueError('Invalid complete-capture schema or size')
+    trial = load_json(content['trial.json'])
+    validate_trial(trial)
+    checked_manifest(manifest, trial)
+    size = manifest['decompressed_bytes']
     with gzip.GzipFile(fileobj=io.BytesIO(content['gameplay.jsonl.gz'])) as stream:
         raw = stream.read(size + 1)
     if len(raw) != size or sha256(raw) != manifest.get('decompressed_sha256'):
         raise ValueError('Projected gameplay mismatch')
-    trial = load_json(content['trial.json'])
-    validate_trial(trial)
     projected = records(raw)
     reviewed = [project_record(row, Redactor({}), Counter(), trial['solid_intents'])
                 for row in projected]
@@ -870,11 +909,6 @@ def verify(directory: Path) -> dict:
     checked_feature_ownership(initial, final, projected, trial['configuration'])
     if (trial['schema'] not in {TRIAL_SCHEMA_V2, TRIAL_SCHEMA_V3}
             or len(projected) != manifest.get('records')
-            or manifest.get('capture_complete') is not True
-            or manifest.get('native_acceptance') != 'not_accepted'
-            or manifest.get('deployment_authorized') is not False
-            or manifest.get('source_initial_checkpoint_sha256') != trial['initial_checkpoint_sha256']
-            or manifest.get('source_save', {}).get('sha256') != trial['initial_save_sha256']
             or any(cp.get('solid_intents') != trial['solid_intents']
                    or cp.get('coal_targets') != trial['coal_targets']
                    or cp.get('solid_science_policy') is not trial['configuration']['solid_science_policy']

@@ -7,6 +7,7 @@ import math
 from copy import deepcopy
 from dataclasses import replace
 
+from .fuel_service import coal_capacity
 from .service_policy import ServiceBudget, carried_stock
 
 TRANSFER_ACTIONS = {'factory_insert', 'factory_extract'}
@@ -45,8 +46,27 @@ def service_visit(planner, plan, *, max_steps: int = 3):
     view = deepcopy(snapshot)
     spendable = carried_stock(planner)
     admitted_stock = dict(spendable)
+    # A new reservation-aware ledger can invalidate a previous visit even if
+    # this attempt cannot append a step, or cannot fund the first transfer.
+    admissions = getattr(snapshot, '_paid_service_admissions', {})
+    admission_costs = getattr(snapshot, '_paid_service_admission_costs', {})
+    if isinstance(admissions, dict) and isinstance(admission_costs, dict):
+        stale = [key for key, value in admissions.items()
+                 if value.get('marker', {}).get('first_role') == role
+                 and key in admission_costs
+                 and any(count > spendable.get(item, 0)
+                         for item, count in admission_costs[key].items())]
+        for key in stale:
+            admissions.pop(key, None)
+            admission_costs.pop(key, None)
     steps, signatures = [], set()
     budget = ServiceBudget(planner, first, cell)
+    if budget.other_emergency:
+        if getattr(snapshot, '_campaign_diagnostics', False):
+            budget.rejections['other_cell_emergency'] += 1
+            return replace(plan, materials={**(plan.materials or {}), 'service_visit': {
+                **budget.summary(), 'steps': 1, 'unit_numbers': [entities[role]['unit_number']]}})
+        return plan
 
     def add(step):
         parameters = step.parameters or {}
@@ -103,8 +123,15 @@ def service_visit(planner, plan, *, max_steps: int = 3):
         low, maximum = (2, 5) if name in {'burner-inserter', 'burner-mining-drill'} else (5, 50)
         fuel = machine.get('fuel', {}).get('coal', 0)
         if fuel < low and spendable.get('coal', 0):
+            try:
+                capacity = coal_capacity(machine.get('fuel_insertable'))
+            except ValueError:
+                continue
             count = min(maximum - fuel, spendable['coal'])
-            add(planner._transfer(target, 'coal', count).steps[0])
+            if capacity is not None:
+                count = min(count, capacity)
+            if count:
+                add(planner._transfer(target, 'coal', count).steps[0])
     # Feed only real carried solids for an already configured dedicated recipe.
     # Route ownership guards reject hand-feeding an automated input cell.
     for ingredient in recipe.get('ingredients', []):
@@ -124,6 +151,8 @@ def service_visit(planner, plan, *, max_steps: int = 3):
             add(planner._transfer(source, item, count).steps[0])
     # Collect only a batch that the active planner already considers ready.
     for product in recipe.get('products', []):
+        if len(steps) >= max_steps:
+            break
         item = product['name']
         desired = max(planner.targets.get(item, 0), getattr(planner, 'demands', {}).get(item, 0))
         if not desired:
@@ -134,17 +163,19 @@ def service_visit(planner, plan, *, max_steps: int = 3):
             continue
         if pickup and pickup.steps[0].action == 'factory_extract':
             add(pickup.steps[0])
+    diagnostics = {**budget.summary(), **({'step_budget_exhausted': True}
+                   if len(steps) >= max_steps else {})}
     if len(steps) == 1:
         if getattr(snapshot, '_campaign_diagnostics', False):
             return replace(plan, materials={**(plan.materials or {}), 'service_visit': {
-                **budget.summary(), 'steps': 1, 'unit_numbers': [entities[role]['unit_number']]}})
+                **diagnostics, 'steps': 1, 'unit_numbers': [entities[role]['unit_number']]}})
         return plan
     identity = [{k: v for k, v in s.parameters.items() if k != 'receipt'}
                 | {'action': s.action} for s in steps]
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:16]
     result = replace(plan, id=f'service:{source}:{digest}', steps=tuple(steps),
                    materials={**(plan.materials or {}), 'service_visit': {
-                       **budget.summary(), 'steps': len(steps),
+                       **diagnostics, 'steps': len(steps),
                        'unit_numbers': [entities[s.parameters['role']]['unit_number'] for s in steps],
                        'paid_stock_now': {item: admitted_stock[item] for item in sorted(
                            {item for step in steps for item in (step.costs or {})})}}},
@@ -160,6 +191,16 @@ def service_visit(planner, plan, *, max_steps: int = 3):
     # including when reservations change without a new native observation.
     admissions = {key: value for key, value in admissions.items()
                   if value.get('marker', {}).get('first_role') != role}
+    admission_costs = getattr(snapshot, '_paid_service_admission_costs', {})
+    if not isinstance(admission_costs, dict):
+        admission_costs = {}
+    admission_costs = {key: value for key, value in admission_costs.items() if key in admissions}
+    costs = {}
+    for step in steps:
+        for item, count in (step.costs or {}).items():
+            costs[item] = costs.get(item, 0) + count
+    admission_costs[result.id] = costs
+    snapshot._paid_service_admission_costs = admission_costs
     admissions[result.id] = {'identity': (snapshot.session_id, snapshot.tick),
                              'marker': deepcopy(result.materials['service_visit'])}
     snapshot._paid_service_admissions = admissions

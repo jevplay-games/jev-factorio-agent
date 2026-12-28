@@ -97,9 +97,9 @@ def test_successor_private_output_cannot_win_pickup_ranking():
         "growth:iron-plate": {"chest_role": "output-chest:private"},
     }})
     state.factory["entities"] = {
-        "growth:iron-plate": machine(output={"iron-plate": 200}),
-        "output-chest:private": machine("wooden-chest", output={"iron-plate": 200}),
-        "recipe:iron-plate": machine(output={"iron-plate": 2}),
+        "growth:iron-plate": machine(unit_number=17, output={"iron-plate": 200}),
+        "output-chest:private": machine("wooden-chest", unit_number=18, output={"iron-plate": 200}),
+        "recipe:iron-plate": machine(unit_number=19, output={"iron-plate": 2}),
     }
     step = FactoryPlanner(catalog(), state, "rocket_launch")._need("iron-plate", 20).steps[0]
     assert step.parameters["role"] == "recipe:iron-plate"

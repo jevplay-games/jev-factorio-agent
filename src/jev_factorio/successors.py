@@ -100,10 +100,19 @@ def private_output(role, snapshot) -> bool:
     """Only the successor-aware planner chooses trial/preferred collections."""
     if role in ROLES:
         return True
+    private_roles = set(ROLES)
     for source, row in snapshot.factory.get('output_buffers', {}).get('sources', {}).items():
-        if source in ROLES and role == row.get('chest_role'):
-            return True
-    return False
+        if source in ROLES:
+            chest = row.get('chest_role')
+            if role == chest:
+                return True
+            private_roles.add(chest)
+    entities = snapshot.factory.get('entities', {})
+    unit = entities.get(role, {}).get('unit_number')
+    return integer(unit, 1) and any(
+        integer(private_unit, 1) and unit == private_unit
+        for private_unit in (entities.get(name, {}).get('unit_number') for name in private_roles)
+    )
 
 
 def permits(action, parameters, snapshot) -> bool:

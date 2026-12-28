@@ -10,16 +10,17 @@ import os
 from pathlib import Path
 import re
 
-from .acceptance_io import MAX_JSON, MAX_LOG, canonical, hash_file, load_json, records, sha256, stable_read, write_new
+from .acceptance_io import MAX_JSON, MAX_LOG, MAX_RECORDS, canonical, hash_file, load_json, records, sha256, stable_read, write_new
 from .dev_preflight import checkpoint_read
 from .research_log import Redactor
+from .wait_record_codec import iter_stream
 
 SCHEMA = 'jev-factorio.acceptance-capture.v1'
 FILES = {'capture-manifest.json', 'trial.json', 'preflight.json', 'initial-checkpoint.json',
          'final-checkpoint.json', 'gameplay.jsonl.gz'}
 RECORD_FIELDS = set('schema_version controller session_id world_kind target policy requested_model resolved_model '
     'run_id segment_id execution_id code_revision recorded_at_utc tick action outcome verified status reason '
-    'model_call usage completed_goals pending attempt attempt_outcomes performance phases fair_action_metrics '
+    'model_call usage completed_goals pending attempt attempt_outcomes performance phases phases_truncated fair_action_metrics '
     'capacity_evidence planning_diagnostics failure_budgets background_work background_schema background_job '
     'background_attempt capital_investment furnace_output_buffers furnace_input_belts mining_outposts '
     'process_id factory_scheduling goal history ore_side_successors buffer_evidence input_route_evidence mining_outpost_evidence successor_evidence '
@@ -65,7 +66,13 @@ def validate_trial(trial: dict) -> None:
         raise ValueError('Invalid trial configuration')
 
 
+def validate_phase_retention(row: dict) -> None:
+    if 'phases_truncated' in row and type(row['phases_truncated']) is not bool:
+        raise ValueError('Invalid phase retention metadata')
+
+
 def project_record(row: dict, redactor: Redactor, counts: Counter) -> dict:
+    validate_phase_retention(row)
     # Experimental solid corridors are not a production acceptance treatment yet.
     # Never strip their ownership/flow evidence and certify the remaining record
     # under the older trial schema. A future capture version must preserve and
@@ -134,19 +141,33 @@ def capture(*, gameplay: Path, initial_checkpoint: Path, final_checkpoint: Path,
             or preflight.get('production_vm_uuid') != trial['production_vm_uuid']):
         raise ValueError('Preflight is not bound to this trial boundary')
     raw = stable_read(gameplay, MAX_LOG)
-    rows = records(raw)
+    if not raw or not raw.endswith(b'\n'):
+        raise ValueError('Expected a bounded complete JSONL stream')
     redactor = Redactor(dict(os.environ if environ is None else environ))
     dropped = Counter()
-    projected = [project_record(row, redactor, dropped) for row in rows]
+    rows = iter_stream(io.BytesIO(raw), 'gameplay', max_line=MAX_JSON, max_records=MAX_RECORDS)
+    projected = io.BytesIO()
+    count = 0
+    while True:
+        try:
+            row = next(rows)
+        except StopIteration:
+            break
+        except ValueError as error:
+            raise ValueError('Invalid, oversized, or unreconstructable gameplay JSONL') from error
+        line = canonical(project_record(row, redactor, dropped))
+        if projected.tell() + len(line) > MAX_LOG:
+            raise ValueError('Projected gameplay exceeds capture budget')
+        projected.write(line)
+        count += 1
     # Checkpoints remain private evidence. Preserve their entire validated schema,
     # including history/ownership, while redacting recognizable secrets defensively.
     initial_safe, final_safe = redactor.clean(initial), redactor.clean(final)
-    payload = b''.join(canonical(row) for row in projected)
-    if len(payload) > MAX_LOG: raise ValueError('Projected gameplay exceeds capture budget')
+    payload = projected.getvalue()
     content = {'trial.json': canonical(redactor.clean(trial)), 'preflight.json': canonical(redactor.clean(preflight)),
         'initial-checkpoint.json': canonical(initial_safe), 'final-checkpoint.json': canonical(final_safe),
         'gameplay.jsonl.gz': gzip.compress(payload, mtime=0)}
-    manifest = {'schema': SCHEMA, 'records': len(projected),
+    manifest = {'schema': SCHEMA, 'records': count,
         'decompressed_bytes': len(payload), 'decompressed_sha256': sha256(payload),
         'source_gameplay_sha256': sha256(raw), 'source_initial_checkpoint_sha256': initial_hash,
         'source_final_checkpoint_sha256': final_hash, 'source_preflight_sha256': sha256(probe_raw),

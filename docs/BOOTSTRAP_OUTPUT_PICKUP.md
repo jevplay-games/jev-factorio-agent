@@ -50,6 +50,10 @@ iron-ore insertable headroom in the actor's main inventory. The existing coal
 capacity proof is retained. Cross-tick/session/actor, changed endpoint or
 authority, ambiguous geometry, malformed counts, unsupported quality and
 unqualified ownership are rejected before publishing the observation.
+The ownership row must also match the selected bootstrap drill's exact unit,
+position and drop point, and its output must be connected. A disconnected
+output cannot report collected ore, and a listed burner drill requires a
+selected drill. Empty worlds and drills without connected outputs remain valid.
 
 ## Planning and transfer
 
