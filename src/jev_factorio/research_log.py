@@ -963,9 +963,9 @@ class ResearchLog:
             raise ValueError("Invalid run outcome")
         _optional_text(error_type)
         with self._lock:
-            self._append("run_finished", {"outcome": outcome, "error_type": error_type})
-            self._finished = True
             try:
+                self._append("run_finished", {"outcome": outcome, "error_type": error_type})
+                self._finished = True
                 integrity = {
                     "schema": INTEGRITY_SCHEMA, "schema_version": 1, "run_id": self.run_id,
                     "manifest_hash": self._manifest_hash, "event_count": self._sequence,
@@ -977,19 +977,31 @@ class ResearchLog:
                     _write_document_at(self._directory_fd, "integrity.json", integrity)
             except BaseException:
                 self._failed = True
+                try:
+                    self.close()
+                except BaseException:
+                    pass
                 raise
-            finally:
+            else:
                 self.close()
 
     def close(self) -> None:
         with self._lock:
             self._closed = True
-            if self._stream is not None:
-                self._stream.close()
-                self._stream = None
-            if self._directory_fd is not None:
-                os.close(self._directory_fd)
-                self._directory_fd = None
+            stream, self._stream = self._stream, None
+            directory_fd, self._directory_fd = self._directory_fd, None
+            try:
+                if stream is not None:
+                    stream.close()
+            except BaseException:
+                if directory_fd is not None:
+                    try:
+                        os.close(directory_fd)
+                    except BaseException:
+                        pass
+                raise
+            if directory_fd is not None:
+                os.close(directory_fd)
 
     def __enter__(self) -> ResearchLog:
         return self
