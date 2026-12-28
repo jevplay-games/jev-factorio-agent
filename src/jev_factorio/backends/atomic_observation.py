@@ -11,6 +11,7 @@ from typing import Any
 
 from ..craft_jobs import parse_craft_actor_observation_failure
 from ..observation import parse_snapshot
+from ..research_catalog import MAX_TECHNOLOGIES
 from ..state import GameSnapshot
 
 RAW_ITEMS = frozenset({'wood', 'coal', 'iron-ore', 'copper-ore', 'stone'})
@@ -233,8 +234,9 @@ def observe_atomic(native: Any, snapshot: GameSnapshot) -> GameSnapshot:
     # this known list boundary; populated objects remain invalid evidence.
     if type(researched) is dict and not researched:
         researched = []
-    if (not isinstance(researched, list) or len(researched) > 4096
-            or any(not isinstance(v, str) or not v or len(v) > 128 for v in researched)):
+    if (not isinstance(researched, list) or len(researched) > MAX_TECHNOLOGIES
+            or any(not isinstance(v, str) or not v or len(v) > 128 for v in researched)
+            or len(set(researched)) != len(researched)):
         raise ValueError('Invalid atomic research state')
     # Publish the same validated list at both snapshot boundaries. The local
     # normalization above is otherwise lost when the factory dict is attached.
