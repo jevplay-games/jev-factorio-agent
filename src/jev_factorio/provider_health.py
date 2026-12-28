@@ -532,6 +532,39 @@ class ProviderCircuit:
                 or not math.isfinite(flight["started_at"])
                 or type(flight.get("healthy_start")) is not bool):
             raise SafetyStateError("Provider in-flight reservation is malformed")
+        phase, attempts = value["phase"], value["attempts"]
+        kind = value.get("category")
+        budget = value.get("budget_category")
+        limit = value.get("budget_limit")
+        if phase == "healthy":
+            if (attempts != 0 or kind is not None or budget is not None
+                    or limit is not None or (flight is not None and not flight["healthy_start"])):
+                raise SafetyStateError("Healthy provider circuit has conflicting budget evidence")
+        else:
+            if kind is None or (flight is not None and flight["healthy_start"]):
+                raise SafetyStateError("Provider incident has conflicting reservation evidence")
+            # Both budget fields are absent in older schema-1 records, and are
+            # explicitly cleared for a newly authorized, uncharged generation.
+            if budget is None and limit is None:
+                if attempts == 0 and phase == "cooldown" and value.get("authorization_id"):
+                    pass
+                elif "budget_category" not in value and "budget_limit" not in value:
+                    budget, limit = kind, self._limit(kind)
+                else:
+                    raise SafetyStateError("Provider incident lacks budget evidence")
+            elif budget is None or limit is None:
+                raise SafetyStateError("Provider incident has incomplete budget evidence")
+            if limit is not None:
+                # A later failure may tighten the effective limit after more
+                # attempts than that limit were already charged. Unknown crash
+                # reconciliation preserves the prior limit instead of tightening it.
+                if (limit not in {1, 3, 8} or limit > self._limit(budget)
+                        or attempts > self._limit(budget)
+                        or (kind != "unknown_outcome" and limit > self._limit(kind))
+                        or (phase == "cooldown" and attempts >= limit)
+                        or (phase == "exhausted" and attempts < limit)
+                        or attempts == 0):
+                    raise SafetyStateError("Provider circuit probe budget contradicts its phase or history")
         if outcome is not None and flight is None:
             from .provider_decision_wal import canonical_sha256
             completed_state = deepcopy(value)
