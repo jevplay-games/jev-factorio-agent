@@ -13,13 +13,14 @@ from copy import deepcopy
 from datetime import datetime, timezone
 import math
 import hashlib
+import os
 from pathlib import Path
 import re
 from types import SimpleNamespace
 
 from . import (input_routes, mining_outposts, solid_routes, coal_supply, treatment,
                downstream_recipe_witness, output_buffers)
-from .acceptance_io import MAX_JSON, MAX_LOG, canonical, load_json, records, sha256, stable_read, write_new
+from .acceptance_io import MAX_JSON, MAX_LOG, canonical, load_json, records, sha256, stable_read
 from .acceptance_boundaries import (final_successor_issues, project_history_issues,
                                     successor_history_issues)
 from .backends.solid_routes import validate_intents
@@ -1558,7 +1559,13 @@ def main(argv: list[str] | None = None) -> None:
             result = compare_files(baseline, {name: getattr(args, name) for name in names})
         else:
             result = analyze(args.gameplay, args.trial, args.initial_checkpoint, args.final_checkpoint)
-        write_new(args.output, canonical(result))
+        raw = canonical(result)
+        descriptor = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                             | getattr(os, 'O_BINARY', 0), 0o600)
+        with os.fdopen(descriptor, 'wb') as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
     except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
         parser.exit(2, 'Integration evidence invalid; no native acceptance or deployment authorization.\n')
     passed = result.get('paired_measurement_checks_passed', result.get('measurement_checks_passed', False))

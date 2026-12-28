@@ -1,11 +1,12 @@
 """Read-only integration analyzer: synthetic inputs are never native acceptance."""
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 
 import pytest
 
-from jev_factorio import integration_evidence as report
+from jev_factorio import acceptance_io, integration_evidence as report
 from jev_factorio.solid_routes import commitment
 from jev_factorio.acceptance_io import canonical
 from integration_evidence_fixtures import evidence
@@ -46,7 +47,7 @@ def publication_unavailable(monkeypatch):
     def unavailable(*args, **kwargs):
         raise OSError('Atomic publication unavailable')
 
-    monkeypatch.setattr(report, 'write_new', unavailable)
+    monkeypatch.setattr(acceptance_io, 'write_new', unavailable)
 
 
 def test_analysis_without_publication(publication_unavailable):
@@ -237,6 +238,32 @@ def test_files_validate_real_composed_checkpoint_without_loading_game(tmp_path):
     assert value['measurement_checks_passed'], value['issues']
     assert len(value['inputs_sha256']) == 4
     assert before == {name: path.read_bytes() for name, path in paths.items()}
+
+
+@pytest.mark.parametrize('unavailable', ['tmpfile', 'procfs'])
+def test_cli_report_without_atomic_capture_support(tmp_path, monkeypatch, unavailable):
+    paths = files(tmp_path)
+    output = tmp_path / 'report.json'
+    args = [item for key, path in paths.items()
+            for item in ('--' + key.replace('_', '-'), str(path))] + ['--output', str(output)]
+    real_open = os.open
+
+    def restricted_open(path, flags, *args, **kwargs):
+        tmpfile = getattr(os, 'O_TMPFILE', 0)
+        if ((unavailable == 'tmpfile' and tmpfile and flags & tmpfile == tmpfile)
+                or (unavailable == 'procfs' and str(path) == '/proc/self/fd')):
+            raise OSError('Atomic capture publication unavailable')
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, 'open', restricted_open)
+    with pytest.raises(SystemExit) as result:
+        report.main(args)
+    assert result.value.code == 0
+    assert json.loads(output.read_bytes())['measurement_checks_passed']
+    saved = output.read_bytes()
+    with pytest.raises(SystemExit) as result:
+        report.main(args)
+    assert result.value.code == 2 and output.read_bytes() == saved
 
 
 def test_cli_never_overwrites_and_does_not_echo_private_payload(tmp_path, capsys):
