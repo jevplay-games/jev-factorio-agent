@@ -33,18 +33,54 @@ def incident(tmp_path, request):
     research = tmp_path / 'research'
     writer = ResearchLog(research, RunConfiguration(backend='mock', controller='hierarchical',
         policy='jev', target='rocket_launch', mock_model=True, steps=1), environ={})
-    common = {'action_id': None, 'model_call_id': None, 'decision_id': 'decision:1',
+    common = {'trace_id': 'trace-one', 'observation_id': 'observation:1', 'action_id': None, 'model_call_id': None, 'decision_id': 'decision:1',
               'session_id': 'campaign', 'factorio_tick': 10,
               'supervisor_provenance': {'code_revision': SOURCE, 'execution_id': EXECUTION,
                                         'run_id': 'owner-run'}}
-    writer.emit('step_started', common)
-    writer.emit('observation_validated', {**common, 'accepted': True})
-    extra_event = getattr(request, 'param', None)
-    if extra_event:
-        writer.emit(extra_event, common)
-    failure = {**common, 'status': 'error', 'error': {'category': 'invalid_data'}}
-    writer.emit('candidate_set_created', failure)
-    writer.emit('step_failed', failure)
+    start = {**common, 'observation_id': None, 'factorio_tick': None}
+    observation = {**common, 'status': 'ok', 'snapshot': {'session_id': 'campaign', 'tick': 10}}
+    validated = {**common, 'accepted': True}
+    candidate = {**common, 'status': 'error', 'error': {'category': 'invalid_data'}}
+    step_failure = deepcopy(candidate)
+    variant = getattr(request, 'param', None)
+    if isinstance(variant, tuple):
+        target, key, value = variant
+        {'start': start, 'observation': observation, 'validated': validated,
+         'candidate': candidate, 'step_failure': step_failure}[target][key] = value
+    if variant == 'missing_snapshot':
+        del observation['snapshot']
+
+    def emit(kind, payload):
+        tick = payload.get('factorio_tick')
+        options = {'factorio_tick': 10 if tick is not None and type(tick) is not int else tick}
+        if isinstance(variant, dict) and variant['event'] == kind:
+            options.update(variant['overrides'])
+        writer.emit(kind, payload, **options)
+
+    if variant in ('repeated_start', 'prior_request', 'other_decision', 'other_trace', 'prior_capture'):
+        prior = dict(start)
+        if variant in ('other_decision', 'prior_capture'):
+            prior['decision_id'] = 'decision:previous'
+        if variant == 'other_trace':
+            prior['trace_id'] = 'trace-previous'
+        if variant != 'prior_request':
+            emit('step_started', prior)
+        if variant in ('prior_capture', 'other_trace'):
+            emit('observation', {**observation, 'trace_id': prior['trace_id'],
+                                 'decision_id': prior['decision_id']})
+        emit('model_request', {**prior, 'model_call_id': 'model:previous'})
+
+    emit('step_started', start)
+    if variant == 'duplicate_capture':
+        emit('observation', {**observation, 'snapshot': {**observation['snapshot'], 'inventory': {'coal': 1}}})
+    emit('observation', observation)
+    emit('observation_validated', validated)
+    if variant == 'later_rejected':
+        writer.emit('observation_validated', {**common, 'accepted': False})
+    elif variant in ('model_request', 'dispatch', 'action_completed'):
+        writer.emit(variant, common)
+    emit('candidate_set_created', candidate)
+    emit('step_failed', step_failure)
     writer.finish('error', error_type='ValueError')
     writer.close()
     console = tmp_path / 'console.log'
@@ -211,3 +247,50 @@ def test_even_pinned_checkpoint_cannot_discard_work_or_relabel_completion(incide
     options['pins']['terminal_sha256'] = hashlib.sha256(paths[2].read_bytes()).hexdigest()
     with pytest.raises(ValueError):
         recovery.prepare(*paths, **options)
+
+
+@pytest.mark.parametrize('incident', [
+    (event, key, value)
+    for event in ('start', 'observation', 'validated', 'candidate', 'step_failure')
+    for key, value in [('decision_id', 'decision:other'), ('trace_id', 'trace-other'),
+                       ('supervisor_provenance', {'run_id': 'other'})]
+] + [
+    (event, key, value)
+    for event in ('observation', 'validated', 'candidate', 'step_failure')
+    for key, value in [('observation_id', 'observation:other'),
+                       ('session_id', 'other'), ('factorio_tick', 11),
+                       ('factorio_tick', True), ('factorio_tick', 10.0)]
+] + [
+    ('candidate', 'error', {'category': 'timeout'}),
+    ('step_failure', 'error', {'category': 'timeout'}),
+    ('step_failure', 'status', 'ok'),
+    ('start', 'factorio_tick', 11),
+    ('start', 'factorio_tick', True),
+    'later_rejected', 'repeated_start', 'prior_request', 'duplicate_capture', 'prior_capture',
+    'missing_snapshot',
+    ('observation', 'snapshot', {'session_id': 'other', 'tick': 10}),
+    ('observation', 'snapshot', {'session_id': 'campaign', 'tick': 9}),
+    ('observation', 'snapshot', {'session_id': 'campaign', 'tick': 10.0}),
+] + [
+    {'event': event, 'overrides': overrides}
+    for event in ('step_started', 'observation', 'observation_validated', 'candidate_set_created', 'step_failed')
+    for overrides in [
+        {'factorio_tick': 11}, {'session_id': 'other'},
+        {'correlation': {'decision_id': 'decision:other'}},
+        {'correlation': {'action_id': 'action:1'}},
+        {'correlation': {'model_call_id': 'model:1'}},
+        {'correlation': {'plan_id': 'plan:1'}},
+    ]
+], indirect=True)
+def test_sealed_incoherent_decision_is_rejected_without_side_effects(incident):
+    paths, options, _ = incident
+    before = [path.read_bytes() for path in (paths[0], paths[2], paths[3], paths[1] / 'events.jsonl')]
+    with pytest.raises(ValueError):
+        recovery.prepare(*paths, **options)
+    assert before == [path.read_bytes() for path in (paths[0], paths[2], paths[3], paths[1] / 'events.jsonl')]
+
+
+@pytest.mark.parametrize('incident', ['other_decision', 'other_trace'], indirect=True)
+def test_unrelated_prior_activity_allows_reconciliation(incident):
+    paths, options, _ = incident
+    assert recovery.prepare(*paths, **options).status == 'blocked'
