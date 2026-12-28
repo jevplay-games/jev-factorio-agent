@@ -22,28 +22,43 @@ def _input_built(parts: dict) -> bool:
 
 
 def _check_construction(memory: CampaignMemory) -> None:
+    if memory.connector_ownership is not None:
+        for route in memory.connector_ownership['routes'].values():
+            if route['state'] != 'complete' or route['pending'] is not None:
+                raise CompletionRefused("Connector route remains unresolved")
     # Funding ends at the first paid component, even between one-step plans.
     solid = getattr(memory, 'solid_commitments', {})
     if any(solid_routes.remaining(saved) for saved in solid.values()):
         raise CompletionRefused("Solid route construction remains unfinished")
-    if coal_supply.reserved_components(getattr(memory, 'coal_commitments', {}), solid):
-        raise CompletionRefused("Coal source or corridor construction remains unfinished")
+    for saved in getattr(memory, 'coal_commitments', {}).values():
+        if (saved['parts'].keys() != coal_supply.PARTS.keys()
+                or coal_supply.matching_corridor(saved, solid) is None):
+            raise CompletionRefused("Coal source or corridor construction remains unfinished")
     if any(mining_outposts.remaining_kit(saved) for saved in
            getattr(memory, 'outpost_commitments', {}).values()):
         raise CompletionRefused("Mining outpost construction remains unfinished")
-    if any(not _input_built(saved['parts']) for saved in
-           getattr(memory, 'input_commitments', {}).values()):
-        raise CompletionRefused("Input route construction remains unfinished")
+    projects = getattr(memory, 'successor_projects', {})
+    inputs = getattr(memory, 'input_commitments', {})
+    for source, saved in inputs.items():
+        if not _input_built(saved['parts']):
+            raise CompletionRefused("Input route construction remains unfinished")
+        if source in successors.ROLES and source not in projects:
+            raise CompletionRefused("Growth input lacks a successor project")
     if any(saved['parts'].keys() != output_buffers.PARTS.keys() for saved in
            getattr(memory, 'output_commitments', {}).values()):
         raise CompletionRefused("Output buffer construction remains unfinished")
-    for source, project in getattr(memory, 'successor_projects', {}).items():
+    for source, project in projects.items():
         receipt = memory.successor_receipts.get(source)
         if (project['status'] != 'qualified' or not receipt
-                or project['source_unit'] == project['predecessor_unit']
+                or not project['source_unit'] or project['source_unit'] == project['predecessor_unit']
                 or not _input_built(receipt['input'])
                 or receipt['output'].keys() != output_buffers.PARTS.keys()):
             raise CompletionRefused("Successor project remains unresolved")
+        if source in inputs and inputs[source] != {
+            'source_unit': project['source_unit'], 'layout': receipt['input_layout'],
+            'parts': receipt['input'],
+        }:
+            raise CompletionRefused("Growth input differs from successor receipts")
         successors.validate_proofs(
             receipt['use'], receipt['qualification'], source_unit=project['source_unit'],
             started_tick=project['started_tick'], tick=memory.last_tick, required=True,

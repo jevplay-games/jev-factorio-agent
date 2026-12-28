@@ -5,8 +5,8 @@ import math
 
 ROLES = {'growth:iron-plate': 'iron-ore', 'growth:copper-plate': 'copper-ore'}
 PHASES = {'reserved', 'output_building', 'output_commissioning', 'input_building', 'producing', 'preferred'}
-USE_RECIPES = {'iron-gear-wheel', 'copper-cable', 'electronic-circuit',
-               'automation-science-pack', 'logistic-science-pack'}
+USE_YIELDS = {'iron-gear-wheel': 1, 'copper-cable': 2, 'electronic-circuit': 1,
+              'automation-science-pack': 1, 'logistic-science-pack': 1}
 MARKER = 'successor_project'
 MAX_PROJECT_TICKS = 216000
 TRIAL_LIMIT = 200
@@ -21,25 +21,47 @@ def text(value):
     return isinstance(value, str) and 0 < len(value) <= 128
 
 
+def _valid_window(proof: dict, completed_tick: int) -> bool:
+    # successors.lua samples at least 60 ticks apart and resets after
+    # 1800 ticks without progress, including on the qualifying observation.
+    samples = proof['positive_samples']
+    progress = proof['last_progress_tick'] - proof['first_tick']
+    tail = proof['last_tick'] - proof['last_progress_tick']
+    gap = proof['max_observation_gap']
+    if (samples < 3 or proof['produced'] < samples or progress + tail < 36000
+            or not 60 * samples <= progress <= 1800 * samples
+            or not 60 <= gap <= 1800 or not 0 <= tail <= 1800
+            or completed_tick >= proof['last_tick'] + 60
+            or completed_tick > proof['last_progress_tick'] + 1800):
+        return False
+
+    # Both spans end on sample boundaries. The reported maximum must
+    # occur in one span, leaving enough intervals for all positive samples.
+    def fits(span, minimum):
+        return max(minimum, (span + gap - 1) // gap) <= span // 60
+
+    return (fits(progress - gap, samples - 1) and fits(tail, 0)
+            or fits(progress, samples) and fits(tail - gap, 0))
+
+
 def validate_proofs(use: dict, proof: dict, *, source_unit: int, started_tick: int,
                     tick: int, required: bool) -> None:
     """Check downstream use and production evidence for a single source."""
-    if use and (not text(use.get('job_id')) or use.get('recipe') not in USE_RECIPES
+    if use and (not text(use.get('job_id')) or use.get('recipe') not in USE_YIELDS
                 or not integer(use.get('quantity'), 3, TRIAL_LIMIT * 200)
                 or use.get('source_unit') != source_unit or type(use.get('source_unit')) is not int
                 or not text(use.get('input_layout')) or not integer(use.get('completed_tick'))
                 or not started_tick <= use['completed_tick'] <= tick
                 or not integer(use.get('requested'), 1, 200) or type(use.get('finished')) is not int
                 or use['finished'] != use['requested'] or not isinstance(use.get('outputs'), dict)
-                or not use['outputs'] or any(not text(k) or not integer(v, 1) for k, v in use['outputs'].items())):
+                or not integer(use['outputs'].get(use['recipe']), 1)
+                or use['outputs'] != {use['recipe']: USE_YIELDS[use['recipe']] * use['finished']}):
         raise ValueError('Invalid downstream craft witness')
     if proof and (not use or any(not integer(proof.get(key)) for key in
             ('first_tick', 'last_tick', 'positive_samples', 'produced', 'source_unit', 'last_progress_tick', 'max_observation_gap'))
             or proof['source_unit'] != source_unit or proof.get('input_layout') != use['input_layout']
-            or proof.get('use_job_id') != use['job_id'] or proof['positive_samples'] < 3
-            or proof['produced'] < 3 or proof['last_tick'] - proof['first_tick'] < 36000
-            or not proof['first_tick'] <= proof['last_progress_tick'] <= proof['last_tick']
-            or proof['last_tick'] - proof['last_progress_tick'] > 1800 or proof['max_observation_gap'] > 1800
+            or proof.get('use_job_id') != use['job_id']
+            or not _valid_window(proof, use['completed_tick'])
             or not started_tick <= proof['first_tick'] <= proof['last_tick'] <= tick):
         raise ValueError('Invalid successor qualification')
     if required and not proof:

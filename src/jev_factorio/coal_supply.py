@@ -327,8 +327,9 @@ def current(row, snapshot) -> bool:
     return True
 
 
-def route_for(row, snapshot):
-    matches = [r for r in solid.routes(snapshot).values()
+def matching_corridor(row: dict, routes: dict) -> dict | None:
+    """Match the frozen source bundle independently of live route state."""
+    matches = [r for r in routes.values()
                if r["source"]["role"] == role(row["target"]["role"], "chest")]
     if not matches:
         return None
@@ -338,9 +339,16 @@ def route_for(row, snapshot):
     if (r["target"] != row["target"] or r["steps"] != row["corridor"] or r["item"] != "coal"
             or r["source"]["unit_number"] != row["parts"].get("chest", {}).get("unit_number")
             or r["source"]["position"] != row["steps"][0]["position"]
-            or r["source"]["bounds"] != row["chest_bounds"] or not solid.current(r, snapshot)):
+            or r["source"]["bounds"] != row["chest_bounds"]):
         raise ValueError("Coal corridor differs from the frozen source bundle")
     return r
+
+
+def route_for(row, snapshot):
+    route = matching_corridor(row, solid.routes(snapshot))
+    if route is not None and not solid.current(route, snapshot):
+        raise ValueError("Coal corridor differs from the frozen source bundle")
+    return route
 
 
 def reserved_components(commitments, solid_commitments) -> dict[str, int]:

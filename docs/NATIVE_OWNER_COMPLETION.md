@@ -28,13 +28,17 @@ and refuses unfinished inner or outer work. Reconciliation must clear any
 retained `async_decision` pointer before completion, even if the recorded
 disposition is terminal. Coal and solid funding and capital investments must
 be released or reconciled. Funding can clear after the first paid component.
-The preflight checks retained solid routes, coal sources and their corridors,
-mining outposts, input routes and output buffers for missing parts. Successor
-projects must be qualified with complete input and output receipts. The
-preflight checks downstream use and production evidence against the saved
-source, input layout, craft job, project start and checkpoint tick. It applies
-the same qualification thresholds as live observations. Fully built ownership
-receipts may remain. These checks establish construction
+Each retained connector must be complete with no pending cell. The preflight
+checks solid routes, coal sources, mining outposts, input routes and output
+buffers for missing parts. Each coal source must have exactly one corridor
+matching its paid chest, destination, item and planned steps.
+
+Successor projects must be qualified with complete input and output receipts.
+Any retained growth input must match its project's source unit, layout and
+paid parts. The preflight checks the craft job's exact recipe yield and
+compares the production window with the project start, craft completion and
+checkpoint ticks. It applies the same sampling and progress bounds as live
+observations. Fully built ownership receipts may remain. These checks establish construction
 from saved parts and cannot verify live material flow. The preflight does
 not authorize a child, a retry, or a state change.
 

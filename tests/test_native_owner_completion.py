@@ -247,6 +247,13 @@ def test_funding_hold_between_verified_actions_and_release(tmp_path, kind):
         unchanged(path, raw, value, allowed=paid == total)
 
     if kind == 'coal':
+        source = next(iter(value['solid_commitments'].values()))['source']
+        original = source['unit_number']
+        source['unit_number'] = 999999
+        raw = save(path, value)
+        load_checkpoint_bytes(raw, value['session_id'], value['target'], checkpoint_path=path)
+        unchanged(path, raw, value, allowed=False)
+        source['unit_number'] = original
         # Both sources are paid but one receiving corridor is missing.
         value['solid_commitments'].popitem()
         raw = save(path, value)
@@ -331,6 +338,17 @@ def test_successor_project_holds_and_qualified_receipts(tmp_path, status):
     ('use', {'input_layout': 'another-layout'}),
     ('use', {'finished': 2}),
     ('use', {'outputs': {}}),
+    ('use', {'outputs': {'coal': 3}}),
+    ('use', {'outputs': {'iron-gear-wheel': 4}}),
+    ('use', {'outputs': {'iron-gear-wheel': 3, 'coal': 1}}),
+    ('use', {'recipe': 'copper-cable', 'outputs': {'copper-cable': 3}}),
+    ('use', {'completed_tick': 36360}),
+    ('qualification', {'positive_samples': 3}),
+    ('qualification', {'produced': 3}),
+    ('qualification', {'positive_samples': 601, 'produced': 601}),
+    ('qualification', {'max_observation_gap': 59}),
+    ('qualification', {'last_progress_tick': 36299}),
+    ('qualification', {'positive_samples': 600, 'produced': 600}),
     ('use', {'quantity': 2}),
     ('use', {'completed_tick': 108001}),
     ('qualification', {'source_unit': 999}),
@@ -362,3 +380,65 @@ def test_qualified_successor_requires_consistent_proof(tmp_path, section, change
     raw = save(path, value)
     load_checkpoint_bytes(raw, value['session_id'], value['target'], checkpoint_path=path)
     unchanged(path, raw, value, allowed=False)
+
+
+@pytest.mark.parametrize('state', ['building', 'fault', 'complete'])
+def test_connector_completion(tmp_path, state):
+    from test_connector_checkpoint import RECEIPT, fixture, reconcile
+
+    memory, snapshot, native = fixture()
+    reconcile(memory, snapshot, native, resume=True)
+    route = memory.connector_ownership['routes'][RECEIPT]
+    route.update(state=state, owned=state == 'complete')
+    if state == 'building':
+        route.update(pending=1, paid=0)
+        route['cells'][0].update(paid=False, unit_number=None)
+    value = asdict(CampaignMemory(snapshot.session_id, 'rocket_launch', status='completed',
+                                  connector_ownership=memory.connector_ownership))
+    path = tmp_path / 'connector.json'
+    raw = save(path, value)
+    load_checkpoint_bytes(raw, value['session_id'], value['target'], checkpoint_path=path)
+    unchanged(path, raw, value, allowed=state == 'complete')
+
+
+@pytest.mark.parametrize('change', ['none', 'layout', 'unit', 'parts', 'missing'])
+def test_growth_input_matches_project(tmp_path, change):
+    from test_acceptance_regression_gates import successor_boundary, GROWTH
+
+    value, _ = successor_boundary()
+    value['status'] = 'completed'
+    receipt = value['successor_receipts'][GROWTH]
+    route = {'layout': receipt['input_layout'], 'source_unit': 17, 'parts': dict(receipt['input'])}
+    value['input_commitments'][GROWTH] = route
+    if change == 'layout':
+        route['layout'] = 'input:17:2'
+    elif change == 'unit':
+        route['source_unit'] = 999999
+    elif change == 'parts':
+        route['parts']['belt:2'] = dict(role='extra', unit_number=999999, receipt='extra', paid=1)
+    elif change == 'missing':
+        value['successor_projects'].clear()
+        value['successor_receipts'].clear()
+    path = tmp_path / 'growth.json'
+    raw = save(path, value)
+    load_checkpoint_bytes(raw, value['session_id'], value['target'], checkpoint_path=path)
+    unchanged(path, raw, value, allowed=change == 'none')
+
+
+@pytest.mark.parametrize('progress, completed, allowed', [
+    (36300, 36359, True), (34500, 36300, True), (34500, 36301, False),
+])
+def test_successor_cable_yield_and_sampling_limits(tmp_path, progress, completed, allowed):
+    from test_acceptance_regression_gates import successor_boundary, GROWTH
+
+    value, _ = successor_boundary()
+    value['status'] = 'completed'
+    source = 'growth:copper-plate'
+    for field in ('successor_projects', 'successor_receipts'):
+        value[field][source] = value[field].pop(GROWTH)
+    receipt = value['successor_receipts'][source]
+    receipt['qualification']['last_progress_tick'] = progress
+    receipt['use'].update(recipe='copper-cable', quantity=3, outputs={'copper-cable': 6},
+                          completed_tick=completed)
+    path = tmp_path / 'successor.json'
+    unchanged(path, save(path, value), value, allowed=allowed)
