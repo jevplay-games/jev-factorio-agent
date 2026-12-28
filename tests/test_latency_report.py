@@ -218,3 +218,33 @@ def test_profiled_nested_calls_and_failures_reach_report(tmp_path):
     assert result['counts']['observation_subcalls:entities:count'] == 2
     assert result['distributions']['observation_calls:other:exclusive_aggregate']['count'] == 1
     assert 'private-' not in json.dumps(result)
+
+
+@pytest.mark.parametrize('group,method', [('calls', 'rpc'), ('subcalls', 'subcall')])
+@pytest.mark.parametrize('clock', ['wall', 'cpu'])
+def test_incomplete_label_timings_excluded_but_zero_and_legacy_kept(tmp_path, group, method, clock):
+    ordered = [0, 10, 14, 15]
+    regressed = [0, 10, 5, 15]
+    zero = [0, 10, 10, 15]
+
+    def measured(wall, cpu):
+        profile = ObservationProfile(iter(wall).__next__, iter(cpu).__next__)
+        getattr(profile, method)('other', lambda: None)
+        return profile.summary()
+
+    bad = measured(regressed, ordered) if clock == 'wall' else measured(ordered, regressed)
+    assert bad['partition_complete'] is False
+    legacy = measured(ordered, ordered)
+    del legacy['attribution_schema']
+    del legacy['partition_complete']
+    row = {'observation_profiles': [bad, measured(zero, zero), legacy]}
+    result = analyze(write(tmp_path/'log', [row]))
+    counts = result['counts']
+    assert counts[f'observation_{group}:other:count'] == 3
+    for metric in ('inclusive_aggregate', 'exclusive_aggregate',
+                   'process_cpu_aggregate', 'exclusive_process_cpu_aggregate'):
+        label = f'observation_{group}:other:{metric}'
+        assert result['distributions'][label] == distribution([0, 4])
+        assert counts[label + ':unavailable'] == 1
+        assert counts[f'observation_{group}:{metric}:complete_profiles'] == 2
+        assert counts[f'observation_{group}:{metric}:incomplete_profiles'] == 1

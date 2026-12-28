@@ -85,10 +85,16 @@ the corresponding RPC or helper partition when the table and all its exclusive
 values are present and the partition is complete. CPU covers the whole Python
 process, not the native server.
 
-The per-label `unavailable` counts cover entries missing a metric. Per-group
+When an attributed profile marks its partition incomplete, either clock may
+have gone backwards and the profiler may have clamped a duration to zero.
+The report excludes all label timings from that profile, counts each present
+table as incomplete for every metric, and retains call, failure and byte counts.
+Legacy profiles without an attribution schema still contribute supplied timings.
+
+The per-label `unavailable` counts cover missing and excluded timings. Per-group
 `complete_profiles`, `incomplete_profiles`, and `missing_profiles` distinguish
 complete tables, partial tables, and absent tables for each metric. An absent
-label or missing field is not a measured zero; a present zero is a sample.
+label or missing field is not a measured zero; a zero from an eligible profile is a sample.
 Counts and timings have a per-counter limit of 10^15. Medians use the middle
 pair mean and p95 uses nearest rank. The report does not infer helper retry
 counts, backoff, or transport time from these measurements.

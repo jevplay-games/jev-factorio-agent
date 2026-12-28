@@ -268,6 +268,7 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                             raise ValueError('Native profiler stage exceeds budget')
                         samples['observation_native_stage:' + stage + ':nested'].append(value)
                         counts['observation_native_stage:' + stage + ':available'] += 1
+                    label_timings_available = True
                     if 'attribution_schema' not in profile:
                         legacy += 1
                     elif type(profile['attribution_schema']) is not int or profile['attribution_schema'] != 1:
@@ -298,6 +299,8 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                                     'unattributed_wall_ns')):
                                 raise ValueError('Incomplete partition contains measurements')
                             incomplete += 1
+                            # Either clock may have regressed and left clamped label durations.
+                            label_timings_available = False
                     for group, category in (('calls', 'rpc'), ('subcalls', 'helpers')):
                         table = profile.get(group)
                         if table is None and group not in profile:
@@ -324,7 +327,7 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                                     raise ValueError('Exclusive duration exceeds inclusive duration')
                             prefix = 'observation_' + group + ':' + name
                             for key, metric in LABEL_METRICS.items():
-                                if key in values:
+                                if label_timings_available and key in values:
                                     samples[prefix + ':' + metric].append(values[key])
                                 else:
                                     counts[prefix + ':' + metric + ':unavailable'] += 1
@@ -338,7 +341,7 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                                     if key != 'max_ns':
                                         counts[prefix + ':' + key] += value
                         for key, metric in LABEL_METRICS.items():
-                            complete = all(key in entry for entry in table.values())
+                            complete = label_timings_available and all(key in entry for entry in table.values())
                             status = 'complete_profiles' if complete else 'incomplete_profiles'
                             counts['observation_' + group + ':' + metric + ':' + status] += 1
                             partition = {'exclusive_ns': 'wall_partition_ns',
@@ -451,7 +454,7 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                 'missing_iteration_indices': 'not_represented_in_input_since_index_1_including_prefix; not_proof_of_runtime_loss',
                 'thread_cpu': 'current_python_thread_not_native_server_cpu',
                 'observation_exclusive': 'within_each_single_ordered_observation_only',
-                'observation_labels': 'each sample aggregates one label within one observation, not individual calls; inclusive helper and nested RPC times overlap and are not additive; absent fields are unknown',
+                'observation_labels': 'each sample aggregates one label within one observation, not individual calls; inclusive helper and nested RPC times overlap and are not additive; absent fields and timings from incomplete partitions are unavailable',
                 'observation_native_stage': 'native_profiler_elapsed_when_available; nested_within_observation_rpc_not_additive_to_wall_or_cpu',
                 'phase_inclusive': 'nested_phase_durations_not_additive',
                 'per_record': 'per_record_aggregates_not_individual_call_quantiles',
