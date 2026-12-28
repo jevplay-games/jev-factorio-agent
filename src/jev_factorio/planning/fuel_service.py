@@ -136,8 +136,6 @@ def service_plan(planner, primary: str, source: str | None, path, acquire):
             ready = entities.get(outpost_role(item, 'chest'), {}).get('output', {}).get(item, 0)
             if needed > 0 and _quantity(ready) < needed:
                 add(outpost_role(item, 'drill'))
-    if not due or len(due) > MAX_CONSUMERS:
-        raise ValueError('Fuel service group unavailable or over budget')
     origin = position(snapshot.player_position)
     primary_point = position(entities[primary].get('position'))
     candidates = []
@@ -179,6 +177,9 @@ def service_plan(planner, primary: str, source: str | None, path, acquire):
             continue
         if sum(r['deficit'] for r in consumers) + selected['deficit'] > MAX_COAL_TARGET:
             deferred['acquisition_budget'] += 1
+            continue
+        if len(consumers) >= MAX_CONSUMERS:
+            deferred['consumer_limit'] += 1
             continue
         consumers.append(selected)
         if leg is not None:
