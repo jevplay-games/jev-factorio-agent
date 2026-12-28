@@ -284,7 +284,7 @@ def validate_timing(value: object) -> dict:
         if 'iteration' not in phases or phases['iteration']['calls'] != 1:
             raise ValueError('Missing iteration root')
         if phases['iteration']['failed'] != int(value['status'] == 'error'):
-            raise ValueError('Iteration status does not reconcile')
+            raise ValueError('Iteration root outcome does not match status')
         native_rows = [phases.get(name, {'calls': 0, 'failed': 0})
                        for name in ('native_command', 'native_batch')]
         if (any(row['calls'] != value['native_io'][key]
@@ -305,8 +305,12 @@ def validate_timing(value: object) -> dict:
         raise ValueError('Invalid timing gap')
     numeric({k:gap[k] for k in ('sleep_calls','sleep_failed','requested_sleep_ns')}, ('sleep_calls','sleep_failed','requested_sleep_ns'))
     if gap['sleep_failed']>gap['sleep_calls']:raise ValueError('Invalid sleep counters')
+    if gap['sleep_calls'] == 0 and gap['requested_sleep_ns'] != 0:
+        raise ValueError('Sleep requested without a call')
     if gap['complete']:
         for key in ('total_ns','intentional_sleep_ns','other_gap_ns'):numeric(gap[key],CLOCKS)
+        if gap['sleep_calls'] == 0 and any(gap['intentional_sleep_ns'][c] for c in CLOCKS):
+            raise ValueError('Measured sleep without a call')
         if any(gap['total_ns'][c] != gap['intentional_sleep_ns'][c]+gap['other_gap_ns'][c] for c in CLOCKS):
             raise ValueError('Timing gap does not reconcile')
     elif any(gap[key] is not None for key in ('total_ns','intentional_sleep_ns','other_gap_ns')):
