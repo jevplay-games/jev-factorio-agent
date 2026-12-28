@@ -35,9 +35,21 @@ def independent_candidates(goal, snapshot, catalog, job: CraftJob | None = None,
         for item, amount in job.outputs.items():
             view.inventory[item] = max(view.inventory.get(item, 0), job.baseline[item] + amount)
     ledger = SupplyLedger.capture(snapshot, catalog, job=job)
+    # Only these built-in constructors are known to forward the private keyword.
+    # Unknown/custom constructors retain their original calling convention.
+    from .output_buffers import OutputBufferPlanner
+    from .input_routes import InputRoutePlanner
+    from .mining_outposts import MiningOutpostPlanner
+    from .successors import SuccessorPlanner
+    compatible = planner_type in (ReadyWorkPlanner, OutputBufferPlanner,
+                                  InputRoutePlanner, MiningOutpostPlanner, SuccessorPlanner)
+
     def new_planner():
-        worker = planner_type(catalog, view, goal)
-        worker.ledger = ledger
+        if compatible:
+            worker = planner_type(catalog, view, goal, _decision_ledger=ledger)
+        else:
+            worker = planner_type(catalog, view, goal)
+            worker.ledger = ledger
         worker.allow_service_visits = False
         return worker
     candidates = []
@@ -60,10 +72,10 @@ def independent_candidates(goal, snapshot, catalog, job: CraftJob | None = None,
             pass
     probes = 0
     if goal == "rocket_launch":
-        due_rows = {row["item"]: row for row in
-                    research_schedule(snapshot, catalog, early=job is not None)
-                    if row["due"]}
-        for item, amount in research_demands(snapshot, catalog, early=job is not None):
+        schedule = research_schedule(snapshot, catalog, early=job is not None)
+        due_rows = {row["item"]: row for row in schedule if row["due"]}
+        demands = [(row["item"], row["amount"]) for row in schedule if row["due"]]
+        for item, amount in demands:
             if job and item in job.outputs:
                 continue
             try:

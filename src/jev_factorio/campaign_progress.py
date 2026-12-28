@@ -30,6 +30,19 @@ class ReplenishmentHistory:
         self._seen = deque(maxlen=4096)
         self.research = None
         self._last_tick = None
+        self._lab_unit = None
+
+    def _bind_lab(self, snapshot):
+        entities = snapshot.factory.get("entities")
+        lab = entities.get("utility:lab") if isinstance(entities, dict) else None
+        unit = lab.get("unit_number") if isinstance(lab, dict) else None
+        if type(unit) is not int or unit <= 0:
+            unit = None
+        if unit is None or unit != self._lab_unit:
+            self.pending.clear()
+            self.samples.clear()
+        self._lab_unit = unit
+        return unit is not None
 
     def _advance_tick(self, tick):
         if self._last_tick is not None and tick < self._last_tick:
@@ -43,11 +56,15 @@ class ReplenishmentHistory:
             self.session = snapshot.session_id
             self.pending.clear(); self.samples.clear(); self.deliveries.clear(); self._seen.clear()
             self._last_tick = None
+            self._lab_unit = None
         self._advance_tick(snapshot.tick)
+        lab_known = self._bind_lab(snapshot)
         research = snapshot.factory.get("research", "")
         if self.research != research:
             self.pending.clear()
             self.research = research
+        if not lab_known:
+            return self.evidence(snapshot.tick)
         rows = research_schedule(snapshot, catalog)
         needed = {row["item"] for row in rows if row["due"]}
         self.pending = {item: start for item, start in self.pending.items()
@@ -59,6 +76,7 @@ class ReplenishmentHistory:
     def delivered(self, step, snapshot, attempt_id):
         if snapshot.session_id == self.session:
             self._advance_tick(snapshot.tick)
+            self._bind_lab(snapshot)
         parameters = step.parameters or {}
         if (step.action != "factory_insert" or parameters.get("role") != "utility:lab"
                 or snapshot.session_id != self.session or attempt_id in self._seen
@@ -73,10 +91,10 @@ class ReplenishmentHistory:
         if start is None:
             return
         ticks, seconds = snapshot.tick - start[0], self.clock() - start[1]
-        if ticks <= 0 or not math.isfinite(seconds) or seconds <= 0:
+        if not 0 < ticks <= 216000 or not math.isfinite(seconds) or seconds <= 0:
             return
         rows = self.samples.setdefault(item, deque(maxlen=16))
-        rows.append({"lead_ticks": min(216000, ticks), "wall_seconds": seconds,
+        rows.append({"lead_ticks": ticks, "wall_seconds": seconds,
                      "observed_tick": snapshot.tick, "delivered": amount})
 
     def evidence(self, tick):
@@ -140,9 +158,15 @@ class ProgressMonitor:
                     if right.get(k, 0) != left.get(k, 0)}
         material, consumption, delivery = delta("produced"), delta("consumed"), delta("delivered")
         technology_progress = bool(current["researched"] - baseline["researched"])
+        research_known = bool(research) and all(
+            row["research"] == research and row["progress"] is not None
+            for row in self.history
+        ) and all(
+            left["progress"] <= right["progress"]
+            for left, right in zip(self.history, list(self.history)[1:])
+        )
         research_progress = technology_progress or (
-            research == baseline["research"] and progress is not None
-            and baseline["progress"] is not None and progress > baseline["progress"])
+            research_known and progress > baseline["progress"])
         science_consumed = sum(v for k, v in (consumption or {}).items() if k in SCIENCE)
         science_delivered = sum(v for k, v in (delivery or {}).items() if k in SCIENCE)
         from .planning.scheduling import research_schedule
@@ -178,9 +202,9 @@ class ProgressMonitor:
             "science_consumed_per_actor_minute": science_consumed * 60 / elapsed if elapsed and consumption is not None else None,
             "science_delivered_per_actor_minute": science_delivered * 60 / elapsed if elapsed else None,
             "science_consumed_per_decision": science_consumed / observed_decisions if observed_decisions and consumption is not None else None,
-            "research_progress_known": progress is not None and baseline["progress"] is not None and research == baseline["research"],
+            "research_progress_known": research_known,
             "no_research_progress_alert": complete and bool(research) and not research_progress
-                and progress is not None and baseline["progress"] is not None and research == baseline["research"],
+                and research_known,
             "no_material_progress_alert": complete and material is not None and not any(v > 0 for v in material.values()),
             "no_science_consumption_alert": complete and bool(research) and consumption is not None and science_consumed <= 0,
             "counter_epoch_reset": bool(reset), "native_victory": snapshot.victory is True and snapshot.world_kind == "fle"
