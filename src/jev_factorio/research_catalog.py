@@ -304,14 +304,15 @@ class Tree:
     def _milestones(self) -> list[dict]:
         """Essential technologies on the path (2.0+), else science-pack unlocks and goals (1.1)."""
         rows = {}
-        for pack in self.packs:
-            if self.unlocker[pack] is None and self.rank[pack] == 0:
-                rows[pack] = {"key": pack, "kind": "research", "title": pack_title(pack), "start": True, "depth": -1}
         keys = [t for t in self._essential() if t in self.path] or [
             t for t in self.unlocker.values() if t in self.path] + self.goals
         for name in keys:
             rows.setdefault(name, {"key": name, "kind": "research", "title": self._label(name),
                                    "depth": self._depth[name]})
+        for pack in self.packs:
+            if self.catalog["science_packs"].get(pack, {}).get("from_start"):
+                rows.setdefault(pack, {"key": pack, "kind": "research", "title": pack_title(pack),
+                                       "start": True, "depth": -1})
         return sorted(rows.values(), key=lambda r: (r["depth"], r["key"]))
 
     def _label(self, name: str) -> str:
