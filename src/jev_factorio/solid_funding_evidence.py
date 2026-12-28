@@ -10,6 +10,7 @@ from __future__ import annotations
 from copy import deepcopy
 import hashlib
 import json
+import re
 from dataclasses import asdict
 from collections import Counter
 from types import SimpleNamespace
@@ -324,7 +325,11 @@ def _bill_deferral_matches(record, selected):
         return False
     shared = row.get('shared_bill_craft')
     start = row.get('craft_start_evidence')
+    demands = shared.get('bounded_workload_demands') if isinstance(shared, dict) else None
     return (isinstance(shared, dict) and isinstance(start, dict)
+            and isinstance(demands, dict)
+            and type(demands.get(local['item'])) is int
+            and demands[local['item']] >= local['inventory_target']
             and shared.get('basis') == 'current_catalog_shared_material_bill_and_native_recipe'
             and shared.get('forecast_is_not_paid_stock_or_completed_output') is True
             and shared.get('background_overlap_requires_native_admission') is True
@@ -343,6 +348,30 @@ def _bill_deferral_matches(record, selected):
                 'crafting_queue_empty', 'craft_job_protocol_ready',
                 'native_receipt_required_for_completion'))
             and _same(start.get('expected_products_after_native_verification'), {step.item: produced}))
+
+
+def _deferred_gather_matches(record, plan_id, selected):
+    """Check identity facts retained for the otherwise uncaptured gather."""
+    from .planning.factory import FactoryPlanner
+
+    match = re.fullmatch(
+        r'factory:factory_gather:(wood|coal|iron-ore|copper-ore|stone):target:([1-9][0-9]*):site:(.+?)(?::remainder-quantity:([1-9][0-9]*))?',
+        plan_id)
+    if not match:
+        return False
+    resource, target_text, site, remainder = match.groups()
+    snapshot = GameSnapshot(**record['state'])
+    carried = snapshot.inventory.get(resource, 0)
+    target = int(target_text)
+    if (resource not in snapshot.nearby_resources or resource == selected.steps[0].item
+            or type(carried) is not int or carried < 0 or not 0 < target - carried <= (1 if resource == 'wood' else 50)
+            or remainder is not None and int(remainder) != target - carried):
+        return False
+    # Use the planner's canonical site encoding and validation, including wood.
+    planner = FactoryPlanner.__new__(FactoryPlanner)
+    planner.factory = snapshot.factory
+    identity = planner._fair_resource_identity(resource, target)
+    return identity == f'{resource}:target:{target}:site:{site}'
 
 
 def _ordinary_frontier_matches(record: dict, definition: dict, budgets: dict,
@@ -386,7 +415,16 @@ def _ordinary_frontier_matches(record: dict, definition: dict, budgets: dict,
                 stable = {legacy: initial_attribution[legacy]} if legacy in initial_attribution else {}
                 counts = {not stable: connection_identity.connection_failures(plan_id, budgets, stable)}
             else:
-                counts[True] = max(direct, floor)
+                counts = {True: max(direct, floor)}
+                for attribution in (initial_attribution, final_attribution):
+                    if legacy not in attribution:
+                        continue
+                    try:
+                        connection_identity.validate_attribution({legacy: attribution[legacy]}, budgets)
+                    except ValueError:
+                        continue
+                    counts[False] = direct
+                    break
 
         # An uncaptured alternative could be a site-aggregated service gather.
         coal = direct
@@ -454,7 +492,8 @@ def _ordinary_frontier_matches(record: dict, definition: dict, budgets: dict,
                 or sum(remaining.values()) != 2 or len(deferred) != 1
                 or deferred[0] == key or len(selected.steps) != 1
                 or selected.steps[0].action != 'factory_craft_job'
-                or committed or not _bill_deferral_matches(record, selected)):
+                or committed or not _bill_deferral_matches(record, selected)
+                or not _deferred_gather_matches(record, deferred[0], selected)):
             return False
     elif reason is not None:
         return False

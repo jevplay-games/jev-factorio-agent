@@ -375,3 +375,50 @@ def test_real_deferral_and_observable_conditions(bill_deferral):
             diag['candidate_frontier'][0]['sha256'] = fingerprint(plan)
         else: diag['deferred_plan_ids'] = []
         assert not _ordinary_frontier_matches(altered, plan, {}, {}, {}, funding), change
+
+
+def test_changed_receipt_must_be_funded_at_selection(ordinary_frontier):
+    _, record, _ = deepcopy(ordinary_frontier)
+    definition = next(e['definition'] for e in record['history']
+                      if e.get('kind') == 'plan_committed' and e['plan'] == record['decision']['plan_id'])
+    diag = record['planning_diagnostics']
+    legacy = 'factory:factory_connect:'
+    a, b = [legacy + letter * 64 for letter in 'ab']
+    diag['generated_plan_ids'].append(a)
+    diag['eligible_plan_ids'].append(a)
+    receipt = {legacy: {'count': 3, 'allocations': {b: 3}, 'evidence': 'verified'}}
+    budgets = {'exhausted-craft': 2, legacy: 3, b: 0}
+    assert not _ordinary_frontier_matches(record, definition, budgets, {}, receipt, None)
+    budgets[b] = 3
+    assert _ordinary_frontier_matches(record, definition, budgets, {}, receipt, None)
+
+
+@pytest.mark.parametrize('change', ['no_resources', 'wrong_resource', 'no_target', 'wrong_site', 'inventory', 'craft_id'])
+def test_deferred_gather_requires_observed_identity(bill_deferral, change):
+    record, plan = bill_deferral
+    d = record['planning_diagnostics']
+    gather = d['deferred_plan_ids'][0]
+    if change == 'no_resources': record['state']['nearby_resources'] = {}
+    elif change == 'wrong_resource': record['state']['nearby_resources'].pop('iron-ore')
+    elif change == 'no_target': record['state']['factory']['fair_resource_targets'].pop('iron-ore')
+    elif change == 'wrong_site': record['state']['factory']['fair_resource_targets']['iron-ore']['position']['x'] += 1
+    elif change == 'inventory': record['state']['inventory']['iron-ore'] = 10000
+    else:
+        for field in ('generated_plan_ids', 'eligible_plan_ids', 'deferred_plan_ids'):
+            d[field] = ['factory:factory_craft:stone' if x == gather else x for x in d[field]]
+    assert not _ordinary_frontier_matches(record, plan, {}, {}, {}, None)
+
+
+@pytest.mark.parametrize('demand', [None, {}, {'lab': 0}, {'lab': True}, {'lab': 1.0}, {'lab': -1}])
+def test_bill_deferral_requires_bounded_local_demand(bill_deferral, demand):
+    record, plan = bill_deferral
+    shared = record['planning_diagnostics']['candidate_evidence'][plan['id']]['shared_bill_craft']
+    shared['bounded_workload_demands'] = demand
+    assert not _ordinary_frontier_matches(record, plan, {}, {}, {}, None)
+
+
+def test_bill_deferral_allows_additional_horizon_demand(bill_deferral):
+    record, plan = bill_deferral
+    shared = record['planning_diagnostics']['candidate_evidence'][plan['id']]['shared_bill_craft']
+    shared['bounded_workload_demands'] = {'lab': 2, 'other': 3}
+    assert _ordinary_frontier_matches(record, plan, {}, {}, {}, None)
