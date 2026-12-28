@@ -113,7 +113,7 @@ def _validate_call_table(table: dict, *, cpu: bool = False) -> None:
         count, total, maximum = value['count'], value['total_ns'], value['max_ns']
         if (not _nonnegative_int(count) or count < 1
                 or not _nonnegative_int(total) or not _nonnegative_int(maximum)
-                or maximum > total):
+                or maximum > total or total > count * maximum):
             raise ValueError('Invalid nonnegative performance counter')
         _mean_ns(total, count)
         if not cpu:
@@ -168,6 +168,9 @@ def _validate_performance_record(row: dict) -> tuple[dict, list[tuple[str, int]]
     cpu_calls = metrics.get('cpu_calls')
     if 'cpu_calls' in metrics:
         _validate_call_table(cpu_calls, cpu=True)
+        for name, value in cpu_calls.items():
+            if name not in calls or value['count'] > calls[name]['count']:
+                raise ValueError('CPU call count exceeds corresponding wall calls')
     if 'cpu_clock' in metrics and metrics['cpu_clock'] != CPU_CLOCK:
         raise ValueError('Unsupported CPU clock')
 

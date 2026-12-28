@@ -36,13 +36,15 @@ subsequent service decision recomputes from fresh facts.
 
 `FuelHistory` consumes already validated controller observations. It creates no
 extra backend calls, checkpoints, native state or persistent identity. It keeps
-at most 64 consumers and 17 samples per consumer, scans at most 512 entity rows,
-and requires at least 600 ticks and two positive depletion intervals. The context
+at most 64 consumers, 17 samples and one latest observation per consumer, scans
+at most 512 entity rows, and requires at least 600 ticks and two positive
+depletion intervals. The context
 is bound to the session, world/version, actor, player, surface and force, plus
 native consumer identity, type and position. Refills, empty/censored fuel,
 identity changes, conflicting aliases, missing/invalid fields, regressing clocks,
-gaps over 7,200 ticks and ambiguous/prepared mutations discard history. Restart
-starts cold. The dynamic snapshot attribute is excluded from `for_jev()`.
+gaps over 7,200 ticks and ambiguous/prepared mutations discard history. Refill
+and same-tick conflict detection use the latest observation, including
+observations between spaced samples. Restart starts cold. The dynamic snapshot attribute is excluded from `for_jev()`.
 
 The rate is explicitly an **observed inventory-depletion proxy**, not an
 attributed burner-consumption counter. Simultaneous consumption and insertion

@@ -63,6 +63,13 @@ or native Factorio acceptance.
 The CLI prints a small `async_decisions` status object and includes the same
 non-secret mode/provider/deadline/queue information in the controller
 initialization event. It does not print credentials or request contents.
+When research logging is enabled, the allowlisted manifest records
+`async_decisions` and `async_decision_timeout_seconds`: the latter is the
+effective decision deadline, including the 30-second default, even for the
+offline mock. Synchronous runs record `false` and `null`. Historical manifests
+may omit both fields; their deadline remains unknown and is not inferred or
+rewritten. These settings do not record checkpoint paths, credentials, or
+provider endpoints. Async mode cannot be combined with two-stage decisions.
 When `--dashboard-events` observes an async run, its backend adapter preserves
 the existing identity only for a recognized `MockBackend`; async admission then
 uses the same mock session and process-local transport lock as the unobserved

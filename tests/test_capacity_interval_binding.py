@@ -116,3 +116,16 @@ def test_unqualified_or_changed_interval_evidence(tmp_path, mutation):
     report = audit.compare_samples(before, after)
     assert report['interval_target_binding']['state'] == expected
     assert '/private/' not in json.dumps(report)
+
+
+def test_over_budget_first_membership_leaves_explicit_interval_unknown(tmp_path):
+    proc, cg, leaf = fixture_tree(tmp_path)
+    membership = proc / 'self' / 'cgroup'
+    membership.write_text('0::/' + '/'.join(['x'] * audit.MAX_LEVELS) + '\n')
+    before = sample(proc, cg, leaf=leaf)
+    membership.write_text('0::/vm/agent\n')
+    report = audit.compare_samples(before, sample(proc, cg, leaf=leaf))
+    assert report['interval_target_binding']['state'] == 'unknown'
+    assert report['target_binding']['state'] == 'observed_stable'
+    assert report['capacity']['scope'] == 'observed_target_membership'
+    assert report['levels'][1]['cpu_stat_delta']['usage_usec']['state'] == 'measured'

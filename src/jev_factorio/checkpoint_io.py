@@ -286,39 +286,56 @@ def save_checkpoint(memory, path: Path | None) -> None:
         if (cache is not None and len(cache) == 4 and cache[0] == path
                 and cache[2] is not None):
             began = time.perf_counter_ns()
-            with span("checkpoint_compare"):
-                identical = _same_memory(memory, cache[3])
-            metrics['compare_ns'] = time.perf_counter_ns() - began
+            phase_failed = False
+            try:
+                with span("checkpoint_compare"):
+                    identical = _same_memory(memory, cache[3])
+            except BaseException:
+                phase_failed = True
+                raise
+            finally:
+                _elapsed(metrics, 'compare_ns', began, failed=phase_failed)
             if identical and cache[2] == _stamp(path):
                 metrics.update(status='unchanged', bytes=len(cache[1]))
                 return
         began = time.perf_counter_ns()
-        metrics['capture_calls'] = 1
-        phase_began = time.perf_counter_ns()
-        phase_failed = False
+        serialize_failed = False
         try:
-            with span("checkpoint_capture"):
-                data = checkpoint_data(memory)
+            metrics['capture_calls'] = 1
+            phase_began = time.perf_counter_ns()
+            phase_failed = False
+            try:
+                with span("checkpoint_capture"):
+                    data = checkpoint_data(memory)
+            except BaseException:
+                phase_failed = True
+                raise
+            finally:
+                _elapsed(metrics, 'capture_ns', phase_began, failed=phase_failed)
+            metrics['serialization_calls'] = 1
+            phase_began = time.perf_counter_ns()
+            phase_failed = False
+            try:
+                with span("checkpoint_serialize"):
+                    payload = json.dumps(data, sort_keys=True, allow_nan=False).encode('utf-8')
+            except BaseException:
+                phase_failed = True
+                raise
+            finally:
+                _elapsed(metrics, 'json_encode_ns', phase_began, failed=phase_failed)
+            payload_size = len(payload)
         except BaseException:
-            phase_failed = True
+            serialize_failed = True
             raise
         finally:
-            _elapsed(metrics, 'capture_ns', phase_began, failed=phase_failed)
-        metrics['serialization_calls'] = 1
-        phase_began = time.perf_counter_ns()
-        phase_failed = False
-        try:
-            with span("checkpoint_serialize"):
-                payload = json.dumps(data, sort_keys=True, allow_nan=False).encode('utf-8')
-        except BaseException:
-            phase_failed = True
-            raise
-        finally:
-            _elapsed(metrics, 'json_encode_ns', phase_began, failed=phase_failed)
-        metrics.update(bytes=len(payload), serialize_ns=time.perf_counter_ns() - began)
+            _elapsed(metrics, 'serialize_ns', began, failed=serialize_failed)
+        metrics['bytes'] = payload_size
         cache = getattr(memory, '_checkpoint_cache', None)
         if (cache is not None and cache[0] == path and cache[1] == payload
                 and cache[2] is not None and cache[2] == _stamp(path)):
+            # The bytes are installed, but an equivalent JSON shape may have
+            # changed. Retain this detached capture for the next fast compare.
+            memory._checkpoint_cache = (cache[0], cache[1], cache[2], data)
             metrics['status'] = 'unchanged'
             return
         memory._checkpoint_cache = None
