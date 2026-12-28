@@ -213,6 +213,7 @@ def validate(record, session_id, target):
             raise ValueError("Invalid two-stage decision digest")
     if (not isinstance(prepared, dict) or set(prepared) != {
             "context", "questions", "plans", "input_candidate_ids", "answer_quantum"}
+            or type(prepared["answer_quantum"]) not in (int, float)
             or prepared["answer_quantum"] not in (0, 0.01)
             or not isinstance(prepared["plans"], list) or not 1 <= len(prepared["plans"]) <= 254
             or record["prepared_sha256"] != digest({"binding": binding, "prepared": prepared})):
@@ -264,8 +265,20 @@ def validate(record, session_id, target):
     if (record["outcome"] is not None and record["outcome"] not in _OUTCOMES
             or (phase == "settled") != (record["outcome"] is not None)):
         raise ValueError("Invalid two-stage disposition")
-    if record["provider"] is not None and not isinstance(record["provider"], dict):
+    outcome = record["outcome"]
+    provider = record["provider"]
+    if ((outcome == "provider_blocked" and not isinstance(provider, dict))
+            or (outcome != "provider_blocked" and provider is not None)):
         raise ValueError("Invalid two-stage provider disposition")
+    # A failed call has saved either no answers or only an assessment and its
+    # derived choice request. Request construction fails between those calls.
+    evidence = tuple(record[key] is not None
+                     for key in ("assessment", "choice_request", "choice"))
+    if (outcome in {"invalid_answer", "provider_blocked"}
+            and evidence not in {(False, False, False), (True, True, False)}):
+        raise ValueError("Two-stage failure disagrees with saved responses")
+    if outcome == "request_rejected" and evidence != (True, False, False):
+        raise ValueError("Two-stage request rejection disagrees with saved responses")
     if record["outcome"] == "selected":
         if (record["choice"] is None or record["choice"]["candidate"]["choice"] == "observe"
                 or record["choice"]["candidate"]["confidence"] < binding["confidence_floor"]):
@@ -279,6 +292,13 @@ def validate(record, session_id, target):
     if record["outcome"] == "all_candidates_rejected":
         if record["assessment"] is None or choice_request(record) is not None or record["choice"] is not None:
             raise ValueError("Two-stage candidate rejection disagrees with its assessment")
+
+
+def require_client_quantum(client, prepared):
+    quantum = getattr(client, "answer_quantum", 0)
+    if (type(quantum) not in (int, float)
+            or quantum != prepared["answer_quantum"]):
+        raise ValueError("Pending two-stage decision configuration changed")
 
 
 def advance(record, client, *, commit, fresh_native_digest):
@@ -312,6 +332,7 @@ def advance(record, client, *, commit, fresh_native_digest):
 
     def request(phase, state, questions):
         nonlocal called
+        require_client_quantum(client, record["prepared"])
         record["phase"] = phase + "_pending"
         save()  # This is the provider dispatch boundary, not receipt of a reply.
         try:
@@ -350,13 +371,15 @@ def advance(record, client, *, commit, fresh_native_digest):
         if not fresh():
             return result()
         try:
-            record["choice_request"] = choice_request(record)
+            choice = choice_request(record)
         except ValueError:
             finish("request_rejected")
             return result()
-        if record["choice_request"] is None:
+        if choice is None:
             finish("all_candidates_rejected")
             return result()
+        require_client_quantum(client, record["prepared"])
+        record["choice_request"] = choice
         record["phase"] = "choice_ready"
         save()
     if record["phase"] == "choice_ready":

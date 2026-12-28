@@ -32,7 +32,7 @@ from .solid_funding_evidence import funding_history_issues
 from .planning import capital
 from .telemetry import validate_phase
 
-SCHEMA = 'jev-factorio.integration-evidence.v1'
+SCHEMA = 'jev-factorio.integration-evidence.v2'
 TRIAL_SCHEMA = 'jev-factorio.integration-trial.v1'
 TRIAL_SCHEMA_V2 = 'jev-factorio.integration-trial.v2'
 TRIAL_SCHEMA_V3 = 'jev-factorio.integration-trial.v3'
@@ -253,6 +253,11 @@ def _identity(row):
     return {key: row.get(key) for key in ('session_id', 'world_kind', 'process_id', 'execution_id',
              'run_id', 'segment_id', 'policy', 'target', 'requested_model', 'code_revision',
              'acceptance_configuration', 'campaign_treatment')}
+
+
+def _invocation_identifiers(row):
+    return {key: row.get(key) for key in
+            ('session_id', 'process_id', 'execution_id', 'run_id', 'segment_id')}
 
 
 def valid_input_validation_failure(value: object) -> bool:
@@ -1163,8 +1168,10 @@ def analyze_rows(rows: list[dict], trial: dict, initial: dict, final: dict) -> d
             for receipt_id, receipt in receipts_now.items():
                 if not isinstance(receipt_id, str) or len(receipt_id) > 128 or not isinstance(receipt, dict):
                     raise ValueError('Invalid receipt evidence')
-                reject(receipt_id in receipt_values and receipt != receipt_values[receipt_id], 'receipt_identity_rewritten')
-                receipt_values[receipt_id] = deepcopy(receipt)
+                receipt_value = canonical(receipt)
+                reject(receipt_id in receipt_values and receipt_value != receipt_values[receipt_id],
+                       'receipt_identity_rewritten')
+                receipt_values.setdefault(receipt_id, receipt_value)
             lab = factory.get('entities', {}).get('utility:lab', {})
             unit = lab.get('unit_number') if isinstance(lab, dict) else None
             reject(not _integer(unit, 1) or lab.get('name') != 'lab', 'owned_lab_missing')
@@ -1187,9 +1194,6 @@ def analyze_rows(rows: list[dict], trial: dict, initial: dict, final: dict) -> d
             for receipt_id, receipt in receipts.items():
                 if not isinstance(receipt_id, str) or len(receipt_id) > 128 or not isinstance(receipt, dict):
                     raise ValueError('Invalid receipt evidence')
-                if receipt_id in receipt_values:
-                    reject(receipt != receipt_values[receipt_id], 'receipt_identity_rewritten')
-                receipt_values[receipt_id] = deepcopy(receipt)
                 if receipt_id not in received_receipts and index > 0 and receipt.get('role') == 'utility:lab':
                     if receipt.get('item') in trial['science_packs'] and receipt.get('extracting') is False:
                         if (not _integer(receipt.get('quantity'), 1, 200)
@@ -1380,7 +1384,7 @@ def analyze_rows(rows: list[dict], trial: dict, initial: dict, final: dict) -> d
     return {
         'schema': SCHEMA, 'trial_sha256': sha256(canonical(trial)),
         'evidence_sha256': evidence_hash.hexdigest(),
-        'invocation_sha256': sha256(canonical(_identity(rows[0]))),
+        'invocation_sha256': sha256(canonical(_invocation_identifiers(rows[0]))),
         'runtime_mods_sha256': sha256(canonical(runtime_identity['mods'])) if runtime_identity is not None
                                and _valid_mods(runtime_identity['mods']) else None,
         'checkpoint_sha256': {'initial': sha256(canonical(initial)), 'final': sha256(canonical(final))},

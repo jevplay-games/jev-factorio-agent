@@ -147,7 +147,8 @@ def validate_row(row: dict, route: str) -> None:
         raise ValueError("Invalid solid native pending state")
     if pending and (set(pending) != {"part", "receipt", "phase"}
                     or not text(pending["receipt"]) or pending["phase"] not in {"prepared", "dispatching", "placed"}
-                    or full or pending["part"] != expected[len(row["parts"])] or row["state"] == "proposed"):
+                    or pending["receipt"] in receipts or full
+                    or pending["part"] != expected[len(row["parts"])] or row["state"] == "proposed"):
         raise ValueError("Invalid solid native pending binding")
     if row["flow"]:
         flow = row["flow"]
@@ -190,7 +191,7 @@ def routes(snapshot) -> dict:
     data = snapshot.factory.get("solid_routes")
     if (not isinstance(data, dict) or set(data) != {"protocol", "session_id", "tick", "actor_index", "surface_index", "force_index", "routes", "diagnostics"}
             or not integer(data["protocol"], 1, 1) or data["session_id"] != snapshot.session_id
-            or not integer(data["tick"]) or data["tick"] != snapshot.tick
+            or not integer(data["tick"]) or not integer(snapshot.tick) or data["tick"] != snapshot.tick
             or any(not integer(data[key], 1) for key in ("actor_index", "surface_index", "force_index"))
             or not isinstance(data["routes"], dict) or len(data["routes"]) > MAX_ROUTES):
         raise ValueError("Missing or stale solid-route snapshot")
@@ -208,8 +209,10 @@ def routes(snapshot) -> dict:
                 or (value["state"] == "committed" and value["reason"] != "paid_or_pending_route")
                 or (value["state"] == "unavailable" and value["reason"] in {"ready_layout", "paid_or_pending_route"})):
             raise ValueError("Inconsistent solid diagnostic state and reason")
-    runtime = snapshot.factory.get("acceptance_runtime")
-    if isinstance(runtime, dict):
+    if "acceptance_runtime" in snapshot.factory:
+        runtime = snapshot.factory["acceptance_runtime"]
+        if not isinstance(runtime, dict):
+            raise ValueError("Invalid native runtime for solid snapshot")
         for a, b in (("actor_index", "player_index"), ("surface_index", "surface_index"), ("force_index", "force_index")):
             if not integer(runtime.get(b), 1) or data[a] != runtime[b]:
                 raise ValueError("Solid snapshot actor epoch disagrees with native runtime")
@@ -224,6 +227,8 @@ def routes(snapshot) -> dict:
         ids = {row["source"]["unit_number"], row["target"]["unit_number"]}
         new = {p["unit_number"] for p in row["parts"].values()}
         new_receipts = {p["receipt"] for p in row["parts"].values()}
+        if row["pending"]:
+            new_receipts.add(row["pending"]["receipt"])
         if ids & (endpoints | components) or new & (endpoints | components) or new_receipts & receipts:
             raise ValueError("Solid routes share an endpoint, component or receipt")
         endpoints.update(ids); components.update(new); receipts.update(new_receipts)
@@ -266,10 +271,19 @@ def remaining(row) -> dict[str, int]:
 def allowed(parameters, snapshot) -> bool:
     validate(parameters)
     try:
-        row = routes(snapshot).get(parameters["route"])
+        observed = routes(snapshot)
+        row = observed.get(parameters["route"])
         todo = [s for s in row["steps"] if s["part"] not in row["parts"]] if row else []
+        receipt = parameters["receipt"]
+        available = all(
+            all(paid["receipt"] != receipt for paid in other["parts"].values())
+            and (not other["pending"] or other["pending"]["receipt"] != receipt
+                 or (key == parameters["route"] and other["pending"]["part"] == parameters["part"]))
+            for key, other in observed.items()
+        )
         return bool(row and current(row, snapshot) and row["layout"] == parameters["layout"] and todo
                     and todo[0]["part"] == parameters["part"]
+                    and available
                     and (not row["pending"] or row["pending"] == {"part": parameters["part"], "receipt": parameters["receipt"], "phase": "prepared"})
                     and all(type(snapshot.inventory.get(k, 0)) is int and snapshot.inventory.get(k, 0) >= v for k, v in remaining(row).items())
                     and snapshot.factory.get("player_bound") is True and snapshot.factory.get("player_connected") is True
