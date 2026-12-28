@@ -98,8 +98,10 @@ a cent per call.
 
 A wood plan records the discovered tree name, surface and exact position in its
 step as well as its existing failure identity. Fresh discovery must still match
-that site and inventory headroom before dispatch. Native admission checks the
-same tree site and selection before walking, then retains the selected entity
+that site before dispatch. Fresh wood headroom is checked only when available;
+without a wood capacity reading, admission cannot establish inventory space.
+Native admission checks the same tree site and selection before walking, then
+retains the selected entity
 through mining; a same-site replacement is eligible before selection, but not
 after the native token is issued. One dispatch mines at most one tree, including
 trees without a unit number. Discovery remains limited to generated terrain.

@@ -1,4 +1,5 @@
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -30,6 +31,19 @@ def test_plan_binds_site_and_checks_fresh_evidence_and_headroom():
     state.factory["inventory_insertable"] = {"wood": 0}
     assert not step.allowed(state)
     assert not allowed("factory_gather", {"resource": "wood", "quantity": 1}, state)
+
+
+@pytest.mark.parametrize("headroom", [None, {}, {"coal": 10}])
+def test_missing_wood_headroom_is_allowed_and_documented(headroom):
+    state, plan = planned()
+    if headroom is None:
+        state.factory.pop("inventory_insertable", None)
+    else:
+        state.factory["inventory_insertable"] = headroom
+    assert plan.steps[0].allowed(state)
+    architecture = (Path(__file__).resolve().parents[1] / "docs/ARCHITECTURE.md").read_text()
+    wood_contract = architecture.split("### Native wood gathering", 1)[1].split("### ", 1)[0]
+    assert "wood headroom is checked only when available" in " ".join(wood_contract.split())
 
 
 @pytest.mark.parametrize("site", [
