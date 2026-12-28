@@ -254,9 +254,100 @@ def _selection_matches(record: dict, plan_id: str, expected_source=None) -> bool
     return True
 
 
+def _has_route_commitments(source):
+    connector = source.get('connector_ownership')
+    return (any(source.get(name) for name in (
+                'solid_commitments', 'coal_commitments', 'output_commitments',
+                'input_commitments', 'outpost_commitments', 'successor_projects'))
+            or connector is not None and (not isinstance(connector, dict) or connector.get('routes') != {}))
+
+
+def _bill_deferral_matches(record, selected):
+    """Check the visible prerequisites without reconstructing the missing gather or catalog."""
+    if (record.get('factory_scheduling', 'ready-work') != 'ready-work'
+            or any(record.get(name) is not None for name in (
+                'capital_investment', 'solid_funding', 'coal_funding'))
+            or record.get('reservations') or _has_route_commitments(record)):
+        return False
+    snapshot = GameSnapshot(**record['state'])
+    factory = snapshot.factory
+    if (factory.get('coal_supply', {}).get('committed')
+            or (factory.get('connector_ownership') or {}).get('routes')
+            or any(row.get('parts') for row in (factory.get('output_buffers', {}).get('sources') or {}).values())
+            or any(row.get('state') != 'proposed'
+                   for group, field in (('solid_routes', 'routes'), ('input_routes', 'sources'),
+                                        ('mining_outposts', 'sources'))
+                   for row in (factory.get(group, {}).get(field) or {}).values())):
+        return False
+
+    materials = selected.materials or {}
+    bill = materials.get('shared_bill_craft')
+    local = materials.get('local_objective')
+    intent = materials.get('work_intent')
+    if not all(isinstance(value, dict) for value in (bill, local, intent, materials.get('batches'))):
+        return False
+    step = selected.steps[0]
+    parameters = step.parameters or {}
+    target = bill.get('bill_inventory_target')
+    carried = bill.get('inventory_now')
+    produced = bill.get('planned_product_units')
+    batches = parameters.get('batches')
+    if (intent.get('scope') != 'lookahead' or not _same(intent.get('observed_tick'), snapshot.tick)
+            or local.get('ultimate_goal') != selected.goal
+            or not isinstance(local.get('item'), str) or not local['item']
+            or type(local.get('inventory_target')) is not int or local['inventory_target'] <= 0
+            or bill.get('basis') != 'current_catalog_shared_material_bill'
+            or not _same(bill.get('observed_tick'), snapshot.tick)
+            or bill.get('local_target_item') != local['item']
+            or not _same(bill.get('local_target_amount'), local['inventory_target'])
+            or bill.get('craft_item') != step.item
+            or type(target) is not int or type(carried) is not int or not 0 <= carried < target
+            or not _same(snapshot.inventory.get(step.item, 0), carried)
+            or type(produced) is not int or produced < target - carried
+            or type(batches) is not int or batches <= 0 or produced % batches
+            or not _same(step.threshold, carried + produced)
+            or not step.costs or step.effect != 'craft_job_complete'
+            or not isinstance(parameters.get('receipt'), str) or not parameters['receipt']
+            or factory.get('player_connected') is not True or factory.get('player_bound') is not True
+            or not _same(factory.get('crafting_queue'), 0)
+            or not _same(factory.get('craft_jobs_protocol'), 1)
+            or not step.allowed(snapshot) or step.satisfied(snapshot)):
+        return False
+    # The controller rebuilds scheduling evidence for the retained craft.
+    # Its native output and bounded demand must agree with the plan.
+    diagnostics = record['planning_diagnostics']
+    if 'candidate_evidence' not in diagnostics:
+        return True
+    evidence = diagnostics['candidate_evidence']
+    row = evidence.get(selected.id) if isinstance(evidence, dict) else None
+    if not isinstance(row, dict) or not _same(row.get('local_target'), local):
+        return False
+    shared = row.get('shared_bill_craft')
+    start = row.get('craft_start_evidence')
+    return (isinstance(shared, dict) and isinstance(start, dict)
+            and shared.get('basis') == 'current_catalog_shared_material_bill_and_native_recipe'
+            and shared.get('forecast_is_not_paid_stock_or_completed_output') is True
+            and shared.get('background_overlap_requires_native_admission') is True
+            and _same(shared.get('observed_tick'), snapshot.tick)
+            and shared.get('local_target_item') == local['item']
+            and shared.get('craft_item') == step.item
+            and _same(shared.get('bounded_bill_inventory_target'), target)
+            and _same(shared.get('inventory_now'), carried)
+            and _same(shared.get('unfilled_bill_units'), target - carried)
+            and _same(shared.get('expected_products_after_native_verification'), produced)
+            and _same(start.get('observed_tick'), snapshot.tick)
+            and start.get('native_recipe') == parameters.get('recipe')
+            and all(start.get(key) is True for key in (
+                'input_costs_match_native_recipe', 'inputs_in_inventory_now',
+                'recipe_unlocked_and_handcraftable', 'player_connected_and_bound',
+                'crafting_queue_empty', 'craft_job_protocol_ready',
+                'native_receipt_required_for_completion'))
+            and _same(start.get('expected_products_after_native_verification'), {step.item: produced}))
+
+
 def _ordinary_frontier_matches(record: dict, definition: dict, budgets: dict,
                                initial_attribution: dict, final_attribution: dict,
-                               funding) -> bool:
+                               funding, *, committed=False) -> bool:
     from .planning import connection_identity, fuel_failure_budget
     from .skills import Plan
     diagnostics = record.get('planning_diagnostics')
@@ -274,30 +365,45 @@ def _ordinary_frontier_matches(record: dict, definition: dict, budgets: dict,
                 or any(not isinstance(value, str) or not value for value in values)):
             return False
     generated, eligible, duplicates, deferred, ranked = (diagnostics[field] for field in fields)
-    def connection_counts(plan_id):
+
+    # A changed receipt has no recorded effective tick. Every connection
+    # under that prefix must still agree on whether the floor applied.
+    floor_states = {}
+
+    def budget_matches(plan_id, rejected=None):
         direct = _budget(budgets, plan_id)
         if direct is None:
-            return set()
+            return False
         prefix, separator, suffix = plan_id.rpartition(connection_identity.PREFIX)
-        if not separator or not suffix:
-            return {direct}
-        legacy = prefix + separator
-        floor = _budget(budgets, legacy)
-        if floor is None:
-            return set()
-        if _same(initial_attribution.get(legacy), final_attribution.get(legacy)):
-            # Other receipts may have changed during the capture and cannot
-            # be validated against this record's intermediate budgets.
-            stable = {legacy: initial_attribution[legacy]} if legacy in initial_attribution else {}
-            return {connection_identity.connection_failures(plan_id, budgets, stable)}
-        # The capture does not say when a changed attribution took effect.
-        return {direct, max(direct, floor)}
+        legacy = prefix + separator if separator and suffix else None
+        counts = {False: direct}
+        if legacy is not None:
+            floor = _budget(budgets, legacy)
+            if floor is None:
+                return False
+            if _same(initial_attribution.get(legacy), final_attribution.get(legacy)):
+                # Validate only this prefix against the intermediate budgets.
+                stable = {legacy: initial_attribution[legacy]} if legacy in initial_attribution else {}
+                counts = {not stable: connection_identity.connection_failures(plan_id, budgets, stable)}
+            else:
+                counts[True] = max(direct, floor)
 
-    if any(not connection_counts(value) or min(connection_counts(value)) >= 2 for value in eligible):
+        # An uncaptured alternative could be a site-aggregated service gather.
+        coal = direct
+        if rejected is not None and fuel_failure_budget._site(plan_id) is not None:
+            plan = SimpleNamespace(id=plan_id, materials={'fuel_service': True},
+                                   steps=[SimpleNamespace(action='factory_gather', parameters={'resource': 'coal'})])
+            coal = fuel_failure_budget.acquisition_failures(plan, budgets)
+        possible = {state for state, count in counts.items()
+                    if (count < 2 if rejected is None else rejected in (count, max(count, coal)))}
+        if legacy is not None:
+            possible &= floor_states.get(legacy, possible)
+            floor_states[legacy] = possible
+        return bool(possible)
+
+    if not all(budget_matches(value) for value in eligible):
         return False
     selected = Plan.from_dict(definition)
-    if generated.count(key) == 1 and fuel_failure_budget.acquisition_failures(selected, budgets) >= 2:
-        return False
     rejections = diagnostics.get('failure_budget_rejections')
     if not isinstance(rejections, list):
         return False
@@ -311,18 +417,7 @@ def _ordinary_frontier_matches(record: dict, definition: dict, budgets: dict,
         if row['plan_id'] in rejected_counts and rejected_counts[row['plan_id']] != row['failures']:
             return False
         plan_id = row['plan_id']
-        direct = _budget(budgets, plan_id)
-        if direct is None:
-            return False
-        # Alternative definitions are not captured, so a coal ID may or may
-        # not represent a site-aggregated service gather.
-        possible = connection_counts(plan_id)
-        if fuel_failure_budget._site(plan_id) is not None and not fuel_failure_budget.REMAINDER.search(plan_id):
-            plan = SimpleNamespace(id=plan_id, materials={'fuel_service': True},
-                                   steps=[SimpleNamespace(action='factory_gather', parameters={'resource': 'coal'})])
-            coal = fuel_failure_budget.acquisition_failures(plan, budgets)
-            possible |= {max(count, coal) for count in possible}
-        if row['failures'] not in possible:
+        if not budget_matches(plan_id, row['failures']):
             return False
         rejected_counts[row['plan_id']] = row['failures']
     # Budget counts are keyed by ID before filtering; every occurrence of a
@@ -333,14 +428,23 @@ def _ordinary_frontier_matches(record: dict, definition: dict, budgets: dict,
         return False
     # The first candidate cannot duplicate an earlier signature. All other
     # discarded occurrences must form an ordered subsequence of the input.
-    occurrences = iter(eligible[1:])
-    if any(not any(candidate == value for candidate in occurrences) for value in duplicates):
+    # Match from the right so the last selected ID is marked discarded
+    # whenever any ordered assignment of duplicate occurrences permits it.
+    if key not in eligible:
         return False
-    remaining = Counter(eligible)
-    for value in duplicates:
-        if remaining[value] <= 0:
+    last = len(eligible) - 1 - eligible[::-1].index(key)
+    positions = iter(range(len(eligible) - 1, 0, -1))
+    discarded = set()
+    for value in reversed(duplicates):
+        index = next((i for i in positions if eligible[i] == value), None)
+        if index is None:
             return False
-        remaining[value] -= 1
+        discarded.add(index)
+    # Budgeting and ranking both keep the last definition for each ID,
+    # unless duplicate removal between those stages discarded it.
+    if last not in discarded and fuel_failure_budget.acquisition_failures(selected, budgets) >= 2:
+        return False
+    remaining = Counter(value for i, value in enumerate(eligible) if i not in discarded)
     if 'defer_reason' not in diagnostics:
         return False
     reason = diagnostics['defer_reason']
@@ -349,7 +453,8 @@ def _ordinary_frontier_matches(record: dict, definition: dict, budgets: dict,
                 or reason != 'complete_current_bill_craft_before_independent_raw_gather'
                 or sum(remaining.values()) != 2 or len(deferred) != 1
                 or deferred[0] == key or len(selected.steps) != 1
-                or selected.steps[0].action != 'factory_craft_job'):
+                or selected.steps[0].action != 'factory_craft_job'
+                or committed or not _bill_deferral_matches(record, selected)):
             return False
     elif reason is not None:
         return False
@@ -357,7 +462,7 @@ def _ordinary_frontier_matches(record: dict, definition: dict, budgets: dict,
         if remaining[value] <= 0:
             return False
         remaining[value] -= 1
-    if (key not in eligible or any(value in deferred or remaining[value] <= 0 for value in ranked)):
+    if any(value in deferred or remaining[value] <= 0 for value in ranked):
         return False
     frontier = diagnostics.get('candidate_frontier')
     if not isinstance(frontier, list) or not frontier:
@@ -1115,7 +1220,9 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
                 if not isinstance(event.get('definition'), dict) or not _ordinary_frontier_matches(
                         record, event['definition'], previous_budgets,
                         initial.get('connection_failure_attribution', {}),
-                        final.get('connection_failure_attribution', {}), funding_at_selection):
+                        final.get('connection_failure_attribution', {}), funding_at_selection,
+                        committed=bool(reservations or dispatch_job or recovery
+                                       or _has_route_commitments(initial))):
                     issues.add('solid_funding_ordinary_frontier_unproven')
                 ordinary_plan = deepcopy(event.get('definition'))
                 ordinary_index = 0

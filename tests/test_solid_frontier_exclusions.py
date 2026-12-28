@@ -180,6 +180,30 @@ def test_connection_attribution_floor_and_changed_receipts(ordinary_frontier):
     assert not funding_history_issues(initial, [record], final)
 
 
+@pytest.mark.parametrize('direct', [0, 2])
+def test_changed_attribution_requires_one_state_per_prefix(ordinary_frontier, direct):
+    initial, record, final = deepcopy(ordinary_frontier)
+    d = record['planning_diagnostics']
+    legacy = 'factory:factory_connect:'
+    a, b, c = [legacy + letter * 64 for letter in 'abc']
+    for budgets in (initial['failures'], record['failure_budgets'], final['failures']):
+        budgets.update({legacy: 3, a: direct, b: 0, c: 3})
+    final['connection_failure_attribution'] = {
+        legacy: {'count': 3, 'allocations': {c: 3}, 'evidence': 'verified'}}
+    d['generated_plan_ids'].extend([a, b])
+    if direct:
+        d['failure_budget_rejections'].append(
+            {'plan_id': a, 'reason': 'plan_failure_budget', 'failures': direct})
+    else:
+        d['eligible_plan_ids'].append(a)
+    d['eligible_plan_ids'].append(b)
+    assert not funding_history_issues(initial, [record], final)
+    d['eligible_plan_ids'].pop()
+    d['failure_budget_rejections'].append(
+        {'plan_id': b, 'reason': 'plan_failure_budget', 'failures': 3})
+    assert 'solid_funding_ordinary_frontier_unproven' in funding_history_issues(initial, [record], final)
+
+
 def test_connection_rejection_uses_stable_floor(ordinary_frontier):
     initial, record, final = deepcopy(ordinary_frontier)
     d = record['planning_diagnostics']
@@ -239,11 +263,19 @@ def test_selected_coal_service_budget_and_repeated_id(ordinary_frontier):
     row['sha256'] = fingerprint(definition)
     d['generated_plan_ids'].append(key)
     d['eligible_plan_ids'].append(key)
+    assert not _ordinary_frontier_matches(record, definition, budgets, {}, {}, None)
     d['duplicate_plan_ids'].append(key)
     assert _ordinary_frontier_matches(record, definition, budgets, {}, {}, None)
+    # The discarded copy must precede the other duplicate, so the last
+    # occurrence supplied both the selected definition and the budget.
+    for field in ('generated_plan_ids', 'eligible_plan_ids'):
+        d[field].insert(d[field].index('duplicate-gears'), key)
+    d['duplicate_plan_ids'].reverse()
+    assert not _ordinary_frontier_matches(record, definition, budgets, {}, {}, None)
 
 
-def test_real_deferral_and_observable_conditions(ordinary_frontier):
+@pytest.fixture
+def bill_deferral(ordinary_frontier):
     from test_bill_craft_defer import frontier, context, memory
     from jev_factorio.planning.decision_support import defer_gather_until_bill_craft
     state, data, plans = frontier()
@@ -252,13 +284,62 @@ def test_real_deferral_and_observable_conditions(ordinary_frontier):
     assert retained == [craft]
     _, record, _ = deepcopy(ordinary_frontier)
     record['policy'] = 'jev'
+    record['state'] = state.for_jev()
+    record['factory_scheduling'] = 'ready-work'
+    record['solid_funding'] = None
     d = record['planning_diagnostics']
-    d.update(generated_plan_ids=[gather.id, craft.id], eligible_plan_ids=[gather.id, craft.id],
+    d.update(observed_tick=state.tick, candidate_evidence=context(state, data, retained)['candidate_evidence'],
+             generated_plan_ids=[gather.id, craft.id], eligible_plan_ids=[gather.id, craft.id],
              duplicate_plan_ids=[], deferred_plan_ids=[gather.id], defer_reason=reason,
              ranked_plan_ids=[craft.id], failure_budget_rejections=[],
              candidate_frontier=[{'id': craft.id, 'sha256': fingerprint(craft.to_dict())}])
-    definition = craft.to_dict()
+    return record, craft.to_dict()
+
+
+@pytest.mark.parametrize('change', [
+    'missing_bill', 'goal', 'local_item', 'local_amount', 'scope', 'stale', 'basis',
+    'product', 'quantity', 'shortfall', 'inventory', 'queue', 'successor', 'capital',
+    'paid_route', 'connector', 'reservations', 'coal_funding', 'native_output', 'demand', 'locked',
+])
+def test_bill_deferral_requires_current_evidence(bill_deferral, change):
+    record, plan = bill_deferral
+    materials = plan['materials']
+    local = materials['local_objective']
+    bill = materials['shared_bill_craft']
+    if change == 'missing_bill': del materials['shared_bill_craft']
+    elif change == 'goal': local['ultimate_goal'] = 'other'
+    elif change == 'local_item': local['item'] = 'stone'
+    elif change == 'local_amount': local['inventory_target'] = True
+    elif change == 'scope': materials['work_intent']['scope'] = 'immediate'
+    elif change == 'stale': bill['observed_tick'] -= 1
+    elif change == 'basis': bill['basis'] = 'invented'
+    elif change == 'product': bill['craft_item'] = 'stone'
+    elif change == 'quantity': bill['planned_product_units'] += 2
+    elif change == 'shortfall': bill['bill_inventory_target'] += 1
+    elif change == 'inventory': record['state']['inventory'][bill['craft_item']] = 1
+    elif change == 'queue': record['state']['factory']['crafting_queue'] = 1
+    elif change == 'successor': record['successor_projects'] = {'source': {}}
+    elif change == 'capital': record['capital_investment'] = {}
+    elif change == 'paid_route':
+        record['state']['factory']['solid_routes'] = {'routes': {'route': {'state': 'building'}}}
+    elif change == 'connector': record['connector_ownership'] = {'routes': {'route': {}}}
+    elif change == 'reservations': record['reservations'] = {'owner': {'coal': 1}}
+    elif change == 'coal_funding': record['coal_funding'] = {}
+    elif change == 'locked':
+        evidence = record['planning_diagnostics']['candidate_evidence'][plan['id']]
+        evidence['craft_start_evidence']['recipe_unlocked_and_handcraftable'] = False
+    elif change == 'native_output':
+        evidence = record['planning_diagnostics']['candidate_evidence'][plan['id']]
+        evidence['craft_start_evidence']['expected_products_after_native_verification'] = {}
+    elif change == 'demand': bill['bill_inventory_target'] -= 1
+    record['planning_diagnostics']['candidate_frontier'][0]['sha256'] = fingerprint(plan)
+    assert not _ordinary_frontier_matches(record, plan, {}, {}, {}, None)
+
+
+def test_real_deferral_and_observable_conditions(bill_deferral):
+    record, definition = bill_deferral
     assert _ordinary_frontier_matches(record, definition, {}, {}, {}, None)
+    assert not _ordinary_frontier_matches(record, definition, {}, {}, {}, None, committed=True)
     for change in ('policy', 'funding', 'reason', 'count', 'action', 'no_deferral_reason'):
         altered, plan, funding = deepcopy(record), deepcopy(definition), None
         diag = altered['planning_diagnostics']
