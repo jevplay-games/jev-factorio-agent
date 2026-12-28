@@ -479,3 +479,82 @@ def test_linux_double_slash_supplied_path_is_valid(samples):
     for sample in (before, after):
         sample["roots"]["controller"].update(path="//data", resolved_path="/data")
     assert growth(before, after)["roots"]["controller"]["comparable"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX parent semantics")
+@pytest.mark.parametrize("side", [0, 1])
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_named_directory_parent_then_return_rejected(samples, side, legacy, reverse):
+    _, before, after = samples
+    rows = (before, after)[side]["roots"]
+    values = [("/data", "/data"), ("/data/../data", "/archive/data")]
+    if reverse:
+        values.reverse()
+    for row, (path, target) in zip(rows.values(), values):
+        row.update(path=path, resolved_path=target)
+        if legacy:
+            del row["resolved_path"]
+    with pytest.raises(ValueError, match="Duplicate|Overlapping"):
+        growth(before, after)
+
+
+@pytest.mark.parametrize("side", [0, 1])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_supplied_path_cannot_be_direct_child_of_other_target(samples, side, reverse):
+    _, before, after = samples
+    rows = (before, after)[side]["roots"]
+    values = [("/alias/data", "/data"), ("/data/logs", "/archive/logs")]
+    if reverse:
+        values.reverse()
+    for row, (path, target) in zip(rows.values(), values):
+        row.update(path=path, resolved_path=target)
+    with pytest.raises(ValueError, match="Overlapping"):
+        growth(before, after)
+
+
+def test_cli_rejects_duplicate_nested_keys(tmp_path):
+    import json
+    import subprocess
+
+    root = tmp_path / "data"
+    root.mkdir()
+    previous = snapshot({"data": root})
+    raw = json.dumps(previous).replace('"errors": 0', '"errors": 1, "errors": 0')
+    assert raw != json.dumps(previous)
+    previous_file = tmp_path / "previous.json"
+    previous_file.write_text(raw)
+    output = tmp_path / "output.json"
+    result = subprocess.run(
+        [sys.executable, "-m", "jev_factorio.storage_audit", "--root", f"data={root}",
+         "--previous", str(previous_file), "--output", str(output)],
+        capture_output=True, text=True,
+    )
+    assert result.returncode != 0
+    assert "Duplicate JSON key" in result.stderr
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("side", [0, 1])
+def test_supplied_alias_cannot_equal_other_target(samples, side):
+    _, before, after = samples
+    rows = (before, after)[side]["roots"]
+    rows["controller"].update(path="/alias/data", resolved_path="/data")
+    rows["other"].update(path="/data/../data", resolved_path="/archive/data")
+    with pytest.raises(ValueError, match="Overlapping"):
+        growth(before, after)
+
+
+def test_deeper_supplied_path_can_pass_through_link_under_other_target(tmp_path):
+    data = tmp_path / "data"
+    data.mkdir()
+    archive = tmp_path / "archive"
+    (archive / "logs").mkdir(parents=True)
+    (data / "link").symlink_to(archive, target_is_directory=True)
+    alias = tmp_path / "alias"
+    alias.symlink_to(tmp_path, target_is_directory=True)
+    roots = {"data": alias / "data", "logs": data / "link" / "logs"}
+    before = snapshot(roots)
+    after = snapshot(roots)
+    after["at"] = before["at"] + 1
+    assert all(row["comparable"] for row in growth(before, after)["roots"].values())

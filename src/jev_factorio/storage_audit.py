@@ -16,7 +16,7 @@ import time
 from itertools import dropwhile
 from pathlib import Path
 
-from .operational_safety import atomic_json, storage_sample
+from .operational_safety import _unique_json_object, atomic_json, storage_sample
 
 
 def _check_overlap(paths: list[Path]) -> None:
@@ -112,6 +112,20 @@ def _overlaps_named_root(path: Path, roots: set[Path]) -> bool:
     return False
 
 
+def _reduce_known_parents(path: Path, directories: set[Path]) -> Path:
+    """Collapse .. only when its preceding component is a known directory."""
+    if os.name != "posix":
+        return path
+    parts = [path.anchor]
+    for part in path.parts[1:]:
+        if part == ".." and Path(*parts) in directories:
+            if len(parts) > 1:
+                parts.pop()
+        else:
+            parts.append(part)
+    return Path(*parts)
+
+
 def _validate_sample(sample: dict) -> None:
     """Reject malformed evidence before comparing any roots."""
     if not isinstance(sample, dict) or type(sample.get("schema")) is not int or sample["schema"] != 1:
@@ -126,6 +140,7 @@ def _validate_sample(sample: dict) -> None:
             or not isinstance(roots, dict) or not roots):
         raise ValueError("Malformed snapshot")
     seen_paths = set()
+    supplied = []
     resolved = []
     for name, row in roots.items():
         if (not isinstance(name, str) or not name or not isinstance(row, dict)
@@ -141,6 +156,7 @@ def _validate_sample(sample: dict) -> None:
         if path in seen_paths:
             raise ValueError("Duplicate inventory root path")
         seen_paths.add(path)
+        supplied.append(path)
         if "resolved_path" in row:
             target = _inventory_path(row["resolved_path"])
             if ".." in target.parts or (sys.platform == "linux" and row["resolved_path"].startswith("//")):
@@ -176,6 +192,17 @@ def _validate_sample(sample: dict) -> None:
     if resolved and len(resolved) != len(roots):
         raise ValueError("Missing resolved inventory root path")
     _check_overlap(resolved)
+    # A supplied root and every resolved target are known non-symlink
+    # directories. Preserve parent steps after all other components.
+    directories = seen_paths | set(resolved) | {Path("/")}
+    reduced = [_reduce_known_parents(path, directories) for path in supplied]
+    if len(set(reduced)) != len(reduced) or any(
+            _overlaps_named_root(path, set(reduced) - {path}) for path in reduced):
+        raise ValueError("Overlapping inventory root paths")
+    for i, path in enumerate(reduced):
+        for j, target in enumerate(resolved):
+            if i != j and (path == target or _overlaps_named_root(path, {target})):
+                raise ValueError("Overlapping inventory root paths")
     limit_reached = False
     for name in sorted(roots):
         row = roots[name]
@@ -233,7 +260,8 @@ def cli():
         roots[name] = Path(path)
     report = snapshot(roots, maximum_entries=args.maximum_entries, seconds=args.seconds)
     if args.previous:
-        report["growth"] = growth(json.loads(args.previous.read_text()), report)
+        report["growth"] = growth(json.loads(args.previous.read_text(),
+                                             object_pairs_hook=_unique_json_object), report)
     atomic_json(args.output, report)
     print(json.dumps({"complete": report["complete"], "scan_seconds": report["scan_seconds"]}))
 
