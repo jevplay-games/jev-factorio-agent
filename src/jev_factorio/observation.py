@@ -41,6 +41,8 @@ class ObservationProfile:
     def __init__(self, clock=time.perf_counter_ns, cpu_clock=time.process_time_ns):
         self.clock, self.cpu_clock = clock, cpu_clock
         self.started, self.cpu_started = clock(), cpu_clock()
+        self._last_wall, self._last_cpu = self.started, self.cpu_started
+        self._valid = True
         self.calls: dict[str, dict] = {}
         self.native_ns: dict[str, int] = {}
         self.subcalls: dict[str, dict] = {}
@@ -50,9 +52,16 @@ class ObservationProfile:
         self._exclusive = Counter()
         self._exclusive_cpu = Counter()
 
+    def _sample(self):
+        wall, cpu = self.clock(), self.cpu_clock()
+        if wall < self._last_wall or cpu < self._last_cpu:
+            self._valid = False
+        self._last_wall, self._last_cpu = wall, cpu
+        return wall, cpu
+
     @contextmanager
     def _timed(self, category, name):
-        start, cpu_start = self.clock(), self.cpu_clock()
+        start, cpu_start = self._sample()
         frame = {'children': 0, 'child_cpu': 0, 'failed': False,
                  'response_bytes': 0, 'request_bytes': 0}
         self._stack.append(frame)
@@ -62,8 +71,11 @@ class ObservationProfile:
             frame['failed'] = True
             raise
         finally:
-            elapsed = max(0, self.clock() - start)
-            cpu = max(0, self.cpu_clock() - cpu_start)
+            end, cpu_end = self._sample()
+            elapsed = max(0, end - start)
+            cpu = max(0, cpu_end - cpu_start)
+            if frame['children'] > elapsed or frame['child_cpu'] > cpu:
+                self._valid = False
             self._stack.pop()
             exclusive = max(0, elapsed - frame['children'])
             exclusive_cpu = max(0, cpu - frame['child_cpu'])
@@ -110,15 +122,18 @@ class ObservationProfile:
             return json.loads(raw)
 
     def summary(self):
-        total = max(0, self.clock() - self.started)
-        cpu = max(0, self.cpu_clock() - self.cpu_started)
+        end, cpu_end = self._sample()
+        total = max(0, end - self.started)
+        cpu = max(0, cpu_end - self.cpu_started)
         rpc = sum(row['total_ns'] for row in self.calls.values())
         # Only completed, ordered intervals may be partitioned. A mid-call
         # diagnostic remains explicitly unavailable rather than inventing time.
         complete = not self._stack
         wall = {name: self._exclusive[name] for name in ('rpc', 'helpers', 'decode')}
         cpu_parts = {name: self._exclusive_cpu[name] for name in ('rpc', 'helpers', 'decode')}
-        complete = complete and sum(wall.values()) <= total and sum(cpu_parts.values()) <= cpu
+        if sum(wall.values()) > total or sum(cpu_parts.values()) > cpu:
+            self._valid = False
+        complete = complete and self._valid
         wall['unattributed'] = total - sum(wall.values()) if complete else None
         cpu_parts['unattributed'] = cpu - sum(cpu_parts.values()) if complete else None
         legacy_residual = max(0, total - rpc - self.decode_ns)

@@ -103,3 +103,23 @@ def test_impossible_unowned_bootstrap_rejected(monkeypatch, case, repeat):
     assert state.__dict__ == before.__dict__
     assert backend._drill is old_drill and backend._resources == old_resources
     assert getattr(native, '_coherent_tick', None) == old_tick
+
+
+@pytest.mark.parametrize('bad_field', ['entity_type', 'drill_position'])
+def test_merged_validation_rejects_bad_owned_observations(monkeypatch, tmp_path, bad_field):
+    backend, native, payload, calls = prepared(monkeypatch, tmp_path)
+    state = backend.observe()
+    before = deepcopy(state)
+    old_drill, old_resources = backend._drill, deepcopy(backend._resources)
+    old_tick = native._coherent_tick
+    if bad_field == 'entity_type':
+        payload['bootstrap']['placed_entities'].append({'unexpected': 'container'})
+    else:
+        position = payload['bootstrap']['drill']['position']
+        payload['bootstrap']['drill']['position'] = {**position, 'x': position['x'] + 1}
+    with pytest.raises(ValueError), profile_backend(backend):
+        backend._factory.observe(state)
+    assert state.__dict__ == before.__dict__
+    assert backend._drill is old_drill and backend._resources == old_resources
+    assert native._coherent_tick == old_tick
+    assert len(calls) == 2
