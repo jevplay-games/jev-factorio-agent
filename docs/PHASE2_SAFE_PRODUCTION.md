@@ -24,6 +24,9 @@ A bounded emergency scan handles at most 64 entity roles; a larger factory falls
 back to the original action rather than assuming uninspected roles are healthy.
 Uninspectable outside-cell roles, entity records, or machine prototypes likewise
 withhold optional transfers; the selected transfer and its receipt are preserved.
+Known native support role and prototype pairs are recognized even when absent
+from the machine catalog; outside-cell burner support must have at least two coal.
+Other catalog machines require a boolean burner flag.
 
 All optional deliveries are limited to the intersection of actual carried stock
 and the reservation-aware supply ledger. Nothing picked up during the visit, or

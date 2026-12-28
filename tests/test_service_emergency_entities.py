@@ -73,3 +73,70 @@ def test_idle_burner_and_boiler_controls(kind, other, allowed):
         assert visit.steps[1].parameters['quantity'] == 13
     if allowed and kind == 'output':
         assert next(step for step in visit.steps if step.parameters['item'] == 'coal').costs == {'coal': 43}
+
+
+@pytest.mark.parametrize('kind', ['lab', 'output'])
+def test_native_power_and_output_support_allow_grouping(kind):
+    state, planner, first, optional, cell = fixture(kind)
+    state.factory['entities'].update({
+        'utility:water': machine('offshore-pump'),
+        'utility:boiler': machine('boiler', fuel={'coal': 2}),
+        'utility:engine': machine('steam-engine'),
+        'output-chest:123': machine('wooden-chest'),
+        'output-arm:123': machine('burner-inserter', fuel={'coal': 2}),
+    })
+    if kind == 'output':
+        state.factory['entities']['utility:lab'] = machine('lab')
+    assert ServiceBudget(planner, first.steps[0], cell).admit(optional)
+    assert len(service_visit(planner, first).steps) > 1
+
+
+@pytest.mark.parametrize('role,name', [
+    ('utility:boiler', 'unlisted-machine'),
+    ('utility:boiler', 'stone-furnace'),
+    ('utility:engine', 'unlisted-machine'),
+    ('output-arm:123', 'unlisted-machine'),
+])
+def test_support_role_does_not_authorize_wrong_name(role, name):
+    state, planner, first, optional, cell = fixture('lab')
+    state.factory['entities'][role] = machine(name, fuel={'coal': 2})
+    assert not ServiceBudget(planner, first.steps[0], cell).admit(optional)
+    assert service_visit(planner, first) == first
+
+
+@pytest.mark.parametrize('prototype', [{}, {'burner': None}, {'burner': 0}])
+def test_active_furnace_needs_boolean_burner_evidence(prototype):
+    state, planner, first, optional, cell = fixture('lab')
+    state.factory['entities']['other:furnace'] = machine('stone-furnace', crafting=True, fuel={})
+    planner.catalog.machines['stone-furnace'] = prototype
+    assert not ServiceBudget(planner, first.steps[0], cell).admit(optional)
+    assert service_visit(planner, first) == first
+
+
+def test_depleted_output_burner_blocks_grouping():
+    state, planner, first, optional, cell = fixture('lab')
+    state.factory['entities']['output-arm:123'] = machine('burner-inserter', fuel={})
+    assert not ServiceBudget(planner, first.steps[0], cell).admit(optional)
+
+
+@pytest.mark.parametrize('role,name,burner', [
+    ('input:123:inserter', 'burner-inserter', True),
+    ('input:123:drill', 'burner-mining-drill', True),
+    ('input:123:belt:1', 'transport-belt', False),
+    ('coal:recipe:iron-plate:chest', 'wooden-chest', False),
+    ('coal:recipe:iron-plate:drill', 'electric-mining-drill', False),
+    ('coal:recipe:iron-plate:send', 'inserter', False),
+    ('coal:recipe:iron-plate:receive', 'inserter', False),
+    ('coal:recipe:iron-plate:belt:1', 'transport-belt', False),
+])
+def test_native_route_support_requires_matching_name_and_fuel(role, name, burner):
+    state, planner, first, optional, cell = fixture('lab')
+    entity = machine(name, fuel={'coal': 2})
+    state.factory['entities'][role] = entity
+    assert ServiceBudget(planner, first.steps[0], cell).admit(optional)
+    if burner:
+        entity['fuel'] = {}
+        assert not ServiceBudget(planner, first.steps[0], cell).admit(optional)
+        entity['fuel'] = {'coal': 2}
+    entity['name'] = 'stone-furnace'
+    assert not ServiceBudget(planner, first.steps[0], cell).admit(optional)

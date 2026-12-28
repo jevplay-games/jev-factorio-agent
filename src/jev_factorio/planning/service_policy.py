@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections import Counter
 
 from .scheduling import SERVICE_TICKS, TRAVEL_TICKS_PER_TILE, research_schedule
@@ -9,6 +10,30 @@ from .scheduling import SERVICE_TICKS, TRAVEL_TICKS_PER_TILE, research_schedule
 MAX_EXTRA_TICKS = 900
 MAX_LEG_TILES = 8
 MAX_DEADLINE_ENTITIES = 64
+
+
+def native_support(role, name):
+    """Return known native support fuel behavior, or None if not recognized."""
+    fixed = {'utility:water': ('offshore-pump', False),
+             'utility:engine': ('steam-engine', False),
+             'utility:lab': ('lab', False),
+             'utility:boiler': ('boiler', True)}
+    if role in fixed:
+        expected, fuel = fixed[role]
+        return fuel if name == expected else None
+    patterns = ((r'output-chest:[0-9]+', 'wooden-chest', False),
+                (r'output-arm:[0-9]+', 'burner-inserter', True),
+                (r'input:[0-9]+:inserter', 'burner-inserter', True),
+                (r'input:[0-9]+:drill', 'burner-mining-drill', True),
+                (r'input:[0-9]+:belt:[0-9]+', 'transport-belt', False),
+                (r'coal:.+:chest', 'wooden-chest', False),
+                (r'coal:.+:drill', 'electric-mining-drill', False),
+                (r'coal:.+:(?:send|receive)', 'inserter', False),
+                (r'coal:.+:belt:[0-9]+', 'transport-belt', False))
+    for pattern, expected, fuel in patterns:
+        if re.fullmatch(pattern, role):
+            return fuel if name == expected else None
+    return None
 
 
 def finite_number(value):
@@ -96,12 +121,23 @@ class ServiceBudget:
                     self.other_emergency = True
                     break
                 name = machine['name']
-                prototype = planner.catalog.machines.get(name)
-                if role != 'utility:boiler' and not isinstance(prototype, dict):
+                support = native_support(role, name)
+                # Reserved support roles must match their native prototype even
+                # if a different name happens to exist in the machine catalog.
+                reserved = (role in {'utility:water', 'utility:engine', 'utility:lab', 'utility:boiler'}
+                            or role.startswith(('output-chest:', 'output-arm:', 'input:', 'coal:')))
+                if support is None and reserved:
                     self.other_emergency = True
                     break
-                burner = prototype.get('burner') if isinstance(prototype, dict) else False
-                if role == 'utility:boiler' or burner and machine.get('crafting'):
+                if support is None:
+                    prototype = planner.catalog.machines.get(name)
+                    if not isinstance(prototype, dict) or type(prototype.get('burner')) is not bool:
+                        self.other_emergency = True
+                        break
+                    needs_fuel = prototype['burner'] and machine.get('crafting')
+                else:
+                    needs_fuel = support
+                if needs_fuel:
                     # Native empty fuel inventories omit coal; absence is zero,
                     # while malformed measurements cannot establish safe slack.
                     fuel_inventory = machine.get('fuel', {})
