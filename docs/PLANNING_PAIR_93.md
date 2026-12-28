@@ -21,7 +21,10 @@ packs in the crafting fixture. These checks run outside the timed regions.
 
 Each pair alternates arm order, after one unmeasured warm-up per arm. The JSON
 records process CPU and wall-clock nanoseconds, planner constructor and material
-expansion invocation counts, median and nearest-rank p95 per arm, and paired
+expansion invocation counts, and `candidate_compilations`: calls to the underlying
+full candidate compiler, including the control's discarded compilation. The
+current-source mode reports the same count. All distributions exclude warmups.
+It reports median and nearest-rank p95 per arm, and paired
 control-minus-current deltas. It fingerprints the package/test Python tree,
 benchmark file, and pyproject before planner imports and checks for changes
 after sampling. Use the recorded interpreter, platform and logical CPU count

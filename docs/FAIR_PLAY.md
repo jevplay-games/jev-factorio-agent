@@ -17,7 +17,17 @@ shortcuts.
   erased when another observed site or inventory target is admitted.
   Tree targeting probes native cursor selection and skips trunks obscured by
   another entity's selection box. This changes selection only, not movement,
-  mining, entity state or inventory.
+  mining, entity state or inventory. The site-bound wood harvest API accepts one
+  mine at an authorized prototype name, surface index, and exact position.
+  Before token acquisition, a valid selectable tree at that same site is
+  equivalent even if it replaced the previously observed tree; native trees may
+  have no unit number. In one native command the existing approach acquires a
+  token, then the retained entity is checked against that site and normal cursor
+  selection before walking. After walking, the existing `begin_mine` checks the
+  retained LuaEntity, actor, surface, reach, and cursor selection again. A
+  replacement after token acquisition is refused even at the same site.
+  Factory dispatch must supply the authorized site to this API; the ordinary
+  unbound harvest path remains available for existing callers.
 - Bounded exploration can inspect the terrain it already generated to discover
   a candidate resource. That read-only discovery does not select a cursor
   target, move the player, mine, transfer, or alter speed. The actual gather

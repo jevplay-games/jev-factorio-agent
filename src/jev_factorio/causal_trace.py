@@ -115,14 +115,22 @@ class CausalTrace:
         self._model_gap_start = None
         if not self.profile_latency or not isinstance(start, dict):
             return None
+        try:
+            end = self._timing_clock()
+        except Exception:
+            return None
         return elapsed_clocks(
-            start, self._timing_clock(),
+            start, end,
             'clock_sample_after_model_response_event_emission_to_clock_sample_after_next_model_request_emission_before_client_evaluate')
 
     def _start_inter_request_timing(self) -> None:
         self._model_gap_start = None
         if self.profile_latency:
-            self._model_gap_start = self._timing_clock()
+            try:
+                self._model_gap_start = self._timing_clock()
+            except Exception:
+                # Sampling is optional; the next response can start a fresh pair.
+                pass
 
     def identity(self, kind: str) -> str | None:
         if not self.enabled:
