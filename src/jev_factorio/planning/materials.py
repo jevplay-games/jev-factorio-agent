@@ -67,6 +67,18 @@ def requirements(demand: dict[str, float], inventory: dict[str, float],
     result = MaterialPlan()
     expansions = 0
 
+    def checked_quantity(item: str, value: float) -> float:
+        if not 0 <= value <= sys.float_info.max:
+            raise ValueError(f"Unrepresentable quantity for {item}")
+        return value
+
+    def scaled_quantity(item: str, value: float, count: int) -> float:
+        try:
+            scaled = value * count
+        except OverflowError as exc:
+            raise ValueError(f"Unrepresentable quantity for {item}") from exc
+        return checked_quantity(item, scaled)
+
     # Finish frames defer production credits until all ingredients have been
     # consumed, just as returning from a recursive call would. The active path
     # tracks only ancestors of the current depth-first traversal.
@@ -82,12 +94,13 @@ def requirements(demand: dict[str, float], inventory: dict[str, float],
             assert recipe is not None
             result.batches[recipe.id] = result.batches.get(recipe.id, 0) + count
             for product, produced in recipe.products.items():
-                stock[product] = stock.get(product, 0) + produced * count
+                total = scaled_quantity(product, produced, count)
+                stock[product] = checked_quantity(product, stock.get(product, 0) + total)
             stock[item] -= amount
             path.pop()
             active.remove(item)
             continue
-        amount *= count
+        amount = scaled_quantity(item, amount, count)
         available = min(stock.get(item, 0), amount)
         stock[item] = stock.get(item, 0) - available
         amount -= available
@@ -106,7 +119,8 @@ def requirements(demand: dict[str, float], inventory: dict[str, float],
         if len(choices) > 1:
             raise ValueError(f"Select an alternative recipe explicitly for {item}")
         if not choices:
-            result.shortages[item] = result.shortages.get(item, 0) + amount
+            result.shortages[item] = checked_quantity(
+                item, result.shortages.get(item, 0) + amount)
             continue
         recipe = choices[0]
         required_batches = amount / recipe.products[item]

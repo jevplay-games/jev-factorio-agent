@@ -206,3 +206,14 @@ def test_trigger_planner_rejects_oversized_buffer_during_ledger_capture(setup):
     state.factory['entities']['recipe:iron-plate']['input']['iron-ore'] = 10**400
     with pytest.raises(ValueError, match='Invalid quantity for iron-ore'):
         MiningOutpostPlanner(data, state, 'rocket_launch')
+
+
+@pytest.mark.parametrize('output, ingredient', [(1e-307, 2.0), (1e-10, 10**300)])
+def test_trigger_planner_rejects_unrepresentable_scaled_ingredients(setup, output, ingredient):
+    state, data, _ = setup
+    recipe = data.recipes['iron-plate']
+    recipe['products'][0]['amount'] = output
+    recipe['ingredients'][0]['amount'] = ingredient
+    planner = MiningOutpostPlanner(data, state, 'rocket_launch')
+    with pytest.raises(ValueError, match='quantity'):
+        planner._recipe('offshore-pump', ())
