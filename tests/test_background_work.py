@@ -950,3 +950,25 @@ def test_craft_completion_does_not_replace_native_milestone_production_counter(t
     backend.state.factory["produced"] = {}
     assert loop._job().observe(backend.state)
     assert not completed("automation_science", backend.state)
+
+
+def test_conflicting_supply_waits_with_tracked_job_and_output_lock(tmp_path):
+    backend = ReceiptBackend()
+    initial = controller(backend, tmp_path)
+    initial.step()
+    job = initial._job()
+    backend.state.factory["entities"].update(
+        a=machine(output={"iron-plate": 1}), z=machine(output={"iron-plate": 2}))
+    loop = BackgroundWorkLoop(
+        backend, policy="deterministic", factory_scheduling="ready-work",
+        target="automation_science", checkpoint=str(tmp_path / "state.json"),
+        resume_controller=True, tick_seconds=0,
+    )
+    record = loop.step()
+    assert record["status"] == "running"
+    assert loop._job() == job
+    transfer = Step("factory_insert", "transfer", costs={"automation-science-pack": 1},
+                    parameters={"role": "utility:lab", "item": "automation-science-pack",
+                                "quantity": 1, "receipt": "deliver"})
+    assert not loop._job().permits(transfer)
+    assert [action for action, _ in backend.calls] == ["factory_craft_job", "factory_wait"]

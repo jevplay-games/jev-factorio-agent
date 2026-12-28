@@ -12,6 +12,13 @@ from dataclasses import dataclass, field
 from .materials import quantities
 
 
+class SupplyAliasConflict(ValueError):
+    reason = 'Conflicting supply alias observations'
+
+    def __init__(self) -> None:
+        super().__init__(self.reason)
+
+
 @dataclass(frozen=True)
 class _QueuedProduction:
     """One supported recipe's input-backed forecast, before identity deduplication."""
@@ -108,7 +115,7 @@ class SupplyLedger:
                      {k: v for k, v in quantities(machine.get('output', {})).items() if v},
                      machine.get('crafting') is True)
             if identity in observations and observations[identity] != facts:
-                raise ValueError('Conflicting supply alias observations')
+                raise SupplyAliasConflict()
             observations[identity] = facts
             for item, count in machine.get('output', {}).items():
                 credit('collectible', identity, item, count)

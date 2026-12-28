@@ -76,3 +76,19 @@ def test_private_alias_is_excluded_before_comparison(monkeypatch):
     ledger = SupplyLedger.capture(state, data)
     assert ledger.carried == {'coal': 7}
     assert ledger.forecast_stock() == {'coal': 7, 'iron-plate': 8}
+
+
+def test_capital_frontier_preserves_alias_blocker_during_research():
+    from types import SimpleNamespace
+
+    from jev_factorio.controller import HierarchicalLoop
+    from jev_factorio.memory import CampaignMemory
+
+    state, data, entity = observations()
+    state.factory['entities'].update(a=entity, z=dict(entity, output={'iron-plate': 2}))
+    loop = HierarchicalLoop(SimpleNamespace(), policy='deterministic', target='rocket_launch',
+                            factory_scheduling='ready-work')
+    loop.catalog = data
+    loop.memory = CampaignMemory(state.session_id, loop.target, active_goal=loop.target)
+    plans, reason = loop._work_candidates(state)
+    assert not plans and 'alias' in reason

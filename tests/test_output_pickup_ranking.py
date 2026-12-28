@@ -11,8 +11,8 @@ from test_factory import catalog, machine, snapshot
 def pickup(planner_type, stocks, need=20, *, carried=0, position=(0, 0)):
     state = snapshot(inventory={"iron-plate": carried}, player_position=position)
     state.factory["entities"] = {
-        role: machine(output={"iron-plate": count}, position=location, crafting=False)
-        for role, count, location in stocks
+        role: machine(unit_number=unit, output={"iron-plate": count}, position=location, crafting=False)
+        for unit, (role, count, location) in enumerate(stocks, start=1)
     }
     before = deepcopy(state)
     plan = planner_type(catalog(), state, "rocket_launch")._need("iron-plate", need)
