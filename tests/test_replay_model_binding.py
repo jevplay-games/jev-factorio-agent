@@ -80,6 +80,7 @@ def test_conflicting_response_is_not_available(tmp_path, identity, error):
     assert report.status == "invalid"
     assert f"model_{identity}_conflict" in codes
     assert "invalid_model_reference" in codes
+    assert "unfinished_model_call" not in codes
     assert call["response"] is None
 
 
@@ -122,6 +123,7 @@ def test_payload_session_conflict_with_null_envelope(tmp_path, side):
     assert report.status == "invalid"
     assert "model_session_conflict" in codes
     assert "invalid_model_reference" in codes
+    assert "unfinished_model_call" not in codes
     assert call["response"] is None
 
 
@@ -144,6 +146,7 @@ def test_duplicate_responses_make_call_unavailable(tmp_path, first):
     assert report.status == "invalid"
     assert "duplicate_model_result" in codes
     assert "invalid_model_reference" in codes
+    assert "unfinished_model_call" not in codes
     assert call["response"] is None
 
 
@@ -168,6 +171,7 @@ def test_invalid_payload_session_is_not_accepted(tmp_path):
     assert report.status == "invalid"
     assert "invalid_causal_identity" in codes
     assert "invalid_model_reference" in codes
+    assert "unfinished_model_call" not in codes
     assert call["response"] is None
 
 
@@ -182,4 +186,5 @@ def test_later_context_conflict_revokes_accepted_response(tmp_path):
     report, call, codes = audit(path)
     assert report.status == "invalid"
     assert {"context_conflict", "duplicate_model_result", "invalid_model_reference"} <= codes
+    assert "unfinished_model_call" not in codes
     assert call["response"] is None

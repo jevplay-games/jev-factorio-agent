@@ -564,7 +564,7 @@ def audit_producer(events: list[dict], report) -> None:
         if not captured["verifications"] and not captured.get("preflight_rejection"):
             report.add("gap", "unverified_action", "Action has no captured verification")
     for call in models.values():
-        if call["result"] is None:
+        if not call["response_seen"]:
             report.add("gap", "unfinished_model_call", "Model request has no recorded result")
     for frame in frames.values():
         starts = [event for event in frame["evidence"] if event["event_type"] == "step_started"]
