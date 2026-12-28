@@ -46,19 +46,23 @@ def _check_construction(memory: CampaignMemory) -> None:
         raise CompletionRefused("Mining outpost construction remains unfinished")
     projects = getattr(memory, 'successor_projects', {})
     inputs = getattr(memory, 'input_commitments', {})
+    outputs = getattr(memory, 'output_commitments', {})
     for source, saved in inputs.items():
         if not _input_built(saved['parts']):
             raise CompletionRefused("Input route construction remains unfinished")
+        if source in outputs and saved['source_unit'] != outputs[source]['source_unit']:
+            raise CompletionRefused("Input and output routes identify different furnaces")
         if source in successors.ROLES and source not in projects:
             raise CompletionRefused("Growth input lacks a successor project")
-    if any(saved['parts'].keys() != output_buffers.PARTS.keys() for saved in
-           getattr(memory, 'output_commitments', {}).values()):
+    if any(saved['parts'].keys() != output_buffers.PARTS.keys() for saved in outputs.values()):
         raise CompletionRefused("Output buffer construction remains unfinished")
     for source, project in projects.items():
         receipt = memory.successor_receipts.get(source)
         if (project['status'] != 'qualified' or not receipt
                 or not project['source_unit'] or project['source_unit'] == project['predecessor_unit']
                 or not _input_built(receipt['input'])
+                or any(part['unit_number'] == project['predecessor_unit']
+                       for part in receipt['input'].values())
                 or receipt['output'].keys() != output_buffers.PARTS.keys()):
             raise CompletionRefused("Successor project remains unresolved")
         if source in inputs and inputs[source] != {

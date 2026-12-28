@@ -254,12 +254,14 @@ def test_funding_hold_between_verified_actions_and_release(tmp_path, kind):
             unchanged(path, raw, absent, allowed=not corridors)
 
         source = next(iter(value['solid_commitments'].values()))['source']
-        original = source['unit_number']
-        source['unit_number'] = 999999
-        raw = save(path, value)
-        load_checkpoint_bytes(raw, value['session_id'], value['target'], checkpoint_path=path)
-        unchanged(path, raw, value, allowed=False)
-        source['unit_number'] = original
+        for field, replacement in [('unit_number', 999999), ('name', 'steel-chest'),
+                                   ('recipe', 'iron-plate')]:
+            original = source[field]
+            source[field] = replacement
+            raw = save(path, value)
+            load_checkpoint_bytes(raw, value['session_id'], value['target'], checkpoint_path=path)
+            unchanged(path, raw, value, allowed=False)
+            source[field] = original
         # Both sources are paid but one receiving corridor is missing.
         value['solid_commitments'].popitem()
         raw = save(path, value)
@@ -288,6 +290,34 @@ def test_retained_construction_receipts(tmp_path, kind, missing):
     path = tmp_path / 'checkpoint.json'
     unchanged(path, save(path, value), value, allowed=True)
     del parts[missing]
+    raw = save(path, value)
+    load_checkpoint_bytes(raw, value['session_id'], value['target'], checkpoint_path=path)
+    unchanged(path, raw, value, allowed=False)
+
+
+@pytest.mark.parametrize('unit, allowed', [(17, True), (3000, False)])
+def test_input_and_output_share_furnace(tmp_path, unit, allowed):
+    from test_cross_family_paid_identity import _input_memory, _output_owner
+
+    memory = _input_memory()
+    memory.output_commitments = _output_owner(source='recipe:iron-plate', source_unit=unit)
+    memory.status = 'completed'
+    value = asdict(memory)
+    path = tmp_path / 'checkpoint.json'
+    raw = save(path, value)
+    load_checkpoint_bytes(raw, value['session_id'], value['target'], checkpoint_path=path)
+    unchanged(path, raw, value, allowed=allowed)
+
+
+@pytest.mark.parametrize('part', ['drill', 'belt:1', 'inserter'])
+def test_successor_input_cannot_reuse_predecessor(tmp_path, part):
+    from test_acceptance_regression_gates import successor_boundary, GROWTH
+
+    value, _ = successor_boundary()
+    value['status'] = 'completed'
+    predecessor = value['successor_projects'][GROWTH]['predecessor_unit']
+    value['successor_receipts'][GROWTH]['input'][part]['unit_number'] = predecessor
+    path = tmp_path / 'checkpoint.json'
     raw = save(path, value)
     load_checkpoint_bytes(raw, value['session_id'], value['target'], checkpoint_path=path)
     unchanged(path, raw, value, allowed=False)

@@ -30,12 +30,15 @@ disposition is terminal. Coal and solid funding and capital investments must
 be released or reconciled. Funding can clear after the first paid component.
 Each retained connector must be complete with no pending cell. The preflight
 checks solid routes, coal sources, mining outposts, input routes and output
-buffers for missing parts. Each coal source must have exactly one corridor
-matching its paid chest, destination, item and planned steps. In a coal
+buffers for missing parts. Input and output routes retained for the same
+role must identify the same furnace. Each coal source must have exactly
+one corridor matching its paid wooden chest, including the chest inventory
+and empty recipe, as well as its destination, item and planned steps. In a coal
 treatment, each retained dedicated corridor also requires its complete
 source bundle.
 
 Successor projects must be qualified with complete input and output receipts.
+No paid part may reuse the predecessor furnace unit.
 Any retained growth input must match its project's source unit, layout and
 paid parts. The preflight checks the craft job's exact recipe yield. Only
 plates consumed directly by the recipe count toward the claim, up to the

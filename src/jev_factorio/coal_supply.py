@@ -98,15 +98,19 @@ def _overlap(a, b) -> bool:
             and a[0][1] < b[1][1] and b[0][1] < a[1][1])
 
 
-def _corridor(row, target):
+def _chest_endpoint(row, unit):
+    return {"role": role(row["target"]["role"], "chest"), "unit_number": unit,
+            "name": PARTS["chest"], "inventory": "chest", "position": row["steps"][0]["position"],
+            "bounds": row["chest_bounds"], "recipe": ""}
+
+
+def _corridor(row):
     """Reuse the exact solid path validator for hypothetical geometry only.
 
     The temporary distinct identifier is not published, returned, or used for
     permission. Only native paid parts have physical identities in this module.
     """
-    source = {"role": role(target, "chest"), "unit_number": 1 if row["target"]["unit_number"] != 1 else 2,
-              "name": PARTS["chest"], "inventory": "chest", "position": row["steps"][0]["position"],
-              "bounds": row["chest_bounds"], "recipe": ""}
+    source = _chest_endpoint(row, 1 if row["target"]["unit_number"] != 1 else 2)
     solid.validate_row({"route": "geometry-only", "layout": row["layout"], "item": "coal",
         "source": source, "target": row["target"], "steps": row["corridor"], "parts": {},
         "state": "proposed", "topology": False, "flow": {}, "pending": {}, "reason": "geometry-only"}, "geometry-only")
@@ -144,7 +148,7 @@ def validate_row(row: dict, target: str) -> None:
             raise ValueError("Coal source is off the normal three/one-tile grid")
     _bounds(row["chest_bounds"], solid.point(row["steps"][0]["position"]), 1)
     _bounds(row["mining_area"], solid.point(row["steps"][1]["position"]), 6)
-    _corridor(row, target)
+    _corridor(row)
     power = row["power"]
     if (not isinstance(power, dict) or set(power) != {"pole_role", "pole_unit", "network_id", "witness_role", "witness_unit", "energized"}
             or not solid.text(power["pole_role"]) or not solid.text(power["witness_role"])
@@ -329,17 +333,15 @@ def current(row, snapshot) -> bool:
 
 def matching_corridor(row: dict, routes: dict) -> dict | None:
     """Match the frozen source bundle independently of live route state."""
-    matches = [r for r in routes.values()
-               if r["source"]["role"] == role(row["target"]["role"], "chest")]
+    source = _chest_endpoint(row, row["parts"].get("chest", {}).get("unit_number"))
+    matches = [r for r in routes.values() if r["source"]["role"] == source["role"]]
     if not matches:
         return None
     if len(matches) != 1:
         raise ValueError("Coal source has more than one corridor")
     r = matches[0]
     if (r["target"] != row["target"] or r["steps"] != row["corridor"] or r["item"] != "coal"
-            or r["source"]["unit_number"] != row["parts"].get("chest", {}).get("unit_number")
-            or r["source"]["position"] != row["steps"][0]["position"]
-            or r["source"]["bounds"] != row["chest_bounds"]):
+            or r["source"] != source):
         raise ValueError("Coal corridor differs from the frozen source bundle")
     return r
 
