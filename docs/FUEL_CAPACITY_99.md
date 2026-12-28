@@ -34,7 +34,10 @@ Destination hints cap each consumer's deficit. A known-full optional consumer is
 deferred once; a known-full required destination cannot trigger pointless coal
 acquisition. Aliased identities with conflicting capacity fail closed. A partially
 available destination receives only the bounded quantity. Actor capacity limits
-new gathering, not use of already carried and unreserved coal. Quantities are
+new gathering, not use of already carried and unreserved coal. For example,
+a four-coal deficit with one spendable coal and three insertable slots permits
+a pickup of three, for a spendable target of four. Held coal is excluded from
+that target and included once in the absolute inventory target. Quantities are
 replanned after each fresh observation and receipt; no failure ID or budget is
 reset. A retained gather step is checked again against the latest known actor
 headroom before dispatch; an oversized step is rejected for replanning without

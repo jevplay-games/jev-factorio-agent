@@ -238,7 +238,7 @@ def sources(snapshot) -> dict:
         raise ValueError("Missing or stale coal supply observation")
     if (set(data) != (base_fields if data["protocol"] == 1 else base_fields | {"admission"})
             or data["session_id"] != snapshot.session_id
-            or not solid.integer(data["tick"]) or data["tick"] != snapshot.tick
+            or not solid.integer(data["tick"]) or not solid.integer(snapshot.tick) or data["tick"] != snapshot.tick
             or any(not solid.integer(data[k], 1) for k in ("actor_index", "surface_index", "force_index"))
             or type(data["committed"]) is not bool or not isinstance(data["sources"], dict)
             or data["reason"] not in REASONS):
@@ -249,7 +249,9 @@ def sources(snapshot) -> dict:
         if (not isinstance(admission, dict)
                 or set(admission) != bound | {"protocol", "qualified", "reason"}
                 or type(admission["protocol"]) is not int or admission["protocol"] != 1
-                or any(admission[key] != data[key] for key in bound)
+                or admission["session_id"] != data["session_id"]
+                or any(type(admission[key]) is not int or admission[key] != data[key]
+                       for key in ("tick", "actor_index", "surface_index", "force_index"))
                 or admission["qualified"] is not False
                 or admission["reason"] != "electric_conversion_and_construction_cost_unknown"):
             raise ValueError("Coal admission evidence is incomplete or unbound")
@@ -257,8 +259,12 @@ def sources(snapshot) -> dict:
     rows = data["sources"]
     if (rows and set(rows) != set(targets)) or (data["committed"] and not rows):
         raise ValueError("Coal bundle lost a configured consumer")
-    epoch = snapshot.factory.get("solid_routes", {})
-    if any(epoch.get(k) != data[k] for k in ("actor_index", "surface_index", "force_index")):
+    epoch = snapshot.factory.get("solid_routes")
+    if (not isinstance(epoch, dict) or "session_id" not in epoch
+            or epoch["session_id"] != data["session_id"]
+            or not solid.integer(epoch.get("tick")) or epoch["tick"] != data["tick"]
+            or any(not solid.integer(epoch.get(k), 1) or epoch[k] != data[k]
+                   for k in ("actor_index", "surface_index", "force_index"))):
         raise ValueError("Coal and solid actor epochs disagree")
     units, receipts, layouts, areas = set(), set(), set(), []
     previous_rows = {}

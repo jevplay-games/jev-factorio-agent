@@ -13,6 +13,19 @@ from ..telemetry import Trace, phase
 from .solid_routes import SolidRouteFactory
 
 
+def _same_json(left, right):
+    """Compare decoded JSON recursively without Python's numeric coercions."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(
+            _same_json(left[key], right[key]) for key in left)
+    if isinstance(left, list):
+        return len(left) == len(right) and all(
+            _same_json(a, b) for a, b in zip(left, right))
+    return left == right
+
+
 class CoalSupplyFactory:
     """No game startup, CLI opt-in, provider call or automatic runtime migration."""
 
@@ -329,28 +342,32 @@ class CoalSupplyFactory:
                             or attempt['schema'] != 'jev.native-coal-admission-attempt.v1'
                             or attempt['phase'] != 'paid'
                             or attempt['session_id'] != epoch['session_id']
+                            or type(attempt['actor_unit']) is not int
                             or attempt['actor_unit'] != epoch['actor_unit']
                             or attempt['target'] != parameters['target']
                             or attempt['layout'] != parameters['layout']
                             or attempt['part'] != parameters['part']
                             or attempt['receipt'] != parameters['receipt']
+                            or type(attempt['tick']) is not int
                             or attempt['tick'] != epoch['tick']
                             or attempt['source_asset_sha256'] != NATIVE_ADMISSION_SOURCE_SHA256
                             or attempt['builder_asset_sha256'] != NATIVE_COAL_SUPPLY_ASSET_SHA256
-                            or attempt['admission'] != admission
+                            or not _same_json(attempt['admission'], admission)
                             or not isinstance(attempt['paid'], dict)
                             or set(attempt['paid']) != {'role', 'unit_number', 'paid', 'tick'}
                             or attempt['paid']['role'] != coal.role(
                                 parameters['target'], parameters['part'])
                             or type(attempt['paid']['unit_number']) is not int
                             or attempt['paid']['unit_number'] < 1
+                            or type(attempt['paid']['paid']) is not int
                             or attempt['paid']['paid'] != 1
                             or type(attempt['paid']['tick']) is not int
                             or attempt['paid']['tick'] < attempt['tick']
                             or attempt['paid']['tick'] > epoch['tick']
                             or not isinstance(envelope['action'], dict)
                             or envelope['action'].get('status') != 'placed'
-                            or envelope['action'].get('result') != {'placed': True}):
+                            or not _same_json(envelope['action'].get('result'),
+                                              {'placed': True})):
                         raise ValueError('Native same-RPC coal admission rejected or unqualified')
                     result = {
                         'schema': 'jev.coal-native-first-payment-receipt.v1',
