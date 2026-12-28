@@ -4,7 +4,9 @@ from __future__ import annotations
 import argparse
 import json
 import math
+from collections.abc import Iterator
 from pathlib import Path
+from typing import BinaryIO
 
 from .research_events import EvidenceError, load_json
 from .research_evaluation import evaluate_run
@@ -159,13 +161,15 @@ def _summarize_legacy(path: Path) -> dict:
 
     attempts = _AttemptCounts()
     production = _ProductionDelta()
-    identity = None
     last = None
-    count = calls = input_tokens = 0
+    count = calls = 0
     token_usage_complete = True
     models = set()
     observed_victory = False
-    with path.open("rb") as stream:
+
+    def token_counts(stream: BinaryIO) -> Iterator[int | float]:
+        nonlocal count, calls, last, observed_victory, token_usage_complete
+        identity = None
         for record in iter_stream(stream, "gameplay", max_records=None, skip_blank=True):
             if not isinstance(record, dict) or record.get("controller") != "hierarchical":
                 raise ValueError("Do not mix sessions, policies, targets, or log schemas")
@@ -184,26 +188,29 @@ def _summarize_legacy(path: Path) -> dict:
                                     and after.get("victory_source") == "native:base-game-rocket-launch")
             if record.get("model_call"):
                 calls += 1
-                usage = record.get("usage")
-                if usage is None:
-                    usage = {}
+                usage = record.get("usage") or {}
                 if not isinstance(usage, dict):
                     raise ValueError("Invalid model usage")
                 tokens = usage.get("input_tokens", 0)
-                try:
-                    input_tokens += tokens
-                except (TypeError, OverflowError) as exc:
-                    raise ValueError("Invalid model usage input_tokens") from exc
+                if not isinstance(tokens, (int, float)):
+                    raise ValueError("Invalid model usage input_tokens")
                 token_usage_complete &= type(usage.get("input_tokens")) is int
                 model = record.get("resolved_model")
-                if model is not None and not isinstance(model, str):
-                    raise ValueError("Invalid resolved_model")
                 if model:
+                    if not isinstance(model, str):
+                        raise ValueError("Invalid resolved_model")
                     models.add(model)
+                yield tokens
             last = {key: record[key] for key in ("session_id", "world_kind", "target", "policy", "status")
                     if key in record}
             last["reason"] = record.get("reason")
             last["completed_goals"] = record.get("completed_goals", {})
+
+    with path.open("rb") as stream:
+        try:
+            input_tokens = sum(token_counts(stream))
+        except OverflowError as exc:
+            raise ValueError("Invalid model usage input_tokens") from exc
     if last is None:
         raise ValueError("Empty evaluation log")
     return {

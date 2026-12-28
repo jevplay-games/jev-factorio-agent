@@ -185,17 +185,28 @@ def test_malformed_first_row_is_a_controlled_error(tmp_path, capsys, fields, mes
     assert message in capsys.readouterr().err
 
 
-def test_missing_usage_preserves_known_tokens(tmp_path):
-    rows = [dict(gameplay(i), schema_version=1, model_call=True, usage=usage)
-            for i, usage in enumerate([None, {}, {"input_tokens": 3}])]
+@pytest.mark.parametrize(("usage", "model"), [
+    (None, None), ({}, ""), ([], None), (None, False), (False, []), (0, {}), ("", 0),
+])
+def test_missing_usage_preserves_known_tokens(tmp_path, capsys, usage, model):
+    rows = [
+        dict(gameplay(0), schema_version=1, model_call=True,
+             usage={"input_tokens": 3}, resolved_model="known"),
+        dict(gameplay(1), schema_version=1, model_call=True, usage=usage, resolved_model=model),
+    ]
     path = tmp_path / "partial.jsonl"
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
     summary = evaluation.summarize(path)
     assert summary["input_tokens"] == 3
     assert summary["token_usage_complete"] is False
+    assert summary["models"] == ["known"]
+    evaluation.cli([str(path)])
+    assert json.loads(capsys.readouterr().out) == [summary]
 
 
-@pytest.mark.parametrize("values", [[3.0], [1.5, 2, -0.5], [True, -1], [-2, 3]])
+@pytest.mark.parametrize("values", [
+    [3.0], [1.5, 2, -0.5], [True, -1], [-2, 3], [1e16, 1.0, -1e16], [0.1] * 10,
+])
 def test_numeric_usage_matches_legacy_totals_and_completeness(tmp_path, capsys, values):
     rows = [dict(gameplay(i), schema_version=1, model_call=True,
                  usage={"input_tokens": value}) for i, value in enumerate(values)]
