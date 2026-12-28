@@ -174,3 +174,53 @@ def test_controller_rejects_invalid_tick_and_requires_fresh_window(tmp_path, tic
         current = loop._observe()
         action = candidate(data, current).steps[0].action
         assert action == ('factory_place' if i == 5 else 'factory_wait')
+
+
+@pytest.mark.parametrize('first', [{}, {'tick': 0}], ids=['omitted', 'zero'])
+def test_controller_requires_three_timed_payloads_before_placement(tmp_path, first):
+    from dataclasses import asdict
+
+    from jev_factorio.controller import HierarchicalLoop
+    from jev_factorio.state import GameSnapshot
+
+    data, state = fixture()
+    payload = asdict(state)
+    del payload['tick']
+    payload.update(first)
+
+    class Backend:
+        def enable_factory(self):
+            return data
+
+        def observe(self):
+            return GameSnapshot(**payload)
+
+    loop = HierarchicalLoop(Backend(), policy='deterministic', factory_scheduling='ready-work',
+                            checkpoint=str(tmp_path / 'state.json'))
+    if 'tick' in first:
+        assert loop._observe().tick == 0
+        last = 2
+    else:
+        with pytest.raises(ValueError, match='Invalid observation tick'):
+            loop._observe()
+        assert not loop._capacity_history.rows
+        last = 3
+
+    for i in range(1, last + 1):
+        payload['tick'] = 600 * i
+        payload['factory']['entities'][ROLE]['products_finished'] = 100 + i
+        current = loop._observe()
+        action = candidate(data, current).steps[0].action
+        assert action == ('factory_place' if i == last else 'factory_wait')
+
+
+def test_play_api_preserves_missing_tick_and_explicit_zero(tmp_path):
+    from jev_factorio.backends.play_api import PlayApiBackend
+
+    backend = PlayApiBackend(str(tmp_path))
+    backend.out_dir.mkdir()
+    path = backend.out_dir / 'agent-gamestate.json'
+    path.write_text('{}')
+    assert backend.observe().tick is None
+    path.write_text('{"tick": 0}')
+    assert backend.observe().tick == 0

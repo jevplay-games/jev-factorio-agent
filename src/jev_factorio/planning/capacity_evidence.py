@@ -29,9 +29,6 @@ def valid_tick(value) -> bool:
 
 
 def observation_tick(snapshot: GameSnapshot) -> object:
-    # A deleted GameSnapshot field otherwise falls back to the class default of zero.
-    if isinstance(snapshot, GameSnapshot) and 'tick' not in vars(snapshot):
-        return None
     return getattr(snapshot, 'tick', None)
 
 
