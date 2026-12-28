@@ -11,6 +11,8 @@ import weakref
 from collections import Counter, deque
 from copy import deepcopy
 
+from ..state import GameSnapshot
+
 MAX_PRODUCERS = 64
 MAX_SAMPLES = 32
 SAMPLE_TICKS = 120
@@ -20,6 +22,14 @@ MAX_GAP = 900
 
 def finite(value) -> bool:
     return type(value) in {int, float} and math.isfinite(value)
+
+
+def valid_tick(value) -> bool:
+    return type(value) is int and value >= 0
+
+
+def observation_tick(snapshot: GameSnapshot) -> object:
+    return getattr(snapshot, 'tick', None)
 
 
 def _sample(snapshot, catalog, role: str, machine: dict) -> dict | None:
@@ -91,10 +101,25 @@ class CapacityHistory:
         self.latest: dict[str, dict] = {}
         self.proof = None
 
+    def reset(self) -> None:
+        if self.proof is not None:
+            self.proof.current = False
+        self.proof = None
+        self.rows.clear()
+        self.latest.clear()
+        self.session, self.last_tick = None, -1
+
     def observe(self, snapshot, catalog) -> dict:
         if self.proof is not None:
             self.proof.current = False
         self.proof = _ProofValidity()
+        tick = observation_tick(snapshot)
+        if not valid_tick(tick):
+            self.reset()
+            evidence = {'schema': 1, 'session_id': snapshot.session_id, 'tick': tick,
+                        'basis': 'sampled_observations_not_continuous_utilization', 'producers': {}}
+            snapshot._capacity_evidence = evidence
+            return deepcopy(evidence)
         if snapshot.session_id != self.session or snapshot.tick < self.last_tick:
             self.rows.clear()
             self.latest.clear()
@@ -176,8 +201,10 @@ class CapacityHistory:
 def capacity_evidence(snapshot, catalog, role: str) -> dict | None:
     """Recheck freshness and live identity before accepting an optional investment."""
     data = getattr(snapshot, '_capacity_evidence', None)
-    if (not isinstance(data, dict) or data.get('schema') != 1 or data.get('session_id') != snapshot.session_id
-            or data.get('tick') != snapshot.tick):
+    tick = observation_tick(snapshot)
+    if (not valid_tick(tick) or not isinstance(data, dict) or not valid_tick(data.get('tick'))
+            or data.get('schema') != 1 or data.get('session_id') != snapshot.session_id
+            or data.get('tick') != tick):
         return None
     row = data.get('producers', {}).get(role, {})
     proof = getattr(snapshot, '_capacity_proof', None)

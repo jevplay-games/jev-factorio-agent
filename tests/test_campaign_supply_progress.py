@@ -147,7 +147,7 @@ def test_partial_coverage_lookahead_only_collects_paid_nearby_next_science():
                                      {'x': float('nan'), 'y': 0}, {'x': True, 'y': 0}, {}])
 def test_unknown_or_distant_next_science_is_not_safe_lookahead(position):
     state, data = lookahead()
-    state.factory['entities']['recipe:green'] = machine(recipe='green', output={'green': 5}, position=position)
+    state.factory['entities']['recipe:green'] = machine(recipe='green', unit_number=21, output={'green': 5}, position=position)
     assert future_research_demands(state, data) == []
 
 
@@ -301,7 +301,7 @@ def test_collection_only_gate_cannot_add_service_or_speculative_frontier(monkeyp
     from jev_factorio.planning.factory import FactoryPlanner
     state, data = lookahead()
     state.inventory = {'iron-plate': 100, 'coal': 50}
-    state.factory['entities']['recipe:green'] = machine(recipe='green', output={'green': 5})
+    state.factory['entities']['recipe:green'] = machine(recipe='green', unit_number=21, output={'green': 5})
     planner = ReadyWorkPlanner(data, state, 'rocket_launch')
     wait = planner._wait('research_progress', 'study', .1, timeout=3600, identity='waiting')
     monkeypatch.setattr(FactoryPlanner, 'plan', lambda self: wait)
@@ -321,3 +321,52 @@ def test_unknown_research_progress_is_not_a_no_progress_alert():
     clock.value = 1800
     result = monitor.update(state, None, 'observe', 'running')
     assert not result['research_progress_known'] and not result['no_research_progress_alert']
+
+
+def test_conflicting_supply_and_overflowing_rates_are_both_reported_safely():
+    from jev_factorio.planning.demand import SupplyAliasConflict
+
+    state, data = scenario(available=0)
+    lab = state.factory['entities']['utility:lab']
+    state.factory['entities']['alias:lab'] = dict(lab, input={'red': 1})
+    state.factory['consumed'] = {}
+    clock = Clock()
+    monitor = ProgressMonitor(clock=clock)
+    monitor.update(state, data, 'observe', 'running', delivered={})
+    clock.value = 60
+    state.tick += 1
+    packs = {'automation-science-pack': 1e308, 'logistic-science-pack': 1e308}
+    state.factory['consumed'] = packs
+    row = monitor.update(state, data, 'observe', 'running', delivered=packs)
+    assert row['starved_science'] is None
+    assert row['supply_unavailable_reason'] == SupplyAliasConflict.reason
+    assert row['science_consumed_per_actor_minute'] is None
+    assert row['science_delivered_per_actor_minute'] is None
+    json.dumps(row, allow_nan=False)
+
+
+def test_reserve_recalculation_reuses_validated_supply_ledger(monkeypatch):
+    import jev_factorio.planning.scheduling as scheduling
+
+    state, data = scenario(available=20, energy=20)
+    state._lead_time_supply = True
+    state.inventory['red'] = 100
+    capture = SupplyLedger.capture
+    captured = []
+    estimates = []
+
+    def track_capture(*args, **kwargs):
+        ledger = capture(*args, **kwargs)
+        captured.append(ledger)
+        return ledger
+
+    def estimate(snapshot, catalog, item, amount, ledger):
+        estimates.append((amount, ledger))
+        return 300
+
+    monkeypatch.setattr(SupplyLedger, 'capture', track_capture)
+    monkeypatch.setattr(scheduling, '_refill_ticks', estimate)
+    row = research_schedule(state, data)[0]
+    assert row['amount'] == 10 and row['lead_ticks'] == 300
+    assert len(captured) == 1
+    assert estimates == [(10, captured[0])]

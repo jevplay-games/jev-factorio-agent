@@ -117,3 +117,16 @@ def test_unknown_refill_suppresses_grouped_fuel_reserve():
     plan = service()
     assert plan.materials['fuel_service']['reserve'] == 0
     assert plan.materials['fuel_service']['reserve_basis'] == 'science_or_power_deadline_defers_optional_reserve'
+
+
+def test_reserve_keeps_immediate_quantity_when_extra_packs_have_unknown_lead():
+    state, data = scenario()
+    state._lead_time_supply = True
+    state.inventory[PACK] = 5
+    data.technologies['study']['energy_ticks'] = 30
+
+    row = research_schedule(state, data)[0]
+    assert row['immediate_amount'] == 5
+    assert row['amount'] > row['immediate_amount']
+    assert row['due']
+    assert row['lead_ticks'] is None and row['deadline_tick'] is None

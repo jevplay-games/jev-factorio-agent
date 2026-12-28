@@ -5,6 +5,7 @@ from copy import deepcopy
 
 from .campaign_progress import ProgressMonitor, ReplenishmentHistory
 from .observation import host_pressure
+from .planning.demand import SupplyValidationError
 from .skills import Plan
 
 
@@ -59,7 +60,10 @@ def campaign_loop_type(base):
             result = super()._record_extras()
             snapshot = self._campaign_snapshot
             from .planning.scheduling import future_research_eligibility
-            eligibility = future_research_eligibility(snapshot, self.catalog) if snapshot and self.catalog else {"reason": "no_catalog"}
+            try:
+                eligibility = future_research_eligibility(snapshot, self.catalog) if snapshot and self.catalog else {"reason": "no_catalog"}
+            except SupplyValidationError as exc:
+                eligibility = {"eligible": False, "reason": exc.reason, "supplies": None}
             # These are independent diagnostic views of the same evaluation.
             schedule = deepcopy(eligibility.get("supplies", []))
             active = self.memory.active_plan or {}

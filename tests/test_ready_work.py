@@ -24,11 +24,11 @@ def production_state(output=1, buffered=8, crafting=True, fuel=10):
     )
     state = snapshot(nearby_resources={"iron-ore": 5, "copper-ore": 7, "coal": 2})
     state.factory["entities"]["recipe:iron-plate"] = machine(
-        recipe="iron-plate", output={"iron-plate": output},
+        unit_number=701, recipe="iron-plate", output={"iron-plate": output},
         input={"iron-ore": buffered}, crafting=crafting, fuel={"coal": fuel}
     )
     state.factory["entities"]["recipe:copper-plate"] = machine(
-        recipe="copper-plate", fuel={"coal": 10}
+        unit_number=702, recipe="copper-plate", fuel={"coal": 10}
     )
     return data, state
 

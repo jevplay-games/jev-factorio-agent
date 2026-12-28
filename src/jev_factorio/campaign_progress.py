@@ -8,6 +8,8 @@ from collections import Counter, deque
 from copy import deepcopy
 from fractions import Fraction
 
+from .planning.demand import SupplyValidationError
+
 MAX_FINITE = int(sys.float_info.max)
 SCIENCE = {"automation-science-pack", "logistic-science-pack", "chemical-science-pack",
            "military-science-pack", "production-science-pack", "utility-science-pack", "space-science-pack"}
@@ -112,7 +114,10 @@ class ReplenishmentHistory:
             self.research = research
         if not lab_known:
             return self.evidence(snapshot.tick)
-        rows = research_schedule(snapshot, catalog)
+        try:
+            rows = research_schedule(snapshot, catalog)
+        except SupplyValidationError:
+            return self.evidence(snapshot.tick)
         needed = {row["item"] for row in rows if row["due"]}
         self.pending = {item: start for item, start in self.pending.items()
                         if 0 <= snapshot.tick - start[0] <= 216000}
@@ -218,8 +223,14 @@ class ProgressMonitor:
         science_consumed = science_total(consumption)
         science_delivered = science_total(delivery)
         from .planning.scheduling import research_schedule
-        supplies = research_schedule(snapshot, catalog) if catalog else []
-        starved = [row["item"] for row in supplies if row["available"] == 0 and row["remaining"] > 0]
+        supply_unavailable_reason = None
+        try:
+            supplies = research_schedule(snapshot, catalog) if catalog else []
+        except SupplyValidationError as exc:
+            supplies = None
+            supply_unavailable_reason = exc.reason
+        starved = ([row["item"] for row in supplies if row["available"] == 0 and row["remaining"] > 0]
+                   if supplies is not None else None)
         durations = Counter()
         for event in phases:
             if event.get("status") in {"returned", "failed"} and type(event.get("seconds")) in {int, float}:
@@ -244,7 +255,8 @@ class ProgressMonitor:
         self.last_report = {"schema": 1, "window_seconds": self.window,
             "elapsed_seconds": elapsed, "window_complete": complete,
             "scope": "current_process_session_rolling_window", "activity": activity,
-            "starved_science": starved, "research_progress": bool(research_progress),
+            "starved_science": starved, "supply_unavailable_reason": supply_unavailable_reason,
+            "research_progress": bool(research_progress),
             "technology_progress": technology_progress, "produced_delta": report_delta(material),
             "consumed_delta": report_delta(consumption), "verified_lab_delivery_delta": report_delta(delivery),
             "science_consumed_per_actor_minute": rate(science_consumed, elapsed, 60),

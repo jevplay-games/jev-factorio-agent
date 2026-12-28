@@ -12,6 +12,17 @@ from dataclasses import dataclass, field
 from .materials import quantities
 
 
+class SupplyValidationError(ValueError):
+    reason = 'Invalid supply evidence'
+
+    def __init__(self) -> None:
+        super().__init__(self.reason)
+
+
+class SupplyAliasConflict(SupplyValidationError):
+    reason = 'Conflicting supply alias observations'
+
+
 def _quantities(values: dict[str, float]) -> dict[str, float]:
     """Translate unrepresentable numbers into the normal validation error."""
     try:
@@ -95,7 +106,8 @@ class SupplyLedger:
     locked_inventory: dict[str, float] = field(default_factory=dict)
 
     @classmethod
-    def capture(cls, snapshot, catalog, *, reserved=None, job=None) -> SupplyLedger:
+    def capture_inventory(cls, snapshot, *, reserved=None, job=None) -> SupplyLedger:
+        """Account for carried stock and locks without consulting machine forecasts."""
         from ..launch_readiness import reserved as payload_reserve
         commitments = _quantities(reserved or {})
         for item, amount in payload_reserve(snapshot).items():
@@ -109,8 +121,14 @@ class SupplyLedger:
             for item, count in job.outputs.items():
                 ledger.locked_inventory[item] = ledger.carried.pop(item, 0)
                 ledger.acknowledged_output[item] = job.baseline[item] + count
+        return ledger
+
+    @classmethod
+    def capture(cls, snapshot, catalog, *, reserved=None, job=None) -> SupplyLedger:
+        ledger = cls.capture_inventory(snapshot, reserved=reserved, job=job)
         # Aliases for one native inventory must not multiply forecast supply.
         buckets = {}
+        observations = {}
         def credit(category, identity, item, count):
             count = _quantities({item: count})[item]
             key = category, identity, item
@@ -126,6 +144,15 @@ class SupplyLedger:
                     continue  # Uncollected qualification/trial stock is not general forecast supply.
             unit = machine.get('unit_number')
             identity = ('unit', unit) if type(unit) is int and unit > 0 else ('role', role)
+            # Compare the evidence before combining categories: independent maxima
+            # could otherwise assemble a forecast no observation supports.
+            facts = (machine.get('recipe', ''),
+                     {k: v for k, v in _quantities(machine.get('input', {})).items() if v},
+                     {k: v for k, v in _quantities(machine.get('output', {})).items() if v},
+                     machine.get('crafting') is True)
+            if identity in observations and observations[identity] != facts:
+                raise SupplyAliasConflict()
+            observations[identity] = facts
             for item, count in machine.get('output', {}).items():
                 credit('collectible', identity, item, count)
             for item, count in machine.get('input', {}).items():

@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 from dataclasses import replace
 
-from .demand import SupplyLedger
+from .demand import SupplyLedger, SupplyValidationError
 
 # Explicit conservative policy estimates, not measured native speed constants.
 RAW_TICKS_PER_ITEM = 120
@@ -27,7 +27,10 @@ def replenishment_ticks(snapshot, catalog, item: str, amount: int) -> int | None
     """
     if amount <= 0:
         return 0
-    ledger = SupplyLedger.capture(snapshot, catalog)
+    return _refill_ticks(snapshot, catalog, item, amount, SupplyLedger.capture(snapshot, catalog))
+
+
+def _refill_ticks(snapshot, catalog, item: str, amount: int, ledger: SupplyLedger) -> int | None:
     stock = dict(ledger.carried)
     for material, count in ledger.collectible.items():
         stock[material] = stock.get(material, 0) + count
@@ -72,8 +75,8 @@ def replenishment_ticks(snapshot, catalog, item: str, amount: int) -> int | None
     return min(MAX_LEAD_TICKS, math.ceil(total))
 
 
-def _refill_lead(snapshot, catalog, item, amount, measured):
-    estimate = replenishment_ticks(snapshot, catalog, item, amount)
+def _refill_lead(snapshot, catalog, item, amount, measured, ledger):
+    estimate = _refill_ticks(snapshot, catalog, item, amount, ledger) if amount > 0 else 0
     return max((value for value in (estimate, measured) if value is not None), default=None)
 
 
@@ -87,6 +90,13 @@ def research_schedule(snapshot, catalog, *, early: bool = False) -> list[dict]:
     if (not tech or not lab or name in (snapshot.researched or []) or tech.get('trigger')
             or type(progress) not in {int, float} or not math.isfinite(progress) or not 0 <= progress <= 1):
         return []
+    # Even a fully stocked lab needs consistent supply evidence for lookahead.
+    try:
+        ledger = SupplyLedger.capture(snapshot, catalog)
+    except SupplyValidationError:
+        raise
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as exc:
+        raise SupplyValidationError() from exc
     energy = positive(tech.get('energy_ticks'))
     speed = positive(lab.get('research_speed'), 1)
     rows = []
@@ -96,12 +106,13 @@ def research_schedule(snapshot, catalog, *, early: bool = False) -> list[dict]:
             continue
         available = lab.get('input', {}).get(item, 0)
         remaining = max(0, math.ceil(tech['count'] * (1 - progress) * each))
+
         target = min(20, remaining)
         initial_amount = max(0, math.ceil(target - available))
         coverage = available / each * energy / speed if energy else None
         lead_time_supply = getattr(snapshot, '_lead_time_supply', False)
         measured = measured_lead(snapshot, item) if lead_time_supply else None
-        lead = _refill_lead(snapshot, catalog, item, initial_amount, measured)
+        lead = _refill_lead(snapshot, catalog, item, initial_amount, measured, ledger)
         if lead_time_supply:
             if energy and lead is not None:
                 # Cover the next measured/estimated refill opportunity, not a rocket-sized BOM.
@@ -114,13 +125,14 @@ def research_schedule(snapshot, catalog, *, early: bool = False) -> list[dict]:
                    or (coverage is not None and lead is not None and coverage <= lead + SAFETY_TICKS)))
         # Keep the trigger that requested the reserve, but time the actual refill.
         if amount != initial_amount:
-            lead = _refill_lead(snapshot, catalog, item, amount, measured)
+            lead = _refill_lead(snapshot, catalog, item, amount, measured, ledger)
         rows.append({'item': item, 'amount': amount, 'remaining': remaining,
                      'available': available, 'coverage_ticks': coverage, 'lead_ticks': lead,
                      'due': due, 'deadline_tick': snapshot.tick + max(0, math.floor(coverage - lead - SAFETY_TICKS))
                      if coverage is not None and lead is not None else None,
                      'basis': 'catalog-and-policy-estimate', 'speed_assumed': 'research_speed' not in lab,
-                     **({'target': target, 'measured_lead_ticks': measured,
+                     **({'target': target, 'immediate_amount': initial_amount,
+                         'measured_lead_ticks': measured,
                          'quantity_basis': 'lead_time_coverage_with_stack_and_remaining_caps'}
                         if lead_time_supply else {})})
     return sorted(rows, key=lambda row: (row['deadline_tick'] if row['deadline_tick'] is not None
@@ -224,7 +236,7 @@ def current_research_supply(planner):
         item, amount = row['item'], row['amount']
         have = math.floor(stock.carried.get(item, 0))
         plan = (planner._transfer('utility:lab', item, min(have, amount)) if have
-                else planner._need(item, amount))
+                else planner._research_need(row))
         if plan and plan.steps[0].action != 'factory_wait':
             return replace(plan, materials={**(plan.materials or {}),
                 'scheduling': {'kind': 'resupply', **row}},
@@ -287,7 +299,8 @@ def future_research_plan(planner, item, amount):
     eligibility = future_research_eligibility(planner.snapshot, planner.catalog)
     if not eligibility['eligible']:
         return None
-    plan = planner._need(item, amount)
+    # The entire next batch, including its ingredients, is lookahead.
+    plan = planner._research_need({'item': item, 'amount': amount, 'immediate_amount': 0})
     if plan and eligibility.get('collection_only'):
         step = plan.steps[0]
         if (len(plan.steps) != 1 or step.action != 'factory_extract'
@@ -309,7 +322,7 @@ def ready_research_work(planner, primary):
             continue
         item, amount = row['item'], row['amount']
         plan = (planner._transfer('utility:lab', item, amount)
-                if snapshot.inventory.get(item, 0) >= amount else planner._need(item, amount))
+                if snapshot.inventory.get(item, 0) >= amount else planner._research_need(row))
         if plan and plan.steps[0].action != 'factory_wait':
             return replace(plan, description=f'Refill before lab starvation: {amount} {item}. ' + plan.description,
                            materials={**(plan.materials or {}), 'scheduling': {'kind': 'resupply', **row}})
