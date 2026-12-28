@@ -47,7 +47,11 @@ jev-factorio --backend mock --controller hierarchical --target bootstrap_mining 
 
 The CLI creates the async provider and controller, runs the async loop, and
 closes the provider on the same event loop. Setup failures use a fallback close
-when the async lifecycle coroutine has not started. The async loop preserves
+when the async lifecycle coroutine has not started. Once shutdown begins, the
+CLI waits for that single close operation even through repeated cancellation.
+An earlier run failure remains the reported exception if closing also fails;
+the close failure is retained as its cause. A close failure is reported when
+the run otherwise succeeds. The async loop preserves
 the step limit, duration deadline, terminal checks, transient request retry
 rules, and owner step gate of the synchronous loop. Its wait between steps is
 cancellable and does not block the caller's event loop. The synchronous

@@ -65,6 +65,15 @@ def validate_record(memory, *, boundary=True):
     _source(row['source_revision'])
 
 
+def _matches_envelope(event):
+    payload = event['payload']
+    tick = event['time']['factorio_tick']
+    return ((event['session_id'] is None or event['session_id'] == payload.get('session_id'))
+            and (tick is None or (type(payload.get('factorio_tick')) is int
+                                  and tick == payload['factorio_tick']))
+            and all(payload.get(key) == value for key, value in event['correlation'].items()))
+
+
 def prepare(checkpoint, research_dir, terminal_path, console_path, *, pins, source_revision,
             owner_sha256, execution_id, owner_run_id, owner_pid, child_pid, lock_fd, lock_path):
     """Propose only the stopped-status reconciliation of an exact sealed fault.
@@ -100,29 +109,79 @@ def prepare(checkpoint, research_dir, terminal_path, console_path, *, pins, sour
                        max_events=100000)
     if not audit['complete'] or audit['outcome'] != 'error':
         raise ValueError("Planner fault requires a sealed failed research run")
+    # A new start bounds the tail but cannot erase identities used earlier in the run.
+    first_decision_event = {}
+    first_capture = {}
     tail = []
     with (Path(research_dir) / 'events.jsonl').open() as stream:
         for line in stream:
             event = json.loads(line)
+            payload = event['payload']
+            trace = payload.get('trace_id')
+            if isinstance(trace, str):
+                for decision in (payload.get('decision_id'), event['correlation'].get('decision_id')):
+                    if isinstance(decision, str):
+                        first_decision_event.setdefault((trace, decision), event['sequence'])
+                capture = payload.get('observation_id')
+                if (event['event_type'] == 'observation' and payload.get('status') == 'ok'
+                        and isinstance(capture, str)):
+                    first_capture.setdefault((trace, capture), event['sequence'])
             if event['event_type'] == 'step_started':
                 tail = []
             tail.append(event)
     allowed = {'step_started', 'controller_state', 'observation', 'observation_validated',
                'checkpoint_written', 'goal_checked', 'candidate_set_created', 'step_failed', 'run_finished'}
-    if (not tail or any(event['event_type'] not in allowed for event in tail)
+    if (not tail or tail[0]['event_type'] != 'step_started'
+            or any(event['event_type'] not in allowed for event in tail)
             or [event['event_type'] for event in tail[-3:]] != [
                 'candidate_set_created', 'step_failed', 'run_finished']
             or tail[-1]['payload'] != {'outcome': 'error', 'error_type': 'ValueError'}):
         raise ValueError("Final planner decision is not a proven pre-selection failure")
+    start = tail[0]['payload']
     failure = tail[-3]['payload']
-    provenance = failure.get('supervisor_provenance', {})
-    if (failure.get('status') != 'error' or failure.get('error', {}).get('category') != 'invalid_data'
+    step_failure = tail[-2]['payload']
+    provenance = failure.get('supervisor_provenance')
+    observations = [(event['sequence'], event['payload']) for event in tail
+                    if event['event_type'] == 'observation']
+    validations = [(event['sequence'], event['payload']) for event in tail
+                   if event['event_type'] == 'observation_validated']
+    if not observations or not validations or observations[-1][0] >= validations[-1][0]:
+        raise ValueError("Planner fault lacks a final validated observation")
+    capture_sequence, observation = observations[-1]
+    validation = validations[-1][1]
+    snapshot = observation.get('snapshot')
+    tick = failure.get('factorio_tick')
+    session = failure.get('session_id')
+    observation_id = failure.get('observation_id')
+    if (type(failure.get('trace_id')) is not str or not failure['trace_id']
+            or type(failure.get('decision_id')) is not str or not failure['decision_id']
+            or type(observation_id) is not str or not observation_id
+            or type(session) is not str or not session
+            or type(tick) is not int or tick < 0
+            or first_decision_event.get((failure['trace_id'], failure['decision_id'])) != tail[0]['sequence']
+            or first_capture.get((failure['trace_id'], observation_id)) != capture_sequence
+            or not isinstance(snapshot, dict) or snapshot.get('session_id') != session
+            or type(snapshot.get('tick')) is not int or snapshot['tick'] != tick
+            or not isinstance(provenance, dict)
             or provenance.get('code_revision') != source_revision
             or provenance.get('execution_id') != execution_id or provenance.get('run_id') != owner_run_id
-            or any(event['payload'].get('action_id') is not None
-                   or event['payload'].get('model_call_id') is not None for event in tail)
-            or not any(event['event_type'] == 'observation_validated'
-                       and event['payload'].get('accepted') is True for event in tail)):
+            or any(not _matches_envelope(event)
+                   or event['payload'].get('trace_id') != failure['trace_id']
+                   or event['payload'].get('decision_id') != failure['decision_id']
+                   or event['payload'].get('supervisor_provenance') != provenance
+                   or event['payload'].get('action_id') is not None
+                   or event['payload'].get('model_call_id') is not None for event in tail[:-1])
+            or start.get('session_id') not in (None, session)
+            or (start.get('factorio_tick') is not None
+                and (type(start['factorio_tick']) is not int or start['factorio_tick'] != tick))
+            or any(row.get('observation_id') != observation_id
+                   or row.get('session_id') != session
+                   or type(row.get('factorio_tick')) is not int or row['factorio_tick'] != tick
+                   for row in (observation, validation, failure, step_failure))
+            or observation.get('status') != 'ok' or validation.get('accepted') is not True
+            or any(row.get('status') != 'error' or not isinstance(row.get('error'), dict)
+                   or row['error'].get('category') != 'invalid_data'
+                   for row in (failure, step_failure))):
         raise ValueError("Planner fault lineage or nonmutation evidence disagrees")
     data = json.loads(raw)
     memory = load_checkpoint_bytes(raw, data['session_id'], data['target'], checkpoint_path=Path(checkpoint))

@@ -969,8 +969,8 @@ def _qualified_direct_parent_demand(plan, row, selected, facts) -> bool:
         and witness.get('parent_utility_annotation_is_not_power_start_evidence') is True)
 
 
-def _qualified_direct_parent_objective(plan, row, parents, facts) -> bool:
-    """Version-four objective binding also checks the retained parent document."""
+def _qualified_direct_parent_objective(plan, row, parents, facts, *, strict=True) -> bool:
+    """Preserve the version-four parent check when replaying saved requests."""
     if not isinstance(row, dict) or not _qualified_direct_parent_demand(plan, row, parents, facts):
         return False
     marker = (plan.materials or {}).get('direct_alternative_to_proposed_outpost')
@@ -982,17 +982,66 @@ def _qualified_direct_parent_objective(plan, row, parents, facts) -> bool:
         return False
     materials = parent.materials or {}
     witness = row['direct_alternative_parent_demand_start_evidence']
-    return (type(marker.get('schema')) is int and marker['schema'] == 2
-            and type(purpose.get('schema')) is int and purpose['schema'] == 1
-            and marker.get('investment_plan_id') == witness['parent_plan_id']
-            and marker.get('observed_tick') == facts['tick']
-            and purpose.get('observed_tick') == facts['tick']
-            and parent.goal == plan.goal
-            and materials.get('local_objective') == row.get('local_target')
-            and all(purpose.get(key) == materials.get(key) for key in (
-                'local_objective', 'work_intent', 'proposed_outpost_request',
-                'utility_power_prerequisite', 'economics'))
-            and marker.get('proposed_outpost_request') == materials.get('proposed_outpost_request'))
+    retained = (
+        type(marker.get('schema')) is int and marker['schema'] == 2
+        and type(purpose.get('schema')) is int and purpose['schema'] == 1
+        and marker.get('investment_plan_id') == witness['parent_plan_id']
+        and marker.get('observed_tick') == facts['tick']
+        and purpose.get('observed_tick') == facts['tick']
+        and parent.goal == plan.goal
+        and materials.get('local_objective') == row.get('local_target')
+        and all(purpose.get(key) == materials.get(key) for key in (
+            'local_objective', 'work_intent', 'proposed_outpost_request',
+            'utility_power_prerequisite', 'economics'))
+        and marker.get('proposed_outpost_request') == materials.get('proposed_outpost_request')
+    )
+    if not retained or not strict:
+        return retained
+    request = materials.get('proposed_outpost_request')
+    inventory = facts.get('inventory')
+    parent_parameters = parent.steps[0].parameters
+    raw = row.get('raw_prerequisite')
+    plan_raw = (plan.materials or {}).get('raw_prerequisite')
+    path = witness.get('current_direct_recipe_path')
+    compiled = marker.get('compiled_gather_target')
+    intent = materials.get('work_intent')
+    return (isinstance(request, dict) and isinstance(inventory, dict)
+            and isinstance(parent_parameters, dict) and isinstance(raw, dict)
+            and isinstance(plan_raw, dict)
+            and type(plan_raw.get('observed_tick')) is int
+            and plan_raw['observed_tick'] == facts['tick']
+            and plan_raw.get('ingredient') == plan.steps[0].item == path[-1]
+            and plan_raw.get('direct_product') == raw.get('direct_product') == path[-2]
+            and isinstance(plan_raw.get('recipe'), str) and bool(plan_raw['recipe'])
+            and plan_raw['recipe'] == raw.get('direct_recipe')
+            and plan_raw.get('planner_item_path') == path
+            and isinstance(compiled, dict) and isinstance(intent, dict)
+            and intent.get('scope') == witness.get('parent_work_intent_scope') == 'immediate'
+            and type(intent.get('observed_tick')) is int and intent['observed_tick'] == facts['tick']
+            and isinstance(witness.get('parent_local_target_item'), str)
+            and bool(witness['parent_local_target_item'])
+            and isinstance(witness.get('gather_resource'), str)
+            and type(request.get('schema')) is int and request['schema'] == 1
+            and type(request.get('observed_tick')) is int and request['observed_tick'] == facts['tick']
+            and request.get('resource') == witness.get('parent_outpost_resource')
+            == witness.get('gather_resource') == marker.get('resource')
+            == parent_parameters.get('resource')
+            and isinstance(request.get('layout'), str) and bool(request['layout'])
+            and request['layout'] == witness.get('parent_outpost_layout') == parent_parameters.get('layout')
+            and type(request.get('requested_amount')) is int
+            and request['requested_amount'] == witness.get('parent_proposed_request_amount')
+            == marker.get('requested_amount')
+            and request.get('planner_item_path') == path == raw.get('planner_item_path')
+            and raw.get('direct_product') == path[-2]
+            and type(inventory.get(witness['parent_local_target_item'], 0)) is int
+            and 0 <= inventory.get(witness['parent_local_target_item'], 0) < witness['parent_local_target_inventory']
+            and type(inventory.get(witness['gather_resource'], 0)) is int
+            and inventory.get(witness['gather_resource'], 0) == witness['gather_inventory_now']
+            and compiled.get('resource') == witness['gather_resource']
+            and compiled.get('quantity') == witness['gather_quantity']
+            and compiled.get('inventory_target') == witness['gather_inventory_target']
+            and compiled.get('ready_work_raw_target') == witness.get('ready_work_raw_target')
+            and compiled.get('basis') == 'speculative_worker_current_raw_target')
 
 
 def _qualified_utility_lab_dependency(plan, row, local, tick) -> bool:
@@ -1672,12 +1721,11 @@ def question_batch(state: dict, plans: list[Plan], max_bytes: int = 32000,
             facts, selected, evidence)
         # Version the projection in saved requests. Unmarked durable decisions
         # must still reconstruct their original questions exactly on restart.
-        bind_retained_targets = (
-            current_contract
-            and type(contract.get('candidate_objective_binding')) is int
-            and contract['candidate_objective_binding'] in (2, 3, 4))
-        bind_direct_parent = (bind_retained_targets
-                              and contract['candidate_objective_binding'] == 4)
+        binding = contract.get('candidate_objective_binding') if isinstance(contract, dict) else None
+        bind_retained_targets = current_contract and type(binding) is int and binding in (2, 3, 4, 5)
+        # A stale version-five request must never fall back to historical demand hints.
+        requires_direct_parent = type(binding) is int and binding == 5
+        bind_direct_parent = bind_retained_targets and binding in (4, 5)
         purpose_plans = list(selected)
         if bind_direct_parent and assessed_purpose_plans is not None:
             # Only the durable two-stage assessment supplies this argument.
@@ -1686,19 +1734,25 @@ def question_batch(state: dict, plans: list[Plan], max_bytes: int = 32000,
                               if p.id not in {candidate.id for candidate in selected}]
         context.pop('local_objective_parent_plans', None)
         candidate_targets = {}
+        direct_parent_targets = set()
         if current_contract and isinstance(source_goal, str):
             for plan in selected:
+                direct_parent = bind_direct_parent and _qualified_direct_parent_objective(
+                    plan, evidence.get(plan.id, {}), purpose_plans, facts,
+                    strict=requires_direct_parent)
                 target_document = candidate_target_objective(
                     plan, evidence.get(plan.id), tick, source_goal,
                     allow_power_promotion=(bind_retained_targets
-                                           and contract['candidate_objective_binding'] in (3, 4)),
+                                           and binding in (3, 4, 5)),
                     respect_power_intent=power_intent_scope,
-                    qualified_direct_parent=(bind_direct_parent
-                        and _qualified_direct_parent_objective(
-                            plan, evidence.get(plan.id, {}), purpose_plans, facts)))
+                    qualified_direct_parent=direct_parent,
+                    require_direct_parent=requires_direct_parent)
                 if target_document is not None:
                     candidate_targets[plan.id] = target_document
-                    if bind_direct_parent:
+                    if direct_parent:
+                        direct_parent_targets.add(plan.id)
+                    # Version four retained witness parents for any projected target.
+                    if direct_parent or (bind_direct_parent and binding == 4):
                         witness = evidence.get(plan.id, {}).get(
                             'direct_alternative_parent_demand_start_evidence')
                         parent_id = witness.get('parent_plan_id') if isinstance(witness, dict) else None
@@ -1715,7 +1769,8 @@ def question_batch(state: dict, plans: list[Plan], max_bytes: int = 32000,
             for target in candidate_targets.values()
         }
         candidate_target_mode = (
-            qualified_shared_parent is None and (had_candidate_targets or bind_retained_targets)
+            qualified_shared_parent is None
+            and (had_candidate_targets or bind_retained_targets or requires_direct_parent)
             and (not candidate_targets or len(candidate_targets) != len(selected)
                  or len(target_identities) != 1))
         if isinstance(local, dict):
@@ -1979,7 +2034,8 @@ def question_batch(state: dict, plans: list[Plan], max_bytes: int = 32000,
                 "local-target completion, outpost payback, electricity, or research "
                 "completion. Later steps need fresh native checks. A contrary "
                 "current fact can make usefulness unsupported or lower benefit."
-                if _qualified_direct_parent_demand(plan, row, purpose_plans, facts) else "")
+                if (plan.id in direct_parent_targets if requires_direct_parent else
+                    _qualified_direct_parent_demand(plan, row, purpose_plans, facts)) else "")
             if direct_parent_hint:
                 questions['candidate']['instructions'] += (
                     f" For {pointer}:" + direct_parent_hint)
