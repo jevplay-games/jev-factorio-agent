@@ -11,6 +11,8 @@ import json
 from pathlib import Path
 import re
 
+from .acceptance_io import load_json
+
 ISSUES = (98, 99, 100, 101, 102, 93, 94, 95, 96, 97)
 MAX_MANIFEST = 128 * 1024
 
@@ -138,11 +140,11 @@ def main(argv=None):
             raw = stream.read(MAX_MANIFEST + 1)
         if len(raw) > MAX_MANIFEST:
             raise ValueError('Manifest exceeds budget')
-        result = assess(json.loads(raw), now=datetime.now(timezone.utc))
+        result = assess(load_json(raw), now=datetime.now(timezone.utc))
         print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False))
         if result['blockers']:
             raise SystemExit(2)
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
         parser.exit(2, 'Cannot preflight an incomplete or invalid acceptance manifest.\n')
 
 
