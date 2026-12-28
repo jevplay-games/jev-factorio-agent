@@ -84,9 +84,12 @@ def _number(value):
 def _position(value):
     if isinstance(value, dict):
         value = [value.get('x'), value.get('y')]
-    if (isinstance(value, (list, tuple)) and len(value) == 2
-            and all(type(v) in {int, float} and math.isfinite(v) for v in value)):
-        return tuple(value)
+    try:
+        if (isinstance(value, (list, tuple)) and len(value) == 2
+                and all(type(v) in {int, float} and math.isfinite(v) for v in value)):
+            return tuple(value)
+    except OverflowError:
+        pass
     return None
 
 
@@ -137,8 +140,13 @@ def measurements(rows: list[dict]) -> dict:
                 if current is None or previous is None:
                     unknown_legs += 1
                 else:
-                    distance += math.dist(previous, current)
-                    known_legs += 1
+                    leg = math.dist(previous, current)
+                    total = distance + leg
+                    if math.isfinite(leg) and math.isfinite(total):
+                        distance = total
+                        known_legs += 1
+                    else:
+                        unknown_legs += 1
             states.append(state)
             previous, previous_tick = current, tick if type(tick) is int else None
     # Baseline receipts are historical, not work done in this capture.
