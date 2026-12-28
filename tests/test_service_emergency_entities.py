@@ -256,10 +256,23 @@ def test_boiler_with_wrong_role_cannot_bypass_fuel_check(kind):
 
 
 @pytest.mark.parametrize('role,name', [
+    (f'input:{2**53}:drill', 'burner-mining-drill'),
+    (f'input:{2**53}:belt:1', 'transport-belt'),
+    (f'output-arm:{2**53}', 'burner-inserter'),
+    (f'output-chest:{2**53}', 'wooden-chest'),
+    (f'stock:{2**53}', 'wooden-chest'),
     ('input:0:drill', 'burner-mining-drill'),
     ('input:0:belt:1', 'transport-belt'),
     ('input:123:belt:0', 'transport-belt'),
     ('input:123:belt:65', 'transport-belt'),
+    *[(f'coal:{consumer}:{part}', name)
+      for consumer in ('coal:bad', 'x' * 49, 'bad\trole', 'café')
+      for part, name in [('chest', 'wooden-chest'), ('drill', 'electric-mining-drill'),
+                         ('send', 'inserter'), ('receive', 'inserter'), ('belt:1', 'transport-belt')]],
+    *[(f'solid:{route}:{part}', name)
+      for route in ('1:1:coal:fuel', '1:2:iron-plate:fuel', f'{2**53}:2:coal:fuel',
+                    f'1:{2**53}:coal:fuel', '1:2:café:input', '1:2:' + 'x' * 65 + ':input')
+      for part, name in [('send', 'inserter'), ('receive', 'inserter'), ('belt:1', 'transport-belt')]],
     ('solid:0:2:coal:fuel:send', 'inserter'),
     ('solid:1:0:coal:fuel:belt:1', 'transport-belt'),
     ('solid:1:2:coal:fuel:belt:0', 'transport-belt'),
@@ -289,7 +302,7 @@ def test_registered_pole_and_route_allow_grouping(kind, name):
     })
     assert ServiceBudget(planner, first.steps[0], cell).admit(optional)
     assert len(service_visit(planner, first).steps) > 1
-    for unit in (None, 0, True, '1234'):
+    for unit in (None, 0, True, '1234', 2**53):
         pole['unit_number'] = unit
         assert service_visit(planner, first) == first
     pole['unit_number'] = 1234
@@ -297,7 +310,11 @@ def test_registered_pole_and_route_allow_grouping(kind, name):
     assert service_visit(planner, first) == first
 
 
-@pytest.mark.parametrize('role', ['input:123:belt:64', 'solid:1:2:coal:fuel:belt:24', 'coal:recipe:iron-plate:belt:24'])
+@pytest.mark.parametrize('role', [
+    'input:123:belt:64', 'solid:1:2:coal:fuel:belt:24', 'coal:recipe:iron-plate:belt:24',
+    'coal:' + 'x' * 48 + ':belt:24',
+    f'solid:1:{2**53 - 1}:' + 'x' * 64 + ':input:belt:24',
+])
 def test_route_belt_upper_bound_allows_grouping(role):
     state, planner, first, optional, cell = fixture('lab')
     state.factory['entities'][role] = machine('transport-belt')

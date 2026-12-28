@@ -5,7 +5,7 @@ import math
 import re
 from collections import Counter
 
-from .. import input_routes, mining_outposts, solid_routes
+from .. import coal_supply, input_routes, mining_outposts, solid_routes
 from .scheduling import SERVICE_TICKS, TRAVEL_TICKS_PER_TILE, research_schedule
 
 MAX_EXTRA_TICKS = 900
@@ -19,7 +19,20 @@ OUTPOST_SUPPORT = {
 }
 
 
-def native_support(role, name):
+def _valid_unit(unit: str) -> bool:
+    # Bound the decimal string before converting untrusted snapshot data.
+    return (re.fullmatch(r'[1-9][0-9]{0,15}', unit) is not None
+            and solid_routes.integer(int(unit), 1))
+
+
+def _belt_support(part: str, name: str, limit: int) -> bool | None:
+    match = re.fullmatch(r'belt:([1-9][0-9]?)', part)
+    if match and name == 'transport-belt' and int(match[1]) <= limit:
+        return False
+    return None
+
+
+def native_support(role: str, name: str) -> bool | None:
     """Return known native support fuel behavior, or None if not recognized."""
     fixed = {'utility:water': ('offshore-pump', False),
              'utility:engine': ('steam-engine', False),
@@ -34,30 +47,53 @@ def native_support(role, name):
     if role in fixed:
         expected, fuel = fixed[role]
         return fuel if name == expected else None
-    if re.fullmatch(r'stock:[1-9][0-9]*', role):
-        return False if name in {'wooden-chest', 'iron-chest', 'steel-chest'} else None
-    # The native route writers use positive unit numbers and bounded belt indices.
-    for pattern, limit in (
-            (r'input:[1-9][0-9]*:belt:([1-9][0-9]*)', input_routes.MAX_BELTS),
-            (r'coal:.+:belt:([1-9][0-9]*)', solid_routes.MAX_BELTS),
-            (r'solid:[1-9][0-9]*:[1-9][0-9]*:[^:\s]+:(?:input|fuel):belt:([1-9][0-9]*)', solid_routes.MAX_BELTS)):
-        match = re.fullmatch(pattern, role)
-        if match:
-            index = match.group(1)
-            return False if name == 'transport-belt' and len(index) <= 2 and int(index) <= limit else None
-    patterns = ((r'buffer:[^:\s]+:[^:\s]+', 'storage-tank', False),
-                (r'output-chest:[1-9][0-9]*', 'wooden-chest', False),
-                (r'output-arm:[1-9][0-9]*', 'burner-inserter', True),
-                (r'input:[1-9][0-9]*:inserter', 'burner-inserter', True),
-                (r'input:[1-9][0-9]*:drill', 'burner-mining-drill', True),
-                (r'coal:.+:chest', 'wooden-chest', False),
-                (r'coal:.+:drill', 'electric-mining-drill', False),
-                (r'coal:.+:(?:send|receive)', 'inserter', False),
-                (r'solid:[1-9][0-9]*:[1-9][0-9]*:[^:\s]+:(?:input|fuel):(?:send|receive)', 'inserter', False))
-    for pattern, expected, fuel in patterns:
-        if re.fullmatch(pattern, role):
-            return fuel if name == expected else None
-    return None
+    if re.fullmatch(r'buffer:[^:\s]+:[^:\s]+', role):
+        return False if name == 'storage-tank' else None
+
+    kind, _, identity = role.partition(':')
+    if kind == 'coal':
+        # Consumers can themselves contain colons, so identify the part from the end.
+        match = re.fullmatch(r'(.{1,48}):(chest|drill|send|receive|belt:[0-9]{1,2})', identity)
+        if not match:
+            return None
+        consumer, part = match.groups()
+        if not solid_routes.text(consumer, 48) or consumer.startswith('coal:'):
+            return None
+        if part in coal_supply.PARTS:
+            return False if name == coal_supply.PARTS[part] else None
+    elif kind == 'solid':
+        fields = identity.split(':', 4)
+        if len(fields) != 5:
+            return None
+        source, target, item, destination, part = fields
+        if (not _valid_unit(source) or not _valid_unit(target) or source == target
+                or not solid_routes.text(item, 64) or any(c.isspace() for c in item)
+                or destination not in {'input', 'fuel'}
+                or (destination == 'fuel' and item != 'coal')):
+            return None
+    elif kind == 'input':
+        unit, _, part = identity.partition(':')
+        if not _valid_unit(unit):
+            return None
+        if part == 'inserter':
+            return True if name == 'burner-inserter' else None
+        if part == 'drill':
+            return True if name == 'burner-mining-drill' else None
+        return _belt_support(part, name, input_routes.MAX_BELTS)
+    else:
+        if not _valid_unit(identity):
+            return None
+        if kind == 'stock' and name in {'wooden-chest', 'iron-chest', 'steel-chest'}:
+            return False
+        if kind == 'output-chest' and name == 'wooden-chest':
+            return False
+        if kind == 'output-arm' and name == 'burner-inserter':
+            return True
+        return None
+
+    if part in {'send', 'receive'}:
+        return False if name == 'inserter' else None
+    return _belt_support(part, name, solid_routes.MAX_BELTS)
 
 
 def finite_number(value):
@@ -163,7 +199,7 @@ class ServiceBudget:
                 # have arbitrary registered roles, but must have a native identity.
                 if (support is None and name in {'small-electric-pole', 'medium-electric-pole',
                                                  'big-electric-pole', 'substation'}
-                        and type(machine.get('unit_number')) is int and machine['unit_number'] > 0):
+                        and solid_routes.integer(machine.get('unit_number'), 1)):
                     support = False
                 if support is None:
                     prototype = planner.catalog.machines.get(name)
