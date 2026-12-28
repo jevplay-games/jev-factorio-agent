@@ -73,10 +73,10 @@ class ReplenishmentHistory:
         if start is None:
             return
         ticks, seconds = snapshot.tick - start[0], self.clock() - start[1]
-        if ticks <= 0 or not math.isfinite(seconds) or seconds <= 0:
+        if not 0 < ticks <= 216000 or not math.isfinite(seconds) or seconds <= 0:
             return
         rows = self.samples.setdefault(item, deque(maxlen=16))
-        rows.append({"lead_ticks": min(216000, ticks), "wall_seconds": seconds,
+        rows.append({"lead_ticks": ticks, "wall_seconds": seconds,
                      "observed_tick": snapshot.tick, "delivered": amount})
 
     def evidence(self, tick):
