@@ -105,6 +105,8 @@ def remaining_products(snapshot, catalog):
                   for row in ingredients}
         bill = catalog.material_demands(demand, SupplyLedger.capture(snapshot, catalog).forecast_stock(),
                                         snapshot.researched or [])
+        if names.intersection(bill.shortages):
+            return {}
         products = {}
         for name, batches in bill.batches.items():
             for product in catalog.recipes[name]['products']:
@@ -216,8 +218,13 @@ class EconomicProduction:
         return self._economic_products
 
     def _workload(self, item, immediate=0):
-        return min(MAX_PRODUCT_HORIZON, max(immediate, self._remaining_products().get(item, 0),
-                                           getattr(self, 'demands', {}).get(item, 0)))
+        # Both horizon demands and speculative ingredient targets can include
+        # unvalidated science. Only the current task and validated forecast count.
+        if self.speculative:
+            immediate = 0
+        elif self.focus and self.focus[0] == item:
+            immediate = max(immediate, math.ceil(self.focus[1] - self.snapshot.inventory.get(item, 0)))
+        return min(MAX_PRODUCT_HORIZON, max(immediate, self._remaining_products().get(item, 0)))
 
     def _investment_machine(self, recipe):
         candidates = []

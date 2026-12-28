@@ -5,6 +5,7 @@ import pytest
 
 from jev_factorio.planning.capacity_evidence import capacity_evidence, expansion_ready
 from jev_factorio.planning.economics import remaining_products
+from jev_factorio.planning.ready_work import ReadyWorkPlanner
 from test_capacity_evidence import ROLE, fixture, warm
 from test_economic_production import economic_catalog, economic_state
 from test_factory import recipe
@@ -13,6 +14,8 @@ from test_factory import recipe
 def invalid_case(data, state, case):
     tech = data.technologies['study']
     if case == 'missing_progress': state.factory.pop('research_progress')
+    elif case == 'unresolved_pack':
+        tech['ingredients'].append({'name': 'unknown-science-pack', 'amount': 1})
     elif case == 'completed': state.factory['research_progress'] = 1
     elif case == 'researched': state.researched.append('study')
     elif case == 'catalog_researched': tech['researched'] = True
@@ -46,7 +49,7 @@ def invalid_case(data, state, case):
     elif case == 'lab_bad_mapping': state.factory['entities']['utility:lab']['input'] = None
 
 
-INVALID = ['missing_progress', 'completed', 'researched', 'catalog_researched', 'ninth', 'too_many',
+INVALID = ['missing_progress', 'unresolved_pack', 'completed', 'researched', 'catalog_researched', 'ninth', 'too_many',
            'duplicate', 'empty', 'fluid', 'bad_row', 'count_zero', 'count_fraction',
            'count_bool', 'count_huge', 'amount_zero', 'amount_fraction', 'amount_bool',
            'amount_huge', 'range', 'probability', 'independent_probability', 'shared_probability',
@@ -108,3 +111,35 @@ def test_unsupported_arithmetic_in_expansion_is_optional(monkeypatch):
     monkeypatch.setattr(type(data), 'material_demands', fail)
     assert remaining_products(state, data) == {}
     assert not expansion_ready(state, data, ROLE)
+
+
+@pytest.mark.parametrize('case', ['missing_progress', 'unresolved_pack'])
+def test_invalid_lookahead_cannot_turn_handcraft_into_placement(case):
+    data, state = economic_catalog(), economic_state()
+    invalid_case(data, state, case)
+    planner = ReadyWorkPlanner(data, state, 'rocket_launch')
+    plan = planner._need('automation-science-pack', 20)
+    assert plan.steps[0].action == 'factory_craft'
+    assert plan.steps[0].parameters['recipe'] == 'automation-science-pack'
+
+
+def test_immediate_work_still_justifies_placement_without_progress():
+    data, state = economic_catalog(), economic_state()
+    invalid_case(data, state, 'missing_progress')
+    planner = ReadyWorkPlanner(data, state, 'rocket_launch')
+    plan = planner._need('automation-science-pack', 50)
+    assert plan.steps[0].action == 'factory_place'
+    assert plan.materials['economics']['workload'] == 50
+
+
+def test_speculative_ingredient_target_cannot_authorize_investment():
+    data, state = economic_catalog(), economic_state()
+    invalid_case(data, state, 'missing_progress')
+    data.recipes['automation-science-pack'] = recipe('automation-science-pack', {'iron-gear-wheel': 1})
+    data.recipes['iron-gear-wheel']['energy'] = 5
+    state.inventory['iron-plate'] = 80
+    planner = ReadyWorkPlanner(data, state, 'rocket_launch')
+    planner._set_focus('automation-science-pack', 20)
+    worker = planner._candidate_worker()
+    plan = worker._need('iron-gear-wheel', planner.targets['iron-gear-wheel'])
+    assert plan.steps[0].action == 'factory_craft'
