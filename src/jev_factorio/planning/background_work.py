@@ -76,9 +76,10 @@ def independent_candidates(goal, snapshot, catalog, job: CraftJob | None = None,
     probes = 0
     if goal == "rocket_launch":
         schedule = research_schedule(snapshot, catalog, early=job is not None)
-        due_rows = {row["item"]: row for row in schedule if row["due"]}
-        demands = [(row["item"], row["amount"]) for row in schedule if row["due"]]
-        for item, amount in demands:
+        for row in schedule:
+            if not row["due"]:
+                continue
+            item, amount = row["item"], row["amount"]
             if job and item in job.outputs:
                 continue
             try:
@@ -86,13 +87,12 @@ def independent_candidates(goal, snapshot, catalog, job: CraftJob | None = None,
                 if snapshot.inventory.get(item, 0) >= amount:
                     plan = worker._transfer("utility:lab", item, amount)
                 else:
-                    plan = worker._need(item, amount)
+                    plan = worker._research_need(row)
                 if plan:
                     step = plan.steps[0]
                     parameters = step.parameters or {}
-                    row = due_rows.get(item)
                     materials = dict(plan.materials or {})
-                    if (row is not None and step.action == "factory_insert"
+                    if (step.action == "factory_insert"
                             and step.effect == "transfer"
                             and parameters.get("role") == "utility:lab"
                             and parameters.get("item") == item

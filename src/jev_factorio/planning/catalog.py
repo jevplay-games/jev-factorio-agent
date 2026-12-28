@@ -110,7 +110,7 @@ class Catalog:
         return self.material_demands({item: amount}, inventory, researched)
 
     def material_demands(self, demand: dict[str, int], inventory: dict,
-                         researched: list[str]) -> MaterialPlan:
+                         researched: list[str], *, max_quantity: int | None = None) -> MaterialPlan:
         """Expand several tasks against one shared stock ledger."""
         recipes, selected = [], {}
         by_product, unlocked_by = self._decision_indexes()
@@ -139,4 +139,5 @@ class Catalog:
                         selections[item] = None
                 if selections[item] is not None:
                     selected[item] = selections[item]
-        return requirements(demand, inventory, recipes, selected=selected)
+        return requirements(demand, inventory, recipes, selected=selected,
+                            max_quantity=max_quantity)
