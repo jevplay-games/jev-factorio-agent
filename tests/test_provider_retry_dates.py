@@ -158,3 +158,50 @@ def test_slow_failure_with_timezone_free_date_uses_receipt_time(tmp_path, asynch
     with pytest.raises(ProviderBlocked):
         invoke(circuit, asynchronous)
     assert circuit.state["next_probe_at"] == 1250
+
+
+@pytest.mark.parametrize("status", [429, 529])
+@pytest.mark.parametrize("header,delay", [(None, 5), ("invalid", 5), ("2", 5), ("12", 12)])
+def test_slow_leased_failure_blocks_fresh_requests_until_live_deadline(tmp_path, status, header, delay):
+    async def run():
+        clock = Clock()
+        calls = []
+
+        def handler(request):
+            calls.append(request)
+            if len(calls) == 1:
+                clock.now = 1100
+            headers = {} if header is None else {"Retry-After": header}
+            return httpx.Response(status, headers=headers, request=request)
+
+        client = AsyncJevClient(api_key="offline", transport=httpx.MockTransport(handler))
+        path = tmp_path / "health.json"
+        wal = ProviderDecisionWAL.initialize(tmp_path / "wal.json")
+        circuit = ProviderCircuit(client, path, clock=clock)
+
+        async def request(label):
+            identity = _identity(label)
+            lease = circuit.prepare_decision_lease(wal, STATE, QUESTIONS, identity=identity)
+            return await circuit.evaluate_async(STATE, QUESTIONS, identity=identity, decision_lease=lease)
+
+        try:
+            with pytest.raises(ProviderBlocked) as first:
+                await request("first")
+            assert first.value.called
+            assert circuit.state["next_probe_at"] == 1100 + delay
+            for now in (1100, 1100 + delay - 0.01):
+                clock.now = now
+                circuit = ProviderCircuit(client, path, clock=clock)
+                with pytest.raises(ProviderBlocked) as blocked:
+                    await request("fresh")
+                assert not blocked.value.called
+                assert len(calls) == 1
+            clock.now = 1100 + delay
+            with pytest.raises(ProviderBlocked) as probe:
+                await request("probe")
+            assert probe.value.called
+            assert len(calls) == 2
+        finally:
+            await client.aclose()
+
+    asyncio.run(run())

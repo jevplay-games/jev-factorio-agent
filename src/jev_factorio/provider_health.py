@@ -939,7 +939,7 @@ class ProviderCircuit:
         self.state = before
         self._save_decision_state(expected)
 
-    def _decision_failure_state(self, lease, record, flight):
+    def _decision_failure_state(self, lease, record, flight, *, failure_at=None):
         """Finish one already-durable provider error exactly once."""
         from .provider_decision_wal import MAY_HAVE_BEEN_SENT, NOT_SENT
 
@@ -988,9 +988,9 @@ class ProviderCircuit:
             budget_limit = min(self.state.get("budget_limit") or self._limit(budget_category),
                                self._limit(kind))
             self.state.update(budget_category=budget_category, budget_limit=budget_limit)
-        # The reservation carries the original start clock even when no usable
-        # Retry-After value was saved. Recovery must not restart the backoff.
-        next_probe = flight["started_at"] + self._delay(budget_category, attempts)
+        # Recovery uses the durable start; live failures wait from failure time.
+        backoff_start = flight["started_at"] if failure_at is None else failure_at
+        next_probe = backoff_start + self._delay(budget_category, attempts)
         cooldown = record.cooldown
         if cooldown is not None:
             next_probe = max(next_probe,
@@ -1168,6 +1168,7 @@ class ProviderCircuit:
             if record.state != "response_received":
                 raise SafetyStateError("Provider returned without a durable WAL response")
         except BaseException as error:
+            failure_at = self.clock()
             record = lease.inspect_optional()
             current_flight = self.state.get("in_flight")
             if (record is not None and record.state == "failed"
@@ -1177,7 +1178,7 @@ class ProviderCircuit:
             if (record is not None and record.state == "failed"
                     and record.phase == RESPONSE_RECEIVED
                     and record.error_category is not None):
-                self._decision_failure_state(lease, record, current_flight)
+                self._decision_failure_state(lease, record, current_flight, failure_at=failure_at)
                 raise ProviderBlocked(
                     self.state, called=True, identity=identity,
                     delivery_phase=RESPONSE_RECEIVED,
@@ -1189,7 +1190,7 @@ class ProviderCircuit:
                 if record is not None and record.state == "ambiguous":
                     if kind == "unknown_outcome":
                         raise
-                    self._decision_failure_state(lease, record, current_flight)
+                    self._decision_failure_state(lease, record, current_flight, failure_at=failure_at)
                     raise ProviderBlocked(
                         self.state, called=True, identity=identity,
                         delivery_phase=getattr(error, "delivery_phase", MAY_HAVE_BEEN_SENT),
