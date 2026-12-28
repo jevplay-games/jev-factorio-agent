@@ -5,7 +5,7 @@ import math
 import re
 from collections import Counter
 
-from .. import mining_outposts
+from .. import input_routes, mining_outposts, solid_routes
 from .scheduling import SERVICE_TICKS, TRAVEL_TICKS_PER_TILE, research_schedule
 
 MAX_EXTRA_TICKS = 900
@@ -34,20 +34,26 @@ def native_support(role, name):
     if role in fixed:
         expected, fuel = fixed[role]
         return fuel if name == expected else None
-    if re.fullmatch(r'stock:[0-9]+', role):
+    if re.fullmatch(r'stock:[1-9][0-9]*', role):
         return False if name in {'wooden-chest', 'iron-chest', 'steel-chest'} else None
+    # The native route writers use positive unit numbers and bounded belt indices.
+    for pattern, limit in (
+            (r'input:[1-9][0-9]*:belt:([1-9][0-9]*)', input_routes.MAX_BELTS),
+            (r'coal:.+:belt:([1-9][0-9]*)', solid_routes.MAX_BELTS),
+            (r'solid:[1-9][0-9]*:[1-9][0-9]*:[^:\s]+:(?:input|fuel):belt:([1-9][0-9]*)', solid_routes.MAX_BELTS)):
+        match = re.fullmatch(pattern, role)
+        if match:
+            index = match.group(1)
+            return False if name == 'transport-belt' and len(index) <= 2 and int(index) <= limit else None
     patterns = ((r'buffer:[^:\s]+:[^:\s]+', 'storage-tank', False),
-                (r'output-chest:[0-9]+', 'wooden-chest', False),
-                (r'output-arm:[0-9]+', 'burner-inserter', True),
-                (r'input:[0-9]+:inserter', 'burner-inserter', True),
-                (r'input:[0-9]+:drill', 'burner-mining-drill', True),
-                (r'input:[0-9]+:belt:[0-9]+', 'transport-belt', False),
+                (r'output-chest:[1-9][0-9]*', 'wooden-chest', False),
+                (r'output-arm:[1-9][0-9]*', 'burner-inserter', True),
+                (r'input:[1-9][0-9]*:inserter', 'burner-inserter', True),
+                (r'input:[1-9][0-9]*:drill', 'burner-mining-drill', True),
                 (r'coal:.+:chest', 'wooden-chest', False),
                 (r'coal:.+:drill', 'electric-mining-drill', False),
                 (r'coal:.+:(?:send|receive)', 'inserter', False),
-                (r'coal:.+:belt:[0-9]+', 'transport-belt', False),
-                (r'solid:[0-9]+:[0-9]+:[^:]+:(?:input|fuel):(?:send|receive)', 'inserter', False),
-                (r'solid:[0-9]+:[0-9]+:[^:]+:(?:input|fuel):belt:[0-9]+', 'transport-belt', False))
+                (r'solid:[1-9][0-9]*:[1-9][0-9]*:[^:\s]+:(?:input|fuel):(?:send|receive)', 'inserter', False))
     for pattern, expected, fuel in patterns:
         if re.fullmatch(pattern, role):
             return fuel if name == expected else None
@@ -139,6 +145,9 @@ class ServiceBudget:
                     self.other_emergency = True
                     break
                 name = machine['name']
+                if name == 'boiler' and role != 'utility:boiler':
+                    self.other_emergency = True
+                    break
                 support = native_support(role, name)
                 # Reserved support roles must match their native prototype even
                 # if a different name happens to exist in the machine catalog.
@@ -150,6 +159,12 @@ class ServiceBudget:
                 if support is None and reserved:
                     self.other_emergency = True
                     break
+                # Snapshot entities are the native ownership registry. Poles can
+                # have arbitrary registered roles, but must have a native identity.
+                if (support is None and name in {'small-electric-pole', 'medium-electric-pole',
+                                                 'big-electric-pole', 'substation'}
+                        and type(machine.get('unit_number')) is int and machine['unit_number'] > 0):
+                    support = False
                 if support is None:
                     prototype = planner.catalog.machines.get(name)
                     if not isinstance(prototype, dict) or type(prototype.get('burner')) is not bool:

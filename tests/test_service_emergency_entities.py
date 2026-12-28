@@ -244,3 +244,61 @@ def test_invalid_native_role_cannot_fall_back_to_catalog(role):
     state, planner, first, _, _ = fixture('lab')
     state.factory['entities'][role] = machine('stone-furnace', crafting=False)
     assert service_visit(planner, first) == first
+
+
+@pytest.mark.parametrize('kind', ['lab', 'output'])
+def test_boiler_with_wrong_role_cannot_bypass_fuel_check(kind):
+    state, planner, first, optional, cell = fixture(kind)
+    planner.catalog.machines['boiler'] = {'burner': True}
+    state.factory['entities']['other:boiler'] = machine('boiler', crafting=False, fuel={})
+    assert not ServiceBudget(planner, first.steps[0], cell).admit(optional)
+    assert service_visit(planner, first) == first
+
+
+@pytest.mark.parametrize('role,name', [
+    ('input:0:drill', 'burner-mining-drill'),
+    ('input:0:belt:1', 'transport-belt'),
+    ('input:123:belt:0', 'transport-belt'),
+    ('input:123:belt:65', 'transport-belt'),
+    ('solid:0:2:coal:fuel:send', 'inserter'),
+    ('solid:1:0:coal:fuel:belt:1', 'transport-belt'),
+    ('solid:1:2:coal:fuel:belt:0', 'transport-belt'),
+    ('solid:1:2:coal:fuel:belt:25', 'transport-belt'),
+    ('coal:recipe:iron-plate:belt:0', 'transport-belt'),
+    ('coal:recipe:iron-plate:belt:25', 'transport-belt'),
+    ('output-chest:0', 'wooden-chest'),
+    ('stock:0', 'wooden-chest'),
+])
+def test_invalid_route_component_identity_blocks_grouping(role, name):
+    state, planner, first, optional, cell = fixture('lab')
+    state.factory['entities'][role] = machine(name, fuel={'coal': 2})
+    assert not ServiceBudget(planner, first.steps[0], cell).admit(optional)
+    assert service_visit(planner, first) == first
+
+
+@pytest.mark.parametrize('kind', ['lab', 'output'])
+@pytest.mark.parametrize('name', ['small-electric-pole', 'medium-electric-pole', 'big-electric-pole', 'substation'])
+def test_registered_pole_and_route_allow_grouping(kind, name):
+    state, planner, first, optional, cell = fixture(kind)
+    pole = machine(name, unit_number=1234)
+    state.factory['entities'].update({
+        'power:route': pole,
+        'solid:1:2:coal:fuel:send': machine('inserter'),
+        'solid:1:2:coal:fuel:belt:24': machine('transport-belt'),
+        'coal:recipe:iron-plate:drill': machine('electric-mining-drill'),
+    })
+    assert ServiceBudget(planner, first.steps[0], cell).admit(optional)
+    assert len(service_visit(planner, first).steps) > 1
+    for unit in (None, 0, True, '1234'):
+        pole['unit_number'] = unit
+        assert service_visit(planner, first) == first
+    pole['unit_number'] = 1234
+    pole['name'] = 'unknown-electric-pole'
+    assert service_visit(planner, first) == first
+
+
+@pytest.mark.parametrize('role', ['input:123:belt:64', 'solid:1:2:coal:fuel:belt:24', 'coal:recipe:iron-plate:belt:24'])
+def test_route_belt_upper_bound_allows_grouping(role):
+    state, planner, first, optional, cell = fixture('lab')
+    state.factory['entities'][role] = machine('transport-belt')
+    assert ServiceBudget(planner, first.steps[0], cell).admit(optional)
