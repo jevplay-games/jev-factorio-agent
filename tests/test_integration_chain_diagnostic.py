@@ -393,7 +393,7 @@ def test_analyzer_keeps_intermediate_route_unqualified_with_sequence():
                     chain['science_pack'], True, 2, 15400),
             }
             for step, (receipt_id, role, unit, item, extracting, qty, tick) in additions.items():
-                if index >= step:
+                if index > step or index == step and label == 'after_state':
                     state['factory']['receipts'][receipt_id] = {
                         'role': role, 'unit_number': unit, 'item': item,
                         'extracting': extracting, 'quantity': qty, 'tick': tick}
