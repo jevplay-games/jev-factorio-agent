@@ -66,6 +66,19 @@ def scope(memory, *, include_background_step: bool = True,
     return result
 
 
+def _same_scope_value(left, right) -> bool:
+    """Compare decoded scope values without Python's bool/int/float coercion."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(
+            _same_scope_value(left[key], right[key]) for key in left)
+    if isinstance(left, list):
+        return len(left) == len(right) and all(
+            _same_scope_value(a, b) for a, b in zip(left, right))
+    return left == right
+
+
 def _scope_matches_checkpoint(saved_scope: dict, memory, raw: bytes) -> bool:
     """Accept exact historical scope shapes without making them blind to a step.
 
@@ -74,7 +87,7 @@ def _scope_matches_checkpoint(saved_scope: dict, memory, raw: bytes) -> bool:
     scope. Accept those exact preimages only while the step is absent; an old
     authorization can never authorize a non-null step it did not bind.
     """
-    if saved_scope == scope(memory):
+    if _same_scope_value(saved_scope, scope(memory)):
         return True
     if (set(saved_scope) != _SCOPE_KEYS
             or getattr(memory, "background_step", None) is not None):
@@ -84,9 +97,9 @@ def _scope_matches_checkpoint(saved_scope: dict, memory, raw: bytes) -> bool:
     except (UnicodeDecodeError, json.JSONDecodeError):
         return False
     if "background_step" not in data:
-        return saved_scope == scope(memory, include_background_step=False,
-                                    include_step_in_state=False)
-    return saved_scope == scope(memory, include_background_step=False)
+        return _same_scope_value(saved_scope, scope(memory, include_background_step=False,
+                                                    include_step_in_state=False))
+    return _same_scope_value(saved_scope, scope(memory, include_background_step=False))
 
 
 def validate_lineage(memory) -> list[dict]:

@@ -14,7 +14,10 @@ frontier. This reconstructs the removed redundant *work* with equal current
 scheduling semantics. It is not an unmodified historical source revision, which
 had different fuel-first scheduling and cannot serve as an equal-frontier
 comparison. The benchmark fails if any paired final candidate, order, plan
-body, or blocker differs.
+body, or blocker differs. Every measured pair must also match the first
+measured pair, including the blocker. The first action must deliver logistic
+science packs to the lab in the ready-science fixture or craft logistic science
+packs in the crafting fixture. These checks run outside the timed regions.
 
 Each pair alternates arm order, after one unmeasured warm-up per arm. The JSON
 records process CPU and wall-clock nanoseconds, planner constructor and material

@@ -236,6 +236,14 @@ def _write_json(path: Path, value: Any) -> None:
                                allow_nan=False).encode("utf-8") + b"\n")
 
 
+def _artifact_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(64 * 1024):
+            digest.update(chunk)
+    return "sha256:" + digest.hexdigest()
+
+
 def write_report(evaluations: list[RunEvaluation], output_dir: Path, *, parquet: bool = False,
                  pair: tuple[str, str] | None = None, allow_mixed_treatments: bool = False) -> dict:
     """Publish a complete new report directory; never overwrite inputs or a report."""
@@ -283,7 +291,7 @@ def write_report(evaluations: list[RunEvaluation], output_dir: Path, *, parquet:
                 pq.write_table(pa.Table.from_pylist(rows, schema=schema),
                                temporary / "tables" / f"{name}.parquet", compression="zstd")
         (temporary / "views.sql").write_text("\n".join(statements) + "\n", encoding="utf-8")
-        artifacts = {p.relative_to(temporary).as_posix(): "sha256:" + hashlib.sha256(p.read_bytes()).hexdigest()
+        artifacts = {p.relative_to(temporary).as_posix(): _artifact_sha256(p)
                      for p in sorted(temporary.rglob("*")) if p.is_file()}
         _write_json(temporary / "artifacts.json", {"schema": "jev-factorio.artifacts.v1", "sha256": artifacts})
         if output_dir.exists():
