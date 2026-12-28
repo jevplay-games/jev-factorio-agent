@@ -918,6 +918,50 @@ def test_outpost_matches_retained_world(tmp_path, peer, field):
     check_retained_owners(tmp_path, value, allowed=field is None)
 
 
+@pytest.mark.parametrize('shift', [0, 1, 20])
+@pytest.mark.parametrize('with_connector', [False, True])
+def test_distinct_paid_outposts_do_not_overlap(tmp_path, shift, with_connector):
+    from test_cross_family_paid_identity import _outpost_memory
+
+    value = asdict(_outpost_memory())
+    second = deepcopy(value['outpost_commitments']['iron-ore'])
+    for step in second['steps']:
+        step['position']['x'] += shift
+    for part in second['parts'].values():
+        part['role'] = part['role'].replace('iron-ore', 'copper-ore')
+        part['unit_number'] += 10
+        part['receipt'] += ':copper'
+    value['outpost_commitments']['copper-ore'] = second
+    if with_connector:
+        owner = connector_owner()
+        owner['session_id'] = value['session_id']
+        route = next(iter(owner['routes'].values()))
+        route['session_id'] = value['session_id']
+        route['cells'][0]['position'] = {'x': 999.5, 'y': 999.5}
+        value['connector_ownership'] = owner
+    check_retained_owners(tmp_path, value, allowed=shift == 20)
+
+
+@pytest.mark.parametrize('aligned', [False, True])
+def test_solid_endpoint_matches_paid_outpost_position(tmp_path, aligned):
+    from test_cross_family_paid_identity import _outpost_memory, _solid_memory
+
+    value = asdict(_outpost_memory())
+    outpost = value['outpost_commitments']['iron-ore']
+    solid = asdict(_solid_memory())
+    value.update({key: row for key, row in solid.items() if key.startswith('solid_')})
+    source = next(iter(value['solid_commitments'].values()))['source']
+    chest = outpost['parts']['chest']
+    chest['unit_number'] = source['unit_number']
+    source.update(role=chest['role'], name='wooden-chest', inventory='chest', recipe='')
+    value['solid_intents'][0]['source'] = chest['role']
+    if aligned:
+        for step in outpost['steps']:
+            step['position']['x'] -= 149
+            step['position']['y'] += 2
+    check_retained_owners(tmp_path, value, allowed=aligned)
+
+
 @pytest.mark.parametrize('actor', [11, 12, 100, 13])
 def test_character_unit_is_distinct_from_endpoints_and_cells(tmp_path, actor):
     owner = connector_owner()

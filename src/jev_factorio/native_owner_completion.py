@@ -27,12 +27,17 @@ def _check_route_identities(memory: CampaignMemory) -> None:
     units: dict[str, int] = {}
     roles: dict[int, str] = {}
     names: dict[int, str] = {}
+    positions: dict[int, tuple[float, float]] = {}
 
-    def bind(role: str, unit: int, name: str | None = None) -> None:
+    def bind(role: str, unit: int, name: str | None = None, position: dict | None = None) -> None:
         if units.setdefault(role, unit) != unit or roles.setdefault(unit, role) != role:
             raise CompletionRefused("Retained routes disagree on an entity's role or unit")
         if name is not None and names.setdefault(unit, name) != name:
             raise CompletionRefused("Retained routes disagree on an entity's type")
+        if position is not None:
+            point = (position['x'], position['y'])
+            if positions.setdefault(unit, point) != point:
+                raise CompletionRefused("Retained routes disagree on an entity's position")
 
     def bind_parts(parts: dict, part_names: dict[str, str]) -> None:
         for key, part in parts.items():
@@ -51,17 +56,34 @@ def _check_route_identities(memory: CampaignMemory) -> None:
         bind_parts(receipt['input'], input_routes.PARTS)
         bind_parts(receipt['output'], output_buffers.PARTS)
 
+    occupied = {}
+    epoch = getattr(memory, 'solid_epoch', {})
     for field in ('coal_commitments', 'outpost_commitments', 'solid_commitments'):
         for saved in getattr(memory, field, {}).values():
-            bind_parts(saved['parts'], {step['part']: step['name'] for step in saved['steps']})
+            surface = (saved['surface_index'] if field == 'outpost_commitments'
+                       else epoch['surface_index'])
+            for step in saved['steps']:
+                if step['part'] not in saved['parts']:
+                    continue
+                part = saved['parts'][step['part']]
+                unit = part['unit_number']
+                point = step['position']
+                bind(part['role'], unit, step['name'], point)
+                offsets = ((-1, 0, 1) if step['name'] == 'electric-mining-drill'
+                           else (-.5, .5) if step['name'] == 'burner-mining-drill'
+                           else (0,))
+                for dx in offsets:
+                    for dy in offsets:
+                        tile = (surface, point['x'] + dx, point['y'] + dy)
+                        if occupied.setdefault(tile, unit) != unit:
+                            raise CompletionRefused("Paid construction overlaps another entity")
     # Each coal source already matches a solid corridor with the same target.
     endpoints = []
     for route in getattr(memory, 'solid_commitments', {}).values():
         for endpoint in (route['source'], route['target']):
             endpoints.append(endpoint)
-            bind(endpoint['role'], endpoint['unit_number'], endpoint['name'])
+            bind(endpoint['role'], endpoint['unit_number'], endpoint['name'], endpoint['position'])
 
-    epoch = getattr(memory, 'solid_epoch', {})
     outposts = getattr(memory, 'outpost_commitments', {})
     routes = memory.connector_ownership['routes'] if memory.connector_ownership is not None else {}
     worlds = {(row['surface_index'], row['force_index'])
@@ -82,19 +104,6 @@ def _check_route_identities(memory: CampaignMemory) -> None:
                 bind(route[side], route[side + '_unit'])
         if actor in roles:
             raise CompletionRefused("Character unit reuses a retained route unit")
-        occupied = set()
-        for field in ('solid_commitments', 'coal_commitments', 'outpost_commitments'):
-            for saved in getattr(memory, field, {}).values():
-                surface = (saved['surface_index'] if field == 'outpost_commitments'
-                           else epoch['surface_index'])
-                for step in saved['steps']:
-                    if step['part'] in saved['parts']:
-                        point = step['position']
-                        offsets = ((-1, 0, 1) if step['name'] == 'electric-mining-drill'
-                                   else (-.5, .5) if step['name'] == 'burner-mining-drill'
-                                   else (0,))
-                        occupied.update((surface, point['x'] + dx, point['y'] + dy)
-                                        for dx in offsets for dy in offsets)
         _check_connector_cells(routes, set(roles) | {actor}, occupied, endpoints)
 
 
