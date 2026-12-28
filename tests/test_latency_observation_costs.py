@@ -129,6 +129,35 @@ def test_merge_preserves_label_distributions_and_call_bounds(tmp_path, profile):
             capture(tmp_path, [invalid])
 
 
+@pytest.mark.parametrize('group,label,cpu', [
+    ('subcalls', 'entities', 100),
+    ('calls', 'other', 23),
+])
+def test_inclusive_cpu_cannot_exceed_call_count_times_observation(tmp_path, profile, group, label, cpu):
+    profile[group][label]['process_cpu_ns'] = cpu
+    with pytest.raises(ValueError, match='Invalid latency record'):
+        capture(tmp_path, [profile])
+
+
+def test_repeated_inclusive_cpu_can_overlap(tmp_path, profile):
+    # Two nested calls with the same label can each span the observation.
+    profile['calls']['other']['process_cpu_ns'] = 2 * profile['process_cpu_ns']
+    result = capture(tmp_path, [profile])
+    assert result['distributions']['observation_calls:other:process_cpu_aggregate']['total_ns'] == 22
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+def test_inclusive_cpu_bound_requires_complete_attribution(tmp_path, profile, legacy):
+    profile['subcalls']['entities']['process_cpu_ns'] = 100
+    if legacy:
+        del profile['attribution_schema']
+    else:
+        profile['partition_complete'] = False
+        for key in ('wall_partition_ns', 'process_cpu_partition_ns', 'unattributed_wall_ns'):
+            profile[key] = None
+    capture(tmp_path, [profile])
+
+
 def test_legacy_partition_fields_do_not_trigger_reconciliation(tmp_path, profile):
     del profile['attribution_schema']
     profile['calls']['other']['exclusive_ns'] -= 1

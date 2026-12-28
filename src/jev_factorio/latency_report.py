@@ -321,6 +321,11 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                             values = {key: label_counter(entry[key]) for key in LABEL_METRICS if key in entry}
                             if 'total_ns' not in values:
                                 raise ValueError('Missing inclusive duration')
+                            if (profile.get('attribution_schema') == 1
+                                    and profile.get('partition_complete') is True
+                                    and 'process_cpu_ns' in values
+                                    and values['process_cpu_ns'] > count * profile['process_cpu_ns']):
+                                raise ValueError('Inclusive CPU exceeds observation bound')
                             for exclusive, inclusive in (('exclusive_ns', 'total_ns'),
                                                          ('exclusive_process_cpu_ns', 'process_cpu_ns')):
                                 if exclusive in values and inclusive in values and values[exclusive] > values[inclusive]:
