@@ -21,9 +21,9 @@ def _target_yield(recipe, item):
     products = recipe.get('products')
     if not isinstance(products, list) or any(not isinstance(row, dict) for row in products):
         return None
-    matches = [row for row in products
-               if row.get('type') == 'item' and row.get('name') == item]
-    if len(matches) != 1:
+    # FactoryPlanner._need selects by name alone, regardless of product type.
+    matches = [row for row in products if row.get('name') == item]
+    if len(matches) != 1 or matches[0].get('type') != 'item':
         return None
     row = matches[0]
     probability = row.get('probability', 1)

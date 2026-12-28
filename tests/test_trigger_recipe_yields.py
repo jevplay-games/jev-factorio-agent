@@ -27,6 +27,7 @@ def requirements(state, data, trigger):
 
 @pytest.mark.parametrize('bad', [
     {'amount': 0}, {'amount': -1}, {'amount': True}, {'amount': float('nan')},
+    {'type': 'fluid', 'amount': 2},
     {'amount': float('inf')}, {'amount': 2}, {'probability': True}, {'probability': False},
     {'probability': 0.5}, {'probability': float('nan')},
 ])
