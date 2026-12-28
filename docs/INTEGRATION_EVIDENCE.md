@@ -55,7 +55,8 @@ incomplete JSONL. Input files are never rewritten. Both Python entry points
 validate checkpoint dictionaries through the complete composed memory loader,
 using private captured copies rather than rereading a live path.
 
-The public report contains fixed reason labels, digests and numeric aggregates.
+The public report contains fixed reason labels, the supported observed policy,
+digests and numeric aggregates.
 It does not publish native IDs, roles, endpoints, paths, model names or raw error
 messages. The output must not already exist; it is created with mode `0600` and
 file synchronization. Review even sanitized output before publishing it. Input
@@ -245,8 +246,9 @@ report-composition helper, not an authenticity validator.
 
 Arms must have different invocation and capture hashes, but the same declared
 experiment, workload/save, configuration, intent set, model, outcome definitions,
-windows and regression limits. The observed native mod sets must also have the same
-sanitized `runtime_mods_sha256` binding across arms. Algorithm comparisons hold
+windows and regression limits. Both arms must also have the same stable observed
+`hybrid` or `jev` policy; missing, invalid, or drifting policy evidence makes an
+arm ineligible. The observed native mod sets must also have the same sanitized `runtime_mods_sha256` binding across arms. Algorithm comparisons hold
 capacity profile fixed; capacity comparisons hold source commit and fingerprint
 fixed. Actual wall and native tick windows must match within the predeclared
 maximum observation gap. This narrow schema

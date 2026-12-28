@@ -27,7 +27,7 @@ from input_routes_fixtures import commission as commission_input, fixture as inp
 from test_mining_outposts import (commission as commission_outpost,
                                   full as full_outpost, state_fixture as outpost_fixture)
 from test_successors import flowing_state as successor_fixture, qualify as qualify_successor
-from test_complete_capture import test_complete_capture_v2_admission_roundtrip as seed_complete_trial
+from test_complete_capture import seed_complete_trial
 from test_solid_route_integration import Backend as SolidBackend
 
 

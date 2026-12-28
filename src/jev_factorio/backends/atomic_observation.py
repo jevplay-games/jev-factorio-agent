@@ -11,6 +11,7 @@ from typing import Any
 
 from ..craft_jobs import parse_craft_actor_observation_failure
 from ..observation import parse_snapshot
+from ..research_catalog import MAX_TECHNOLOGIES
 from ..state import GameSnapshot
 
 RAW_ITEMS = frozenset({'wood', 'coal', 'iron-ore', 'copper-ore', 'stone'})
@@ -68,8 +69,8 @@ def _integer(value: Any, label: str, minimum: int = 0) -> int:
 
 def _position(value: Any) -> tuple[float, float]:
     if (not isinstance(value, dict) or set(value) != {'x', 'y'}
-            or any(type(v) not in {int, float} or not math.isfinite(v)
-                   or abs(v) > 1_000_000 for v in value.values())):
+            or any(type(v) not in {int, float} or abs(v) > 1_000_000
+                   or not math.isfinite(v) for v in value.values())):
         raise ValueError('Invalid atomic position')
     return value['x'], value['y']
 
@@ -197,6 +198,10 @@ def observe_atomic(native: Any, snapshot: GameSnapshot) -> GameSnapshot:
         else:
             _integer(controls.get(field), 'controls')
     factory = _map(result.get('factory'), 'factory')
+    exploration_radius = factory.get('exploration_radius', 32)
+    if type(exploration_radius) is not int or not 1 <= exploration_radius <= 32:
+        raise ValueError('Invalid atomic exploration bound')
+    discovery_radius = exploration_radius * 32
     runtime = factory.get('acceptance_runtime')
     if (not isinstance(runtime, dict) or runtime.get('schema') != 1
             or type(runtime.get('schema')) is not int
@@ -233,8 +238,9 @@ def observe_atomic(native: Any, snapshot: GameSnapshot) -> GameSnapshot:
     # this known list boundary; populated objects remain invalid evidence.
     if type(researched) is dict and not researched:
         researched = []
-    if (not isinstance(researched, list) or len(researched) > 4096
-            or any(not isinstance(v, str) or not v or len(v) > 128 for v in researched)):
+    if (not isinstance(researched, list) or len(researched) > MAX_TECHNOLOGIES
+            or any(not isinstance(v, str) or not v or len(v) > 128 for v in researched)
+            or len(set(researched)) != len(researched)):
         raise ValueError('Invalid atomic research state')
     # Publish the same validated list at both snapshot boundaries. The local
     # normalization above is otherwise lost when the factory dict is attached.
@@ -276,7 +282,8 @@ def observe_atomic(native: Any, snapshot: GameSnapshot) -> GameSnapshot:
     if type(placed) is dict and not placed:
         placed = []
     if (not isinstance(placed, list) or len(placed) > 128
-            or any(name not in {'burner-mining-drill', 'wooden-chest'} for name in placed)):
+            or any(not isinstance(name, str)
+                   or name not in {'burner-mining-drill', 'wooden-chest'} for name in placed)):
         raise ValueError('Invalid atomic bootstrap entities')
     collected = _integer(bootstrap.get('iron_ore_collected'), 'bootstrap stock')
     drill_data = bootstrap.get('drill')
@@ -300,8 +307,12 @@ def observe_atomic(native: Any, snapshot: GameSnapshot) -> GameSnapshot:
             raise ValueError('Invalid atomic bootstrap membership')
     elif prior_drill is not None:
         raise ValueError('Atomic bootstrap drill missing')
+    elif 'burner-mining-drill' in placed:
+        raise ValueError('Atomic bootstrap drill missing')
     elif bootstrap['output_connected'] or collected:
         raise ValueError('Atomic bootstrap output without producer')
+    if collected and not bootstrap['output_connected']:
+        raise ValueError('Atomic bootstrap stock without connected output')
     if bootstrap['output_connected'] and 'wooden-chest' not in placed:
         raise ValueError('Atomic bootstrap chest missing')
     resources, nearby, targets = {}, {}, {}
@@ -318,6 +329,8 @@ def observe_atomic(native: Any, snapshot: GameSnapshot) -> GameSnapshot:
                     or value['surface_index'] != result['surface_index']):
                 raise ValueError('Invalid atomic discovery identity')
             x, y = _position(value.get('position'))
+            if group == 'targets' and math.hypot(x, y) > discovery_radius:
+                raise ValueError('Atomic discovery target outside query bounds')
             if (group == 'anchors' and item == 'water'
                     and (attachment is None or profile in {
                          WATER_ORIGIN_OBSERVATION_PROFILE, MANUAL_CYCLE_PROFILE,

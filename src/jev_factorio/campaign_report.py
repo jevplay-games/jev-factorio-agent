@@ -110,6 +110,35 @@ class _DigestingReader:
         return raw
 
 
+def _snapshots(row: dict, previous_tick: int | None) -> dict:
+    """Validate available observations in producer order and return the last."""
+    snapshots = []
+    for name in ("state", "after_state"):
+        if name not in row:
+            continue
+        state = row[name]
+        if type(state) is not dict:
+            raise ValueError("Invalid gameplay snapshot")
+        tick = state.get("tick")
+        if type(tick) is not int or tick < 0:
+            raise ValueError("Invalid native tick")
+        for key in ("session_id", "world_kind"):
+            if key in state and (type(state[key]) is not str or not state[key].strip()
+                                 or state[key] != row.get(key)):
+                raise ValueError("Snapshot identity mismatch")
+        if previous_tick is not None and tick < previous_tick:
+            raise ValueError("Time/tick regression: split the capture at its epoch boundary")
+        previous_tick = tick
+        snapshots.append(state)
+    if not snapshots:
+        raise ValueError("Missing gameplay snapshot")
+    if "state" in row and "tick" in row:
+        tick = row["tick"]
+        if type(tick) is not int or tick < 0 or tick != row["state"]["tick"]:
+            raise ValueError("Record tick does not match initial snapshot")
+    return snapshots[-1]
+
+
 def analyze(path: Path) -> dict:
     """Reject mixed treatments/epochs and malformed records instead of averaging."""
     samples = defaultdict(list)
@@ -124,11 +153,9 @@ def analyze(path: Path) -> dict:
             timestamp = datetime.fromisoformat(row["recorded_at_utc"].replace("Z", "+00:00"))
             if timestamp.tzinfo is None:
                 raise ValueError("Timezone required for gameplay timestamps")
-            state = row.get("after_state") or row["state"]
+            state = _snapshots(row, previous["tick"] if previous is not None else None)
             factory = state.get("factory", {})
             tick = state["tick"]
-            if type(tick) is not int or tick < 0:
-                raise ValueError("Invalid native tick")
             identity = {key: row.get(key) for key in ("session_id", "world_kind", "process_id",
                         "code_revision", "policy", "target", "requested_model", "acceptance_configuration", "campaign_treatment")}
             current_signature = json.dumps(identity, sort_keys=True, allow_nan=False)

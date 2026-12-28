@@ -105,7 +105,7 @@ def test_label_aggregates_nested_repeated_failed_and_legacy(tmp_path):
     row = record()
     p = row['observation_profiles'][0]
     # Two helper calls aggregated into one observation, one containing two RPCs.
-    p.update(total_ns=100, process_cpu_ns=70,
+    p.update(total_ns=100, process_cpu_ns=70, unattributed_wall_ns=50,
              wall_partition_ns={'rpc': 20, 'helpers': 30, 'decode': 0, 'unattributed': 50},
              process_cpu_partition_ns={'rpc': 10, 'helpers': 20, 'decode': 0, 'unattributed': 40})
     p['calls'] = {'other': {'count': 2, 'failed': 1, 'total_ns': 20, 'max_ns': 15,
@@ -176,7 +176,7 @@ def test_partial_label_subtotals_cannot_exceed_complete_partition(tmp_path, grou
     category = 'rpc' if group == 'calls' else 'helpers'
     parts = {'rpc': 0, 'helpers': 0, 'decode': 0, 'unattributed': 80}
     parts[category] = 20
-    profile.update(total_ns=100, process_cpu_ns=100,
+    profile.update(total_ns=100, process_cpu_ns=100, unattributed_wall_ns=80,
                    wall_partition_ns=parts.copy(), process_cpu_partition_ns=parts.copy(),
                    calls={}, subcalls={})
     profile[group] = {
