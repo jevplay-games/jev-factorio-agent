@@ -5,6 +5,7 @@ from pathlib import Path
 
 from . import coal_supply, input_routes, mining_outposts, output_buffers, solid_routes, successors
 from .acceptance_io import load_json
+from .connector_checkpoint import route_paid_coverage
 from .memory import CampaignMemory, load_checkpoint_bytes
 from .supervisor import Supervisor
 
@@ -59,8 +60,8 @@ def _check_route_identities(memory: CampaignMemory) -> None:
             bind(endpoint['role'], endpoint['unit_number'], endpoint['name'])
 
     if memory.connector_ownership is not None:
-        routes = memory.connector_ownership['routes'].values()
-        for route in routes:
+        routes = memory.connector_ownership['routes']
+        for route in routes.values():
             if route['source'] == route['target']:
                 raise CompletionRefused("Connector endpoints must be distinct")
             for side in ('source', 'target'):
@@ -69,15 +70,11 @@ def _check_route_identities(memory: CampaignMemory) -> None:
 
 
 def _check_connector_cells(routes, endpoint_and_part_units) -> None:
-    # An earlier paid cell may be external to a later route. All references
-    # must still describe the same pipe or pole at the same location.
     locations = {}
     occupants = {}
-    for route in routes:
-        if route['state'] != 'complete' or route['pending'] is not None:
-            raise CompletionRefused("Connector route remains unresolved")
-        if route['paid'] + route['external'] != len(route['cells']):
-            raise CompletionRefused("Connector cell lacks payment or external evidence")
+    for receipt, route in routes.items():
+        if not route_paid_coverage(routes, receipt):
+            raise CompletionRefused("Connector route is unfinished or lacks payment evidence")
         for cell in route['cells']:
             unit = cell['unit_number']
             if unit in endpoint_and_part_units:

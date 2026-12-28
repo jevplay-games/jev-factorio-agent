@@ -39,10 +39,14 @@ furnaces. A fuel target that also serves as an input or output producer,
 successor or predecessor must be a stone furnace.
 
 Each connector must have distinct endpoints and be complete with no pending
-cell. Every cell must be recorded as paid or already present (external).
-Connector cells must have units distinct from endpoints and paid route parts.
-A later connector can reuse a pipe or pole as external when the unit, type,
-surface and position agree.
+cell. The preflight checks every receipt with `route_paid_coverage`. Each
+route must pay for its own pipes. Only electricity routes may reuse an
+external small electric pole. For each such pole, exactly one other completed
+electricity route must record payment for the same pole unit at the same
+position. Both routes must share the same source role and unit, actor,
+surface, force and session. An external reference alone cannot establish
+payment. Connector cells must have units distinct from endpoints and paid
+route parts.
 
 Each coal source must have exactly one corridor matching its paid wooden
 chest, including the chest inventory and empty recipe, as well as its

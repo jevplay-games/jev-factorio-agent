@@ -490,7 +490,7 @@ def test_connector_route_references(tmp_path, side, role, unit, cell, allowed):
 
 @pytest.mark.parametrize('change, allowed', [
     ('none', True), ('source_unit', False), ('source_role', False), ('endpoint_cell', False),
-    ('cell_unit', False), ('cell_position', False), ('cell_kind', False),
+    ('cell_position', False), ('cell_kind', False), ('external_pipe', False),
 ])
 def test_connectors_share_consistent_references(tmp_path, change, allowed):
     from jev_factorio.planning.connection_identity import connection_key
@@ -500,23 +500,24 @@ def test_connectors_share_consistent_references(tmp_path, change, allowed):
     reconcile(owner, snapshot, native, resume=True)
     routes = owner.connector_ownership['routes']
     second = deepcopy(routes[RECEIPT])
-    # A later route may find the first route's paid pipe already in place.
-    second.update(target='other:engine', target_unit=22, paid=0, external=1, owned=False)
+    second.update(target='other:engine', target_unit=22)
     cell = second['cells'][0]
-    cell.update(paid=False, external=True)
+    if change == 'external_pipe':
+        # Even an exact reference to another route's paid pipe is ineligible.
+        second.update(paid=0, external=1, owned=False)
+        cell.update(paid=False, external=True)
+    else:
+        cell['unit_number'] = 101
+        if change not in ('cell_position', 'cell_kind'):
+            cell['position']['x'] = 2.5
     if change == 'source_unit':
         second['source_unit'] = 21
     elif change == 'source_role':
         second['source'] = 'other:boiler'
     elif change == 'endpoint_cell':
         second['target_unit'] = 100
-        cell.update(unit_number=101, position={'x': 2.5, 'y': 1.5})
-    elif change == 'cell_unit':
-        cell['unit_number'] = 101
-    elif change == 'cell_position':
-        cell['position']['x'] = 2.5
     elif change == 'cell_kind':
-        second.update(kind='small-electric-pole', fluid='')
+        second.update(kind='small-electric-pole', fluid='electricity')
     second['id'] = connection_key(second)
     routes[second['id']] = second
     memory = CampaignMemory(snapshot.session_id, 'rocket_launch',
@@ -712,7 +713,7 @@ def test_qualified_successor_requires_consistent_proof(tmp_path, section, change
 
 @pytest.mark.parametrize('state, evidence, allowed', [
     ('building', 'pending', False), ('fault', 'paid', False),
-    ('complete', 'paid', True), ('complete', 'external', True), ('complete', 'missing', False),
+    ('complete', 'paid', True), ('complete', 'external', False), ('complete', 'missing', False),
 ])
 def test_connector_completion(tmp_path, state, evidence, allowed):
     from test_connector_checkpoint import RECEIPT, fixture, reconcile
@@ -730,6 +731,34 @@ def test_connector_completion(tmp_path, state, evidence, allowed):
     value = asdict(CampaignMemory(snapshot.session_id, 'rocket_launch',
                                   connector_ownership=memory.connector_ownership))
     check_retained_owners(tmp_path, value, allowed=allowed)
+
+
+@pytest.mark.parametrize('change', [
+    'none', 'missing_donor', 'actor_unit', 'force_index', 'unpaid_pole', 'unit', 'position',
+])
+def test_shared_poles_need_direct_payment_for_each_cell(tmp_path, change):
+    from jev_factorio.planning.connection_identity import connection_key
+    from test_shared_paid_connectors import retained
+
+    owner, _, step = retained()
+    routes = owner.connector_ownership['routes']
+    shared = routes[connection_key(step.parameters)]
+    donor = next(route for route in routes.values() if route['target'] == 'utility:lab')
+    if change == 'missing_donor':
+        del routes[donor['id']]
+    elif change in ('actor_unit', 'force_index'):
+        donor[change] += 1
+    elif change == 'unpaid_pole':
+        # The first shared pole is still paid, but the second has only external references.
+        donor['cells'][1].update(paid=False, external=True)
+        donor.update(paid=donor['paid'] - 1, external=1, owned=False)
+    elif change == 'unit':
+        shared['cells'][1]['unit_number'] += 1000
+    elif change == 'position':
+        shared['cells'][1]['position']['x'] += 1000
+    memory = CampaignMemory(owner.session_id, 'rocket_launch',
+                            connector_ownership=owner.connector_ownership)
+    check_retained_owners(tmp_path, asdict(memory), allowed=change == 'none')
 
 
 @pytest.mark.parametrize('change', ['none', 'layout', 'unit', 'parts', 'missing'])
