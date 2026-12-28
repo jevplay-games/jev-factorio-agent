@@ -140,3 +140,72 @@ def test_native_route_support_requires_matching_name_and_fuel(role, name, burner
         entity['fuel'] = {'coal': 2}
     entity['name'] = 'stone-furnace'
     assert not ServiceBudget(planner, first.steps[0], cell).admit(optional)
+
+
+@pytest.mark.parametrize('role,row', [
+    ('other:missing', None),
+    (123, {'name': 'stone-furnace', 'crafting': False}),
+])
+@pytest.mark.parametrize('diagnostics', [False, True])
+def test_ready_work_emergency_preserves_selected_extraction(role, row, diagnostics):
+    from jev_factorio.planning.ready_work import ReadyWorkPlanner
+
+    state, data, output, _, first = visit_fixture()
+    planner = ReadyWorkPlanner(data, state, 'rocket_launch')
+    planner._set_focus('iron-plate', 20)
+    planner.ledger = SupplyLedger.capture(state, data, reserved={'coal': 7})
+    state.factory['entities'][role] = row
+    state._campaign_diagnostics = diagnostics
+    ledger = deepcopy(planner.ledger)
+    visit = service_visit(planner, first)
+    assert visit.steps == first.steps
+    assert visit.id == first.id
+    assert planner.ledger == ledger
+    if diagnostics:
+        assert visit.materials['service_visit']['rejections'] == {'other_cell_emergency': 1}
+    else:
+        assert visit == first
+
+
+@pytest.mark.parametrize('role,name', [
+    ('solid:1:2:coal:fuel:send', 'inserter'),
+    ('solid:1:2:iron-plate:input:receive', 'inserter'),
+    ('solid:1:2:coal:fuel:belt:1', 'transport-belt'),
+    ('utility:pumpjack', 'pumpjack'),
+    ('utility:landing-pad', 'cargo-landing-pad'),
+    ('stock:123', 'wooden-chest'),
+    ('stock:124', 'iron-chest'),
+    ('stock:125', 'steel-chest'),
+    ('bootstrap-output:iron-ore', 'wooden-chest'),
+])
+def test_native_registered_support_roles_and_mismatched_prototypes(role, name):
+    state, planner, first, optional, cell = fixture('lab')
+    entity = machine(name)
+    state.factory['entities'][role] = entity
+    assert ServiceBudget(planner, first.steps[0], cell).admit(optional)
+    assert len(service_visit(planner, first).steps) > 1
+    entity['name'] = 'stone-furnace'
+    entity['crafting'] = False
+    assert not ServiceBudget(planner, first.steps[0], cell).admit(optional)
+    assert service_visit(planner, first) == first
+
+
+@pytest.mark.parametrize('activity', [None, 0, 1, 'missing'])
+def test_burner_requires_boolean_crafting_evidence(activity):
+    state, planner, first, optional, cell = fixture('lab')
+    entity = machine('stone-furnace', fuel={})
+    if activity == 'missing':
+        entity.pop('crafting', None)
+    else:
+        entity['crafting'] = activity
+    state.factory['entities']['other:furnace'] = entity
+    assert not ServiceBudget(planner, first.steps[0], cell).admit(optional)
+    assert service_visit(planner, first) == first
+
+
+@pytest.mark.parametrize('role', ['', '   ', '\t'])
+def test_blank_outside_role_cannot_authorize_grouping(role):
+    state, planner, first, optional, cell = fixture('lab')
+    state.factory['entities'][role] = machine('stone-furnace', crafting=False)
+    assert not ServiceBudget(planner, first.steps[0], cell).admit(optional)
+    assert service_visit(planner, first) == first

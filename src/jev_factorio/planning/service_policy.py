@@ -17,10 +17,15 @@ def native_support(role, name):
     fixed = {'utility:water': ('offshore-pump', False),
              'utility:engine': ('steam-engine', False),
              'utility:lab': ('lab', False),
-             'utility:boiler': ('boiler', True)}
+             'utility:boiler': ('boiler', True),
+             'utility:pumpjack': ('pumpjack', False),
+             'utility:landing-pad': ('cargo-landing-pad', False),
+             'bootstrap-output:iron-ore': ('wooden-chest', False)}
     if role in fixed:
         expected, fuel = fixed[role]
         return fuel if name == expected else None
+    if re.fullmatch(r'stock:[0-9]+', role):
+        return False if name in {'wooden-chest', 'iron-chest', 'steel-chest'} else None
     patterns = ((r'output-chest:[0-9]+', 'wooden-chest', False),
                 (r'output-arm:[0-9]+', 'burner-inserter', True),
                 (r'input:[0-9]+:inserter', 'burner-inserter', True),
@@ -29,7 +34,9 @@ def native_support(role, name):
                 (r'coal:.+:chest', 'wooden-chest', False),
                 (r'coal:.+:drill', 'electric-mining-drill', False),
                 (r'coal:.+:(?:send|receive)', 'inserter', False),
-                (r'coal:.+:belt:[0-9]+', 'transport-belt', False))
+                (r'coal:.+:belt:[0-9]+', 'transport-belt', False),
+                (r'solid:[0-9]+:[0-9]+:[^:]+:(?:input|fuel):(?:send|receive)', 'inserter', False),
+                (r'solid:[0-9]+:[0-9]+:[^:]+:(?:input|fuel):belt:[0-9]+', 'transport-belt', False))
     for pattern, expected, fuel in patterns:
         if re.fullmatch(pattern, role):
             return fuel if name == expected else None
@@ -112,7 +119,7 @@ class ServiceBudget:
         # Do not sort or scan an unbounded role set just to reject extra service.
         if not self.other_emergency:
             for role, machine in self.entities.items():
-                if not isinstance(role, str):
+                if not isinstance(role, str) or not role.strip():
                     self.other_emergency = True
                     break
                 if role in cell:
@@ -124,8 +131,10 @@ class ServiceBudget:
                 support = native_support(role, name)
                 # Reserved support roles must match their native prototype even
                 # if a different name happens to exist in the machine catalog.
-                reserved = (role in {'utility:water', 'utility:engine', 'utility:lab', 'utility:boiler'}
-                            or role.startswith(('output-chest:', 'output-arm:', 'input:', 'coal:')))
+                reserved = (role in {'utility:water', 'utility:engine', 'utility:lab', 'utility:boiler',
+                                     'utility:pumpjack', 'utility:landing-pad'}
+                            or role.startswith(('output-chest:', 'output-arm:', 'input:', 'coal:',
+                                                'solid:', 'stock:', 'bootstrap-output:')))
                 if support is None and reserved:
                     self.other_emergency = True
                     break
@@ -134,7 +143,10 @@ class ServiceBudget:
                     if not isinstance(prototype, dict) or type(prototype.get('burner')) is not bool:
                         self.other_emergency = True
                         break
-                    needs_fuel = prototype['burner'] and machine.get('crafting')
+                    if prototype['burner'] and type(machine.get('crafting')) is not bool:
+                        self.other_emergency = True
+                        break
+                    needs_fuel = prototype['burner'] and machine['crafting']
                 else:
                     needs_fuel = support
                 if needs_fuel:

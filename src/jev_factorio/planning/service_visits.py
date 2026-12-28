@@ -47,6 +47,12 @@ def service_visit(planner, plan, *, max_steps: int = 3):
     admitted_stock = dict(spendable)
     steps, signatures = [], set()
     budget = ServiceBudget(planner, first, cell)
+    if budget.other_emergency:
+        if getattr(snapshot, '_campaign_diagnostics', False):
+            budget.rejections['other_cell_emergency'] += 1
+            return replace(plan, materials={**(plan.materials or {}), 'service_visit': {
+                **budget.summary(), 'steps': 1, 'unit_numbers': [entities[role]['unit_number']]}})
+        return plan
 
     def add(step):
         parameters = step.parameters or {}
