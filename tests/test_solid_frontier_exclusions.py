@@ -336,6 +336,26 @@ def test_bill_deferral_requires_current_evidence(bill_deferral, change):
     assert not _ordinary_frontier_matches(record, plan, {}, {}, {}, None)
 
 
+def test_bill_deferral_requires_candidate_evidence(bill_deferral):
+    record, plan = bill_deferral
+    del record['planning_diagnostics']['candidate_evidence']
+    assert not _ordinary_frontier_matches(record, plan, {}, {}, {}, None)
+
+
+@pytest.mark.parametrize('field, value', [
+    ('work_scope', 'immediate'),
+    ('unknowns', ['recipe']),
+    ('urgency', 1),
+    ('urgency', False),
+    ('urgency', 0.0),
+    ('research_deadline_tick', 100),
+])
+def test_bill_deferral_rejects_conflicting_craft_schedule(bill_deferral, field, value):
+    record, plan = bill_deferral
+    record['planning_diagnostics']['candidate_evidence'][plan['id']][field] = value
+    assert not _ordinary_frontier_matches(record, plan, {}, {}, {}, None)
+
+
 def test_real_deferral_and_observable_conditions(bill_deferral):
     record, definition = bill_deferral
     assert _ordinary_frontier_matches(record, definition, {}, {}, {}, None)

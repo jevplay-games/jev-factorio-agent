@@ -315,12 +315,12 @@ def _bill_deferral_matches(record, selected):
         return False
     # The controller rebuilds scheduling evidence for the retained craft.
     # Its native output and bounded demand must agree with the plan.
-    diagnostics = record['planning_diagnostics']
-    if 'candidate_evidence' not in diagnostics:
-        return True
-    evidence = diagnostics['candidate_evidence']
+    evidence = record['planning_diagnostics'].get('candidate_evidence')
     row = evidence.get(selected.id) if isinstance(evidence, dict) else None
-    if not isinstance(row, dict) or not _same(row.get('local_target'), local):
+    if (not isinstance(row, dict) or not _same(row.get('local_target'), local)
+            or row.get('work_scope') != 'lookahead' or row.get('unknowns') != []
+            or type(row.get('urgency')) is not int or row['urgency'] != 0
+            or row.get('research_deadline_tick') is not None):
         return False
     shared = row.get('shared_bill_craft')
     start = row.get('craft_start_evidence')
