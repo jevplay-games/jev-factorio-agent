@@ -269,25 +269,48 @@ def _measure_patch(node: Any, base: Any, anchor: Any, budget: list[int],
     raise ValueError("Unknown wait delta node")
 
 
-def _patch(value: Any, base: Any, path: list[Any]) -> dict:
-    """Choose the smallest existing typed node; tiny references can cost more."""
+def _fits_patch_depth(node: dict, depth: int) -> bool:
+    # Source values have already been validated by Encoder.prepare. A failure
+    # here means only that this representation cannot fit in the envelope.
+    try:
+        _validate_json(node, depth)
+        return True
+    except ValueError:
+        return False
+
+
+def _patch(value: Any, base: Any, path: list[Any], depth: int = 0) -> dict | None:
+    """Choose the smallest typed node that fits at its physical wire depth."""
+    if depth > MAX_JSON_DEPTH:
+        return None
     inline = {"k": "v", "v": value}
-    if (_same_json_type(value, base) and canonical(value) == canonical(base)):
+    choices = [inline] if _fits_patch_depth(inline, depth) else []
+    candidate = None
+    if _same_json_type(value, base) and canonical(value) == canonical(base):
         candidate = {"k": "r", "p": path, "h": digest(base)}
     elif type(value) is dict and type(base) is dict:
         fields = {}
         for key in sorted(value):
-            fields[key] = (_patch(value[key], base[key], [*path, key])
-                           if key in base else {"k": "v", "v": value[key]})
-        candidate = {"k": "o", "d": sorted(base.keys() - value.keys()), "f": fields}
+            child = (_patch(value[key], base[key], [*path, key], depth + 2)
+                     if key in base else {"k": "v", "v": value[key]})
+            if child is None or not _fits_patch_depth(child, depth + 2):
+                break
+            fields[key] = child
+        else:
+            candidate = {"k": "o", "d": sorted(base.keys() - value.keys()), "f": fields}
     elif type(value) is list and type(base) is list and len(value) == len(base):
-        candidate = {"k": "a", "v": [_patch(item, old, [*path, index])
-                                     for index, (item, old) in enumerate(zip(value, base))]}
-    else:
-        return inline
-    # Both nodes use the unchanged decoder grammar and exact JSON type checks.
+        children = []
+        for index, (item, old) in enumerate(zip(value, base)):
+            child = _patch(item, old, [*path, index], depth + 2)
+            if child is None:
+                break
+            children.append(child)
+        else:
+            candidate = {"k": "a", "v": children}
+    if candidate is not None and _fits_patch_depth(candidate, depth):
+        choices.append(candidate)
     # Prefer inline on ties rather than retain an unnecessary anchor dependency.
-    return min((inline, candidate), key=lambda node: len(canonical(node)))
+    return min(choices, key=lambda node: len(canonical(node))) if choices else None
 
 
 def _apply(node: Any, base: Any, anchor: Any, depth: int = 0) -> Any:
@@ -388,15 +411,16 @@ class Encoder:
             and _anchor_eligible(self.anchor)
         )
         if can_reference:
+            patch = _patch(row, self.anchor, [], depth=2)
             wire = {MARKER: {
                 "version": VERSION, "channel": self.channel,
                 "scope_sha256": digest(scope), "anchor_sha256": self.anchor_hash,
                 "anchor_tick": _tick(self.anchor, self.channel),
                 "record_tick": _tick(row, self.channel),
-                "record_sha256": digest(row), "patch": _patch(row, self.anchor, []),
+                "record_sha256": digest(row), "patch": patch,
             }}
-            wire_size = len(canonical(wire)) + 1
-            if (self.bytes_since_anchor + wire_size <= MAX_REFERENCE_BYTES
+            wire_size = len(canonical(wire)) + 1 if patch is not None else 0
+            if (patch is not None and self.bytes_since_anchor + wire_size <= MAX_REFERENCE_BYTES
                     and wire_size - 1 <= full_size - MIN_SAVINGS_BYTES
                     and wire_size - 1 <= full_size * (1 - MIN_SAVINGS_RATIO)):
                 return PreparedRecord(wire, row, False, scope, True)
@@ -458,20 +482,23 @@ class Decoder:
         self.rows_since_anchor = 0
         self.bytes_since_anchor = 0
         self.last_was_anchor = False
+        self.last_decoded_bytes: int | None = None
 
     def reset(self) -> None:
         self.anchor = self.anchor_hash = self.scope = None
         self.rows_since_anchor = self.bytes_since_anchor = 0
         self.last_was_anchor = False
+        self.last_decoded_bytes = None
 
     def decode(self, wire: dict, raw_size: int, *, anchor_candidate: bool = True) -> dict:
         self.last_was_anchor = False
+        self.last_decoded_bytes = None
         if type(raw_size) is not int or not 1 <= raw_size <= MAX_RECORD_BYTES:
             raise ValueError("Invalid wait-record byte size")
         if type(wire) is not dict:
             raise ValueError("Wait-record line must be an object")
         if MARKER not in wire:
-            _validate_json(wire)
+            row_bytes, _ = _measure_json(wire)
             scope = _scope(self.channel, wire)
             if anchor_candidate:
                 if scope is not None and _anchor_eligible(wire):
@@ -486,6 +513,7 @@ class Decoder:
             elif self.anchor is not None:
                 self.rows_since_anchor += 1
                 self.bytes_since_anchor += raw_size
+            self.last_decoded_bytes = row_bytes
             return wire
         if set(wire) != {MARKER} or type(wire[MARKER]) is not dict:
             raise ValueError("Malformed wait-record envelope")
@@ -503,7 +531,7 @@ class Decoder:
                 or not _same_json_type(item["anchor_tick"], _tick(self.anchor, self.channel))
                 or item["scope_sha256"] != digest(self.scope)):
             raise ValueError("Wait-record anchor or scope mismatch")
-        _measure_patch(item["patch"], self.anchor, self.anchor, [0, 0])
+        row_bytes, _ = _measure_patch(item["patch"], self.anchor, self.anchor, [0, 0])
         row = _apply(item["patch"], self.anchor, self.anchor)
         if type(row) is not dict or MARKER in row:
             raise ValueError("Reconstructed wait record must be an ordinary JSON object")
@@ -516,6 +544,7 @@ class Decoder:
             raise ValueError("Reconstructed wait record failed identity or hash validation")
         self.rows_since_anchor += 1
         self.bytes_since_anchor += raw_size
+        self.last_decoded_bytes = row_bytes
         return row
 
     def skip(self, raw_size: int) -> None:
@@ -571,8 +600,8 @@ def decode_jsonl(raw: bytes, channel: str, *, require_final_newline: bool = True
         item = parse_json(content)
         row = decoder.decode(item, size,
                              anchor_candidate=decision_anchor_candidate(item, channel))
-        row_bytes, _ = _measure_json(row)
-        decoded_bytes += row_bytes
+        assert decoder.last_decoded_bytes is not None
+        decoded_bytes += decoder.last_decoded_bytes
         if decoded_bytes > max_decoded_bytes:
             raise ValueError("Reconstructed JSONL stream exceeds its output budget")
         rows.append(row)
@@ -605,8 +634,8 @@ def iter_stream(stream: BinaryIO, channel: str, *, max_line: int = MAX_RECORD_BY
             row = parse_json(content)
             row = decoder.decode(row, len(raw),
                                  anchor_candidate=decision_anchor_candidate(row, channel))
-            row_bytes, _ = _measure_json(row)
-            decoded_bytes += row_bytes
+            assert decoder.last_decoded_bytes is not None
+            decoded_bytes += decoder.last_decoded_bytes
             if decoded_bytes > max_decoded_bytes:
                 raise ValueError("Reconstructed JSONL stream exceeds its output budget")
             yield row

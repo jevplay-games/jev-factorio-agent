@@ -154,3 +154,15 @@ def test_conflicting_repeated_role_does_not_append_fuel(duplicate_role, conflict
     visit = service_visit(planner, first, max_steps=4)
     assert visit.steps[0] == first.steps[0]
     assert [s.parameters['item'] for s in visit.steps] == ['iron-plate', 'iron-ore']
+
+
+@pytest.mark.parametrize('max_steps', [1, 2])
+def test_full_visit_reports_budget_even_without_lab_unit(max_steps):
+    state, _, planner, first = lab_fixture()
+    state._campaign_diagnostics = True
+    del state.factory['entities']['utility:lab']['unit_number']
+    visit = service_visit(planner, first, max_steps=max_steps)
+    assert visit.steps[0] == first.steps[0]
+    summary = visit.materials['service_visit']
+    assert summary['unit_numbers'] == [None] * max_steps
+    assert summary['step_budget_exhausted'] is True
