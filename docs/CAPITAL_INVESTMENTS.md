@@ -27,6 +27,22 @@ Holds count only actual carried resources for the remaining kit, never machine
 inputs, expected crafting outputs, or uncollected stock. The native inventory and
 ordinary step reservations remain authoritative; earmarking creates no items.
 
+A newly selected investment is checkpointed as unpaid. Immediately before its
+first expenditure, the controller recomputes the bounded offers from the fresh
+observation, using the same demand and payback thresholds. The selected producer
+identity and the authorized action must still match; a different or cheaper
+proposal is not substituted. A stale offer is abandoned and its investment
+failure budget is exhausted, so it is not repeatedly selected on the same evidence.
+Ordinary work can still proceed. The deadline remains the one set at selection.
+
+The unpaid marker survives restart. At the write-ahead boundary for a possible
+expenditure it becomes retained, before the native call: a crash or ambiguous
+result must preserve the obligation for normal reconciliation. Retained investments
+and legacy checkpoints without the marker are not discarded merely because
+research demand changes. Pending actions, background receipts and crafting queues
+continue to own their reconciliation. Catalog and session identity checks and
+native preconditions still apply independently of economic admission.
+
 ## Stages
 
 1. **Kit:** acquire one construction kit through the active capability-aware planner,

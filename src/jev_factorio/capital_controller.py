@@ -6,6 +6,7 @@ Only selected plans acquire intent; inspecting candidates is not a commitment.
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import replace
 import math
 
 from .planning import capital
@@ -42,7 +43,7 @@ def commit(loop, plan, snapshot):
         state = {'spec': deepcopy(spec), 'stage': marker['stage'], 'started_tick': snapshot.tick,
                  'deadline_tick': snapshot.tick + min(capital.MAX_INVESTMENT_TICKS,
                                                     max(7200, spec['investment_ticks'] * 4)),
-                 'unit_number': None, 'products_baseline': None}
+                 'unit_number': None, 'products_baseline': None, 'unpaid': True}
         loop.memory.capital_investment = state
         loop.memory.event('capital_committed', spec=deepcopy(spec), tick=snapshot.tick)
         loop._trace.emit('capital_committed', {'spec': spec, 'tick': snapshot.tick})
@@ -51,6 +52,72 @@ def commit(loop, plan, snapshot):
     if state['stage'] != marker['stage']:
         loop.memory.event('capital_stage', key=spec['key'], stage=marker['stage'], tick=snapshot.tick)
     state['stage'] = marker['stage']
+
+
+def fresh_unpaid_allowed(loop, plan, step, snapshot, *, before_transfer_rpc=False):
+    """Requalify only new, unspent intent, against the exact selected action."""
+    state = loop.memory.capital_investment
+    cleared = before_transfer_rpc and (loop.memory.attempt or {}).get('cleared_capital_unpaid')
+    if not state or not (state.get('unpaid') or cleared) or not capital.matches(plan, state):
+        return True
+    # Ambiguous work owns its reconciliation, even for a provisional intent.
+    if _unresolved_work(loop.memory, snapshot, before_transfer_rpc=before_transfer_rpc):
+        return None
+    if not snapshot.factory.get('research'):
+        return False
+    try:
+        planner = getattr(loop, 'planner_type', ReadyWorkPlanner)(loop.catalog, snapshot, 'rocket_launch')
+        for candidate in capital.offers(planner):
+            spec = candidate.materials[capital.MARKER]['spec']
+            if spec['key'] != state['spec']['key'] or len(candidate.steps) != 1:
+                continue
+            proposed = candidate.steps[0]
+            if proposed.action == 'factory_craft' and step.action == 'factory_craft_job':
+                receipt = (step.parameters or {}).get('receipt')
+                if not isinstance(receipt, str) or not receipt:
+                    continue
+                proposed = replace(proposed, action='factory_craft_job', effect='craft_job_complete',
+                                   parameters={**proposed.parameters, 'receipt': receipt})
+            if _same_planned_step(proposed, step):
+                return True
+    except (ValueError, KeyError, TypeError):
+        return False
+    return False
+
+
+def _same_planned_step(proposed, selected):
+    """Ignore only the clock component of recognized planner receipts."""
+    if proposed.action in {'factory_extract', 'factory_insert', 'factory_buffer_build',
+                           'factory_input_build', 'factory_outpost_build'} and proposed.action == selected.action:
+        def normalized(step):
+            parameters = step.parameters or {}
+            receipt = parameters.get('receipt')
+            if step.action in {'factory_extract', 'factory_insert'}:
+                suffix = f":{step.action}:{parameters.get('role')}:{parameters.get('item')}"
+                prefix = ''
+            elif step.action == 'factory_buffer_build':
+                if not isinstance(receipt, str) or not receipt.startswith('buffer:'):
+                    return None
+                parts = receipt.split(':')
+                if (len(parts) != 4 or not parts[2].isascii() or not parts[2].isdecimal()
+                        or int(parts[2]) < 1 or parts[3] != parameters.get('part')):
+                    return None
+                prefix, suffix = 'buffer:', f':{parts[2]}:{parts[3]}'
+            else:
+                layout, part = parameters.get('layout'), parameters.get('part')
+                if not isinstance(layout, str) or not layout or not isinstance(part, str) or not part:
+                    return None
+                prefix, suffix = '', f':{layout}:{part}'
+            if not isinstance(receipt, str) or not receipt.endswith(suffix):
+                return None
+            tick = receipt[len(prefix):-len(suffix)]
+            if not tick or not tick.isascii() or not tick.isdecimal():
+                return None
+            return replace(step, parameters={**parameters, 'receipt': prefix + suffix})
+        first, second = normalized(proposed), normalized(selected)
+        if first is not None and second is not None:
+            return first == second
+    return proposed == selected
 
 
 def observe(loop, snapshot):
@@ -139,11 +206,12 @@ def abandon(loop, reason):
     loop.memory.capital_investment = None
 
 
-def _unresolved_work(memory, snapshot=None):
+def _unresolved_work(memory, snapshot=None, *, before_transfer_rpc=False):
     """Keep every durable action/receipt owner intact until reconciliation."""
-    if any(getattr(memory, name, None) is not None for name in (
-            'pending', 'attempt', 'background_job', 'background_attempt',
-            'background_step', 'transfer_recovery')):
+    owners = ('background_job', 'background_attempt', 'background_step', 'transfer_recovery')
+    if not before_transfer_rpc:
+        owners += ('pending', 'attempt')
+    if any(getattr(memory, name, None) is not None for name in owners):
         return True
     return bool(snapshot is not None and snapshot.factory.get('crafting_queue', 0))
 
