@@ -9,7 +9,10 @@ from test_research_catalog import DATA_20
 
 
 @pytest.mark.parametrize("missing", [("type",), ("item",), ("entity",), ("fluid",), ("count",),
-                                     ("entity", "fluid")])
+                                     ("entity", "fluid"),
+                                     ("type", "entity", "fluid", "count"),
+                                     ("type", "item", "fluid", "count"),
+                                     ("type", "item", "entity", "count")])
 def test_trigger_members_can_raise_without_aborting_export(missing):
     data = copy.deepcopy(DATA_20)
     data["technology"]["electronics"]["research_trigger"] = {
@@ -46,11 +49,13 @@ def test_trigger_members_can_raise_without_aborting_export(missing):
     assert catalog["technologies"]["automation"]["trigger"] is None
     tree = rc.Tree(catalog)
     current = tree.summary(set(), None, None, {})["current"]
+    assert current is not None
     assert current["name"] == "electronics"
     assert current["on_path"] is True
     assert current["trigger"] == expected
     assert current["progress"] is None
     ordinary = tree.summary(set(), "automation", 0.5, {})["current"]
+    assert ordinary is not None
     assert ordinary["name"] == "automation"
     assert ordinary["trigger"] is None
     assert ordinary["progress"] == 0.5
