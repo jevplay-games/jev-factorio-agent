@@ -572,3 +572,14 @@ def test_error_phase_taxonomy_is_validated_before_mutation(tmp_path, phase, cate
         wal.record_error(binding, original, category, phase)
     assert wal.inspect(binding, original).state == "reserved"
     assert json.loads(path.read_text(encoding="utf-8"))["last_sequence"] == 1
+
+
+@pytest.mark.parametrize("value", [-1, 253402300800, float("nan"), float("inf"), True, "1000"])
+def test_failure_receipt_time_rejects_invalid_values(tmp_path, value):
+    _, wal = create(tmp_path)
+    with pytest.raises(ValueError, match="receipt time"):
+        wal.record_error(identity(), request(), "rate_limit", RESPONSE_RECEIVED,
+                         failure_at=value)
+    with pytest.raises(ValueError, match="receipt time"):
+        wal.record_error(identity(), request(), "service_network", MAY_HAVE_BEEN_SENT,
+                         failure_at=1000)
