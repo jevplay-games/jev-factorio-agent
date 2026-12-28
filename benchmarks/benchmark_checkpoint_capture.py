@@ -25,6 +25,11 @@ def distribution(values: list[int]) -> dict:
             'p95_ns': ordered[math.ceil(0.95 * len(values)) - 1]}
 
 
+def _file_stamp(path: Path) -> tuple[int, ...]:
+    info = path.lstat()
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
 def run(samples: int = 100) -> dict:
     if not 10 <= samples <= 10000:
         raise ValueError('Samples must be between 10 and 10000')
@@ -32,6 +37,13 @@ def run(samples: int = 100) -> dict:
     wall, cpu = [], []
     capture_times, encode_times, inclusive_times = [], [], []
     original_capture, original_dumps, original_sync = checkpoint.asdict, checkpoint.json.dumps, checkpoint.os.fsync
+    original_replace = checkpoint.os.replace
+
+    def replace(src, dst, **kwargs):
+        nonlocal replacements
+        original_replace(src, dst, **kwargs)
+        if os.path.abspath(os.fsdecode(dst)) == str(destination):
+            replacements += 1
 
     def capture(value):
         counts['capture_calls'] += 1
@@ -64,17 +76,20 @@ def run(samples: int = 100) -> dict:
     checkpoint.asdict, checkpoint.json.dumps, checkpoint.os.fsync = capture, dumps, sync
     try:
         with tempfile.TemporaryDirectory(prefix='checkpoint-fixture-') as directory:
-            destination = Path(directory) / 'checkpoint.json'
+            destination = Path(directory).absolute() / 'checkpoint.json'
+            checkpoint.os.replace = replace
             for index in range(samples):
                 # A real authoritative change every tenth call; nine exact repeats.
                 memory.last_tick = index // 10
+                changed = index % 10 == 0
+                previous_stamp = None if changed else _file_stamp(destination)
+                replacements = 0
                 before = counts.copy()
                 wall_start, cpu_start = time.perf_counter_ns(), time.process_time_ns()
                 memory.save(destination)
                 cpu.append(time.process_time_ns() - cpu_start)
                 wall.append(time.perf_counter_ns() - wall_start)
                 metrics = memory._checkpoint_metrics
-                changed = index % 10 == 0
                 payload = expected[index // 10]
                 required = {
                     'status': 'written' if changed else 'unchanged',
@@ -99,6 +114,10 @@ def run(samples: int = 100) -> dict:
                     observed = f'observed_{key}'
                     if counts[observed] - before[observed] != metrics[key]:
                         raise RuntimeError(f'Observed {key} disagree at sample {index}')
+                if replacements != int(changed):
+                    raise RuntimeError(f'Checkpoint replacements disagree at sample {index}')
+                if not changed and _file_stamp(destination) != previous_stamp:
+                    raise RuntimeError(f'Checkpoint stamp changed at sample {index}')
                 counts[metrics['status']] += 1
                 if metrics['status'] == 'written':
                     counts['bytes_written'] += metrics['bytes']
@@ -111,6 +130,7 @@ def run(samples: int = 100) -> dict:
                     counts[key] += metrics.get(key, 0)
             final_digest = hashlib.sha256(destination.read_bytes()).hexdigest()
     finally:
+        checkpoint.os.replace = original_replace
         checkpoint.asdict, checkpoint.json.dumps, checkpoint.os.fsync = original_capture, original_dumps, original_sync
     return {'schema': 1, 'evidence_kind': 'linux_checkpoint_fixture_not_native_game',
             'python': platform.python_version(), 'samples': samples,

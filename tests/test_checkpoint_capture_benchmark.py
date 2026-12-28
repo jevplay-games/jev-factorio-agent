@@ -35,7 +35,7 @@ def test_workload_counts(samples, writes):
                                    'extra_capture', 'extra_encoding', 'extra_sync'])
 def test_rejects_invalid_evidence_and_restores_instrumentation(monkeypatch, fault):
     save = CampaignMemory.save
-    originals = checkpoint.asdict, checkpoint.json.dumps, checkpoint.os.fsync
+    originals = checkpoint.asdict, checkpoint.json.dumps, checkpoint.os.fsync, checkpoint.os.replace
     calls = 0
 
     def faulty(self, path):
@@ -63,11 +63,11 @@ def test_rejects_invalid_evidence_and_restores_instrumentation(monkeypatch, faul
     message = 'Observed file_sync_calls disagree at sample 1' if fault == 'extra_sync' else None
     with pytest.raises(RuntimeError, match=message):
         benchmark.run(23)
-    assert (checkpoint.asdict, checkpoint.json.dumps, checkpoint.os.fsync) == originals
+    assert (checkpoint.asdict, checkpoint.json.dumps, checkpoint.os.fsync, checkpoint.os.replace) == originals
 
 
 def test_restores_instrumentation_on_save_failure(monkeypatch):
-    originals = checkpoint.asdict, checkpoint.json.dumps, checkpoint.os.fsync
+    originals = checkpoint.asdict, checkpoint.json.dumps, checkpoint.os.fsync, checkpoint.os.replace
 
     def fail(self, path):
         raise OSError('injected failure')
@@ -75,12 +75,12 @@ def test_restores_instrumentation_on_save_failure(monkeypatch):
     monkeypatch.setattr(CampaignMemory, 'save', fail)
     with pytest.raises(OSError, match='injected failure'):
         benchmark.run(10)
-    assert (checkpoint.asdict, checkpoint.json.dumps, checkpoint.os.fsync) == originals
+    assert (checkpoint.asdict, checkpoint.json.dumps, checkpoint.os.fsync, checkpoint.os.replace) == originals
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='directory sync is POSIX-only')
 def test_rejects_file_sync_in_place_of_directory_sync(monkeypatch):
-    originals = checkpoint.asdict, checkpoint.json.dumps, checkpoint.os.fsync
+    originals = checkpoint.asdict, checkpoint.json.dumps, checkpoint.os.fsync, checkpoint.os.replace
 
     def wrong_sync(directory, metrics, *, parent_entry=False):
         assert not parent_entry
@@ -90,4 +90,38 @@ def test_rejects_file_sync_in_place_of_directory_sync(monkeypatch):
     monkeypatch.setattr(checkpoint, '_directory_sync', wrong_sync)
     with pytest.raises(RuntimeError, match='Observed .*sync_calls disagree at sample 0'):
         benchmark.run(10)
-    assert (checkpoint.asdict, checkpoint.json.dumps, checkpoint.os.fsync) == originals
+    assert (checkpoint.asdict, checkpoint.json.dumps, checkpoint.os.fsync, checkpoint.os.replace) == originals
+
+
+@pytest.mark.parametrize(('sample', 'fault', 'evidence'), [
+    (20, 'replace', 'replacements'),
+    (22, 'replace', 'replacements'),
+    (22, 'bound_replace', 'stamp'),
+    (22, 'touch', 'stamp'),
+])
+def test_rejects_silent_checkpoint_changes(monkeypatch, sample, fault, evidence):
+    save = CampaignMemory.save
+    replace = os.replace
+    index = -1
+
+    def faulty(self, path):
+        nonlocal index
+        index += 1
+        save(self, path)
+        if index != sample:
+            return
+        info = path.stat()
+        if fault == 'touch':
+            os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns + 5_000_000_000))
+        else:
+            sibling = path.with_suffix('.copy')
+            sibling.write_bytes(path.read_bytes())
+            os.utime(sibling, ns=(info.st_atime_ns, info.st_mtime_ns))
+            # A previously bound reference bypasses the benchmark's wrapper.
+            install = replace if fault == 'bound_replace' else os.replace
+            install(sibling, path)
+
+    monkeypatch.setattr(CampaignMemory, 'save', faulty)
+    with pytest.raises(RuntimeError, match=f'{evidence} .*at sample {sample}$'):
+        benchmark.run(23)
+    assert os.replace is replace
