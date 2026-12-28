@@ -95,6 +95,8 @@ def test_rejects_file_sync_in_place_of_directory_sync(monkeypatch):
 
 @pytest.mark.parametrize(('sample', 'fault', 'evidence'), [
     (20, 'replace', 'replacements'),
+    (20, 'bound_replace', 'stamp'),
+    (20, 'touch', 'stamp'),
     (22, 'replace', 'replacements'),
     (22, 'bound_replace', 'stamp'),
     (22, 'touch', 'stamp'),
@@ -123,5 +125,5 @@ def test_rejects_silent_checkpoint_changes(monkeypatch, sample, fault, evidence)
 
     monkeypatch.setattr(CampaignMemory, 'save', faulty)
     with pytest.raises(RuntimeError, match=f'{evidence} .*at sample {sample}$'):
-        benchmark.run(23)
+        benchmark.run(sample + 1)
     assert os.replace is replace

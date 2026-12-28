@@ -40,10 +40,11 @@ def run(samples: int = 100) -> dict:
     original_replace = checkpoint.os.replace
 
     def replace(src, dst, **kwargs):
-        nonlocal replacements
+        nonlocal replacements, expected_stamp
         original_replace(src, dst, **kwargs)
         if os.path.abspath(os.fsdecode(dst)) == str(destination):
             replacements += 1
+            expected_stamp = _file_stamp(destination)
 
     def capture(value):
         counts['capture_calls'] += 1
@@ -82,7 +83,7 @@ def run(samples: int = 100) -> dict:
                 # A real authoritative change every tenth call; nine exact repeats.
                 memory.last_tick = index // 10
                 changed = index % 10 == 0
-                previous_stamp = None if changed else _file_stamp(destination)
+                expected_stamp = None if changed else _file_stamp(destination)
                 replacements = 0
                 before = counts.copy()
                 wall_start, cpu_start = time.perf_counter_ns(), time.process_time_ns()
@@ -116,7 +117,7 @@ def run(samples: int = 100) -> dict:
                         raise RuntimeError(f'Observed {key} disagree at sample {index}')
                 if replacements != int(changed):
                     raise RuntimeError(f'Checkpoint replacements disagree at sample {index}')
-                if not changed and _file_stamp(destination) != previous_stamp:
+                if _file_stamp(destination) != expected_stamp:
                     raise RuntimeError(f'Checkpoint stamp changed at sample {index}')
                 counts[metrics['status']] += 1
                 if metrics['status'] == 'written':
