@@ -40,7 +40,7 @@ def _owned_samples(snapshot) -> dict | None:
     for role, machine in entities.items():
         if not isinstance(machine, dict):
             continue
-        burner = machine.get('name') in BURNERS
+        burner = isinstance(machine.get('name'), str) and machine['name'] in BURNERS
         # The boiler is tracked only through its canonical campaign role. Do
         # not let another boiler-shaped entity or an alias add a second sample
         # to the power-service estimate.
@@ -60,6 +60,21 @@ def _owned_samples(snapshot) -> dict | None:
             return None  # An alias is not a second independent measurement.
         result[unit] = value
         if len(result) > MAX_CONSUMERS:
+            return None
+    # Check every alias of a tracked unit, including rows with another type.
+    for machine in entities.values():
+        if not isinstance(machine, dict):
+            continue
+        unit = machine.get('unit_number')
+        if type(unit) is not int or unit not in result:
+            continue
+        fuel, point = machine.get('fuel'), machine.get('position')
+        if (not isinstance(fuel, dict) or type(fuel.get('coal', 0)) is not int
+                or not isinstance(point, dict)
+                or any(type(point.get(k)) not in {int, float} or not math.isfinite(point[k])
+                       for k in ('x', 'y'))
+                or (machine.get('name'), point['x'], point['y'], fuel.get('coal', 0))
+                != result[unit]):
             return None
     return result
 
@@ -104,7 +119,8 @@ class FuelHistory:
                 drops = sum(left[1] > right[1] for left, right in zip(samples, list(samples)[1:]))
                 if span >= MIN_SPAN_TICKS and drops >= 2 and fuel > 0:
                     rates[unit] = {'rate_per_tick': (samples[0][1] - samples[-1][1]) / span,
-                                   'span_ticks': span, 'samples': len(samples)}
+                                   'span_ticks': span, 'samples': len(samples),
+                                   'consumer': value}
         snapshot._fuel_service_history = {'schema': 1, 'context': identity,
                                           'observed_tick': snapshot.tick,
                                           'basis': BASIS, 'rates': rates}
@@ -119,8 +135,12 @@ def estimated_rate(snapshot, unit: int) -> float | None:
             or evidence.get('context') != identity or evidence.get('observed_tick') != snapshot.tick
             or evidence.get('basis') != BASIS or not isinstance(evidence.get('rates'), dict)):
         return None
+    values = _owned_samples(snapshot)
+    if type(unit) is not int or values is None or unit not in values:
+        return None
     row = evidence['rates'].get(unit)
-    if (not isinstance(row, dict) or type(row.get('samples')) is not int
+    if (not isinstance(row, dict) or row.get('consumer') != values[unit]
+            or type(row.get('samples')) is not int
             or not 3 <= row['samples'] <= MAX_SAMPLES
             or type(row.get('span_ticks')) is not int
             or not MIN_SPAN_TICKS <= row['span_ticks'] <= MAX_GAP_TICKS * MAX_SAMPLES
