@@ -2,22 +2,24 @@
 from __future__ import annotations
 
 import math
+import sys
 import time
 from collections import Counter, deque
 from copy import deepcopy
 from fractions import Fraction
 
+MAX_FINITE = int(sys.float_info.max)
 SCIENCE = {"automation-science-pack", "logistic-science-pack", "chemical-science-pack",
            "military-science-pack", "production-science-pack", "utility-science-pack", "space-science-pack"}
 
 
+def in_float_range(value):
+    # Conversion can round values just beyond either limit back into range.
+    return -MAX_FINITE <= value <= MAX_FINITE
+
+
 def finite_number(value):
-    if type(value) not in {int, float}:
-        return False
-    try:
-        return math.isfinite(value)
-    except OverflowError:
-        return False
+    return type(value) in {int, float} and in_float_range(value)
 
 
 def counts(value):
@@ -46,20 +48,22 @@ def science_total(delta):
         return None
     try:
         total = sum((Fraction(v) for k, v in delta.items() if k in SCIENCE), Fraction())
-        float(total)  # Check the total's representable range before calculating rates.
     except OverflowError:
         return None
-    return total
+    return total if in_float_range(total) else None
 
 
 def rate(total, denominator, scale=1):
     if total is None or not denominator:
         return None
     try:
-        result = float(Fraction(total) * scale / Fraction(denominator))
+        exact = Fraction(total) * scale / Fraction(denominator)
     except (OverflowError, ValueError):
         return None
-    return result if math.isfinite(result) and (result != 0 or total == 0) else None
+    if not in_float_range(exact):
+        return None
+    result = float(exact)
+    return result if result != 0 or exact == 0 else None
 
 
 class ReplenishmentHistory:

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from jev_factorio.campaign_progress import ProgressMonitor, rate
+from jev_factorio.campaign_progress import ProgressMonitor, rate, science_total
 
 
 class Clock:
@@ -110,8 +110,7 @@ def test_subnormal_per_decision_rate_is_unknown_when_it_underflows():
 
 @pytest.mark.parametrize(('packs', 'expected'), [
     ({'automation-science-pack': 2**53 + 1, 'logistic-science-pack': 1}, 2**53 + 2),
-    ({'automation-science-pack': int(sys.float_info.max) + 2**969,
-      'logistic-science-pack': 2**969}, None),
+    ({'automation-science-pack': int(sys.float_info.max), 'logistic-science-pack': 1}, None),
     ({'automation-science-pack': 2**53 + 1, 'logistic-science-pack': 1.0}, 2**53 + 2),
 ])
 def test_science_totals_preserve_exact_counts_and_detect_overflow(packs, expected):
@@ -160,17 +159,50 @@ def test_mixed_counter_types_preserve_one_pack_and_plate_gain(start, end):
     assert not row['no_material_progress_alert']
 
 
-@pytest.mark.parametrize(('baseline', 'extra'), [(0.0, 0), (0.5, 1)])
-def test_mixed_counter_overflow_before_rounding_report_deltas(baseline, extra):
+@pytest.mark.parametrize('baseline', [0.0, 0.5])
+def test_mixed_counter_overflow_before_rounding_report_deltas(baseline):
     clock = Clock(); monitor = ProgressMonitor(window_seconds=60, clock=clock); s = state()
     pack = 'automation-science-pack'
     s.factory['consumed'] = {pack: baseline}
     update(monitor, s, {pack: baseline})
     clock.value = 60; s.tick += 1
-    packs = {pack: int(sys.float_info.max) + 2**969, 'logistic-science-pack': 2**969 + extra}
+    packs = {pack: int(sys.float_info.max), 'logistic-science-pack': 1}
     s.factory['consumed'] = packs
     row = update(monitor, s, packs)
     assert row['science_consumed_per_actor_minute'] is None
     assert row['science_consumed_per_decision'] is None
     assert row['science_delivered_per_actor_minute'] is None
     assert not row['no_science_consumption_alert']
+
+
+@pytest.mark.parametrize('extra', [0, 1])
+def test_integer_counter_limit_controls_zero_evidence_and_alerts(extra):
+    clock = Clock(); monitor = ProgressMonitor(window_seconds=60, clock=clock); s = state()
+    reading = int(sys.float_info.max) + extra
+    packs = {'automation-science-pack': reading}
+    s.factory['consumed'] = packs
+    s.factory['produced'] = {'iron-plate': reading}
+    update(monitor, s, packs)
+    clock.value = 60; s.tick += 1
+    row = update(monitor, s, packs)
+    expected = {} if extra == 0 else None
+    assert row['consumed_delta'] == row['verified_lab_delivery_delta'] == expected
+    assert row['produced_delta'] == expected
+    assert row['no_science_consumption_alert'] == (extra == 0)
+    assert row['no_material_progress_alert'] == (extra == 0)
+
+
+@pytest.mark.parametrize('sign', [1, -1])
+def test_rate_checks_exact_range_before_rounding(sign):
+    half = int(sys.float_info.max) // 2
+    assert rate(sign * half, 30, 60) == sign * sys.float_info.max
+    assert rate(sign * (half + 1), 30, 60) is None
+
+
+@pytest.mark.parametrize('sign', [1, -1])
+def test_science_total_checks_both_limits_before_rate_scaling(sign):
+    limit = sign * int(sys.float_info.max)
+    packs = {'automation-science-pack': limit}
+    assert science_total(packs) == limit
+    packs['logistic-science-pack'] = sign
+    assert science_total(packs) is None
