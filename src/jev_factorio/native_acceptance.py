@@ -359,10 +359,12 @@ def experiment(directories: list[Path], useful_item: str) -> dict:
                 elif a['native_ticks'] <= 0 or b['native_ticks'] <= 0:
                     reasons.append('zero_simulation_horizon')
                 else:
-                    # Preserve integer precision and the exact value of finite floats.
+                    # Preserve the exact values of both counters and horizons.
                     an, ad = av.as_integer_ratio()
                     bn, bd = bv.as_integer_ratio()
-                    if bn * ad * a['native_ticks'] < an * bd * b['native_ticks']:
+                    ahn, ahd = a['native_ticks'].as_integer_ratio()
+                    bhn, bhd = b['native_ticks'].as_integer_ratio()
+                    if bn * ad * ahn * bhd < an * bd * bhn * ahd:
                         reasons.append(label + '_rate_regressed')
             ag, bg = a['goal_first_observed_elapsed_ticks'], b['goal_first_observed_elapsed_ticks']
             if ag is not None and (bg is None or bg > ag): reasons.append('next_goal_slower_or_unobserved')
