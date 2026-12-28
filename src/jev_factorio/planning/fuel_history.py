@@ -7,8 +7,9 @@ reservations, receipt checks and native preconditions still own every transfer.
 """
 from __future__ import annotations
 
-import math
 from collections import deque
+
+from .service_policy import position
 
 MAX_ENTITIES = 512
 MAX_CONSUMERS = 64
@@ -51,9 +52,7 @@ def _owned_samples(snapshot) -> dict | None:
         point = machine.get('position')
         if (type(unit) is not int or unit <= 0 or not isinstance(fuel, dict)
                 or type(fuel.get('coal', 0)) is not int or fuel.get('coal', 0) < 0
-                or not isinstance(point, dict)
-                or any(type(point.get(k)) not in {int, float} or not math.isfinite(point[k])
-                       for k in ('x', 'y'))):
+                or not isinstance(point, dict) or position(point) is None):
             return None
         value = (machine['name'], point['x'], point['y'], fuel.get('coal', 0))
         if unit in result and result[unit] != value:
@@ -70,9 +69,7 @@ def _owned_samples(snapshot) -> dict | None:
             continue
         fuel, point = machine.get('fuel'), machine.get('position')
         if (not isinstance(fuel, dict) or type(fuel.get('coal', 0)) is not int
-                or not isinstance(point, dict)
-                or any(type(point.get(k)) not in {int, float} or not math.isfinite(point[k])
-                       for k in ('x', 'y'))
+                or not isinstance(point, dict) or position(point) is None
                 or (machine.get('name'), point['x'], point['y'], fuel.get('coal', 0))
                 != result[unit]):
             return None
@@ -145,6 +142,6 @@ def estimated_rate(snapshot, unit: int) -> float | None:
             or type(row.get('span_ticks')) is not int
             or not MIN_SPAN_TICKS <= row['span_ticks'] <= MAX_GAP_TICKS * MAX_SAMPLES
             or type(row.get('rate_per_tick')) not in {int, float}
-            or not math.isfinite(row['rate_per_tick']) or not 0 < row['rate_per_tick'] <= 1):
+            or not 0 < row['rate_per_tick'] <= 1):
         return None
     return float(row['rate_per_tick'])
