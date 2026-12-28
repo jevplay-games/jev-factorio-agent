@@ -33,7 +33,11 @@ The existing persistent attempt ledger owns source identity, deduplication and
 the maximum three unseen candidate batches per unchanged state. Each batch can
 make at most one assessment and one choice call. Its prepared request, plans,
 session, target, source, confidence floor and request budget are bound to the
-phase record and cross-checked against the outer ledger.
+phase record and cross-checked against the outer ledger. The saved answer
+precision must match the current client before any remaining assessment or
+choice request; clients without an explicit precision use zero. A mismatch
+leaves the saved responses intact. Already received answers retain their saved
+validation rules, and ambiguous pending calls remain held without replay.
 
 | Saved phase | Restart behavior |
 | --- | --- |
