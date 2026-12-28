@@ -114,3 +114,24 @@ def test_profile_history_keeps_latest_four(tmp_path):
     for _ in range(5):
         loop._observe("pre_dispatch_observe")
     assert loop._campaign_profiles == [{"observation": i} for i in (3, 4, 5, 6)]
+
+
+def test_two_stage_selection_keeps_latest_four_observations(tmp_path, monkeypatch):
+    import test_two_stage_controller as two_stage
+    from test_blocked_persistence import LiveMockBackend
+
+    class ProfiledBackend(LiveMockBackend):
+        def observe(self):
+            snapshot = super().observe()
+            self.last_observation_profile = {"observation": self.observations}
+            return snapshot
+
+    monkeypatch.setattr(two_stage, "HierarchicalLoop", campaign_loop_type(HierarchicalLoop))
+    backend = ProfiledBackend()
+    client = two_stage.LiveClient()
+    loop, _, _ = two_stage.campaign(tmp_path, monkeypatch, client=client, backend=backend)
+    record = loop.step()
+    assert len(client.calls) == 2
+    assert backend.actions == ["walk_to_coal"]
+    assert backend.observations == 7
+    assert record["observation_profiles"] == [{"observation": i} for i in (4, 5, 6, 7)]
