@@ -163,6 +163,13 @@ def validate_row(row: dict, route: str) -> None:
                 or (flow["method"] == "stoichiometric_balance" and flow["unattributed_loss"] != 0)
                 or flow["received"] > flow["sent"]):
             raise ValueError("Invalid solid-flow evidence")
+        # Ordinary sampling starts with an uncredited baseline, including any
+        # items already in transit. Coal can first advance at its baseline tick.
+        baseline_sample = int(flow["method"] == "exclusive_mined_coal_lower_bound")
+        if (flow["positive_samples"] > flow["received"]
+                or flow["positive_samples"] > flow["last_positive_tick"] - flow["first_tick"] + baseline_sample
+                or (flow["positive_samples"] == 0 and flow["last_positive_tick"] != flow["first_tick"])):
+            raise ValueError("Impossible solid-flow sample history")
 
 
 
