@@ -41,8 +41,9 @@ from .planning.goals import GOALS, completed, goal_order
 from .skills import Plan, compile_plans
 from .state import GameSnapshot
 from .provenance import gameplay_context
-from .telemetry import (DISPATCH_STAGES, DispatchCancelledBeforeEntry, error_code, fingerprint,
-                        make_attempt, phase, utc_now, validate_phase)
+from .telemetry import (DISPATCH_STAGES, MAX_PHASE_EVENTS, DispatchCancelledBeforeEntry,
+                        error_code, fingerprint, make_attempt, phase, trim_phases, utc_now,
+                        validate_phase)
 from .wait_record_codec import Encoder as WaitRecordEncoder, encode_line as encode_wait_line
 
 
@@ -546,6 +547,7 @@ class HierarchicalLoop(AgentLoop):
         self._process_id = uuid4().hex
         self._attempt_clock: tuple[str, float] | None = None
         self._phases: list[dict] = []
+        self._phases_truncated = False
         self._persistence_failed = False
         from .operational_safety import RuntimeSafety
         self._safety = RuntimeSafety(self.checkpoint, outputs=(
@@ -3020,7 +3022,9 @@ class HierarchicalLoop(AgentLoop):
             return  # Preserve the original recording error and prepared checkpoint.
         validate_phase(event)
         self._phases.append(deepcopy(event))
-        self._phases = self._phases[-64:]
+        if self._phases_truncated or len(self._phases) > MAX_PHASE_EVENTS:
+            self._phases_truncated = True
+            trim_phases(self._phases)
         if self.memory is not None and self.memory.attempt is not None:
             if event["stage"] in DISPATCH_STAGES:
                 self.memory.attempt["dispatch_phases"][event["stage"]] = deepcopy(event)
@@ -3339,7 +3343,8 @@ class HierarchicalLoop(AgentLoop):
                           if decision and decision.model_called else None),
                 "pending": deepcopy(self.memory.pending), "history": deepcopy(self.memory.history[-8:]),
                 "process_id": self._process_id, "recorded_at_utc": utc_now(),
-                "phases": deepcopy(self._phases), "attempt": deepcopy(self.memory.attempt),
+                "phases": deepcopy(self._phases), "phases_truncated": self._phases_truncated,
+                "attempt": deepcopy(self.memory.attempt),
                 "performance": self._performance.snapshot(),
                 "capacity_evidence": deepcopy(getattr(after or before, "_capacity_evidence", {})),
                 "attempt_outcomes": deepcopy(self.memory.attempt_outcomes[-8:]),
@@ -4261,6 +4266,7 @@ class HierarchicalLoop(AgentLoop):
         self._planning_diagnostics = {}
         self._trace.observation_phase = "before_decision"
         self._phases = []
+        self._phases_truncated = False
         from .performance import PerformanceCounters
         self._performance = PerformanceCounters()
         self._trace.metrics = self._performance if self.factory_scheduling == "ready-work" else None
