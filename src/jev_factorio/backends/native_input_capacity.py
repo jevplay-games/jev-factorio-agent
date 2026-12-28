@@ -194,6 +194,13 @@ def _integer(value: Any, label: str, maximum: int = 2**53 - 1) -> int:
     return value
 
 
+def _unit(value: Any, label: str) -> int:
+    unit = _integer(value, label)
+    if unit == 0:
+        raise ValueError(f'Invalid native receiver capacity {label}')
+    return unit
+
+
 def _mapping(value: Any, label: str, maximum: int = 4096) -> dict:
     if value == []:
         value = {}
@@ -280,6 +287,7 @@ def decode(raw: str, snapshot: dict, catalog: Any) -> dict | None:
             or not isinstance(sources, dict)):
         raise ValueError('Native receiver capacity ownership is stale')
     decoded: dict[str, dict] = {}
+    seen_units: set[int] = set()
     for role, receiver in receivers.items():
         if not isinstance(role, str) or not role.startswith('recipe:'):
             raise ValueError('Invalid native receiver capacity role')
@@ -289,8 +297,8 @@ def decode(raw: str, snapshot: dict, catalog: Any) -> dict | None:
         if (not isinstance(receiver, dict) or set(receiver) != {
                 'unit_number', 'name', 'type', 'burner', 'surface_index',
                 'force_index', 'items'}
-                or type(receiver['unit_number']) is not int or receiver['unit_number'] <= 0
-                or receiver['unit_number'] != entity.get('unit_number')
+                or _unit(receiver['unit_number'], 'receiver unit')
+                != _unit(entity.get('unit_number'), 'entity unit')
                 or receiver['name'] != entity.get('name')
                 or receiver['type'] != expected_type
                 or _integer(receiver['surface_index'], 'source surface') != value['surface_index']
@@ -301,8 +309,11 @@ def decode(raw: str, snapshot: dict, catalog: Any) -> dict | None:
             raise ValueError('Native receiver capacity source identity changed')
         source = sources.get(role) if isinstance(sources, dict) else None
         if (not isinstance(source, dict) or source.get('state') != 'owned'
-                or source.get('source_unit') != receiver['unit_number']):
+                or _unit(source.get('source_unit'), 'source unit') != receiver['unit_number']):
             raise ValueError('Native receiver capacity source is not currently owned')
+        if receiver['unit_number'] in seen_units:
+            raise ValueError('Native receiver capacity unit has multiple roles')
+        seen_units.add(receiver['unit_number'])
         items = _mapping(receiver['items'], 'receiver items', MAX_ITEMS)
         if set(items) != set(positive_items):
             raise ValueError('Native receiver capacity item coverage changed')

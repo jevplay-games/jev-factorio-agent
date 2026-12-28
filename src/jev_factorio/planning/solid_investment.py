@@ -117,6 +117,7 @@ def service_cost(row, outcomes, now_tick: int) -> tuple[int, str, dict]:
         receipt = outcome["receipt"]
         prefix = receipt[:-len(suffix)] if receipt.endswith(suffix) else ""
         if (not prefix.isascii() or not prefix.isdigit() or len(prefix) > 16
+                or (len(prefix) > 1 and prefix[0] == "0")
                 or not 0 <= int(prefix) <= start or start < last_finish):
             continue
         if (outcome["origin"] != "new" or outcome["outcome"] != "verified"

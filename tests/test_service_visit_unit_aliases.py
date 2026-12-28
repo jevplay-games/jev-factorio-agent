@@ -48,6 +48,19 @@ def test_selected_alias_fuel_step_is_preserved_and_not_repeated():
     assert visit.materials['service_visit']['unit_numbers'] == [17, 17, 18]
 
 
+def test_alias_refill_is_deduplicated_and_capped_by_observed_capacity():
+    state, _, row, planner, first = visit_fixture()
+    alias = alias_source(state, row)
+    for role in (alias, row['source']):
+        state.factory['entities'][role]['fuel_insertable'] = {'coal': 3}
+    visit = service_visit(planner, first, max_steps=4)
+    coal = [step for step in visit.steps if step.parameters['item'] == 'coal']
+    assert visit.steps[0] == first.steps[0]
+    assert len(coal) == 1
+    assert coal[0].parameters['quantity'] == 3
+    assert coal[0].costs == {'coal': 3}
+
+
 @pytest.mark.parametrize('invalid', ['conflicting_fuel', 'missing_unit', 'conflicting_unit'])
 def test_ambiguous_alias_fuel_is_not_appended(invalid):
     state, data, row, planner, first = visit_fixture()
