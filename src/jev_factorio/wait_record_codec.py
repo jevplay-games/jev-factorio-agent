@@ -473,7 +473,7 @@ class Decoder:
                 if scope is not None and _anchor_eligible(wire):
                     self.anchor = copy.deepcopy(wire)
                     self.anchor_hash = digest(wire)
-                    self.scope = scope
+                    self.scope = _scope(self.channel, self.anchor)
                     self.rows_since_anchor = 0
                     self.bytes_since_anchor = raw_size
                     self.last_was_anchor = True
