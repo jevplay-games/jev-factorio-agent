@@ -1154,10 +1154,13 @@ def analyze_rows(rows: list[dict], trial: dict, initial: dict, final: dict) -> d
             observed_consumed = dict(consumed_now)
             completed_now = state.get('researched')
             if (not isinstance(completed_now, list) or len(completed_now) > 4096
-                    or any(not isinstance(v, str) or len(v) > 128 for v in completed_now)):
+                    or any(not isinstance(v, str) or len(v) > 128
+                           or not any(char.isalnum() for char in v) for v in completed_now)
+                    or len(set(completed_now)) != len(completed_now)):
                 raise ValueError('Invalid research completion evidence')
-            reject(not observed_research <= set(completed_now), 'research_completion_regressed')
-            observed_research = set(completed_now)
+            completed_now = set(completed_now)
+            reject(not observed_research <= completed_now, 'research_completion_regressed')
+            observed_research = completed_now
             research_now, progress_now = factory.get('research'), factory.get('research_progress')
             if isinstance(research_now, str) and research_now and _number(progress_now, 0, 1):
                 reject(progress_now < observed_progress.get(research_now, 0), 'research_progress_regressed')
@@ -1219,10 +1222,7 @@ def analyze_rows(rows: list[dict], trial: dict, initial: dict, final: dict) -> d
             increment = sum(max(0, consumed.get(p, 0) - (previous_consumed or consumed).get(p, 0)) for p in trial['science_packs'])
             consumptions = Counter({p: consumed.get(p, 0) - first_consumed.get(p, 0) for p in trial['science_packs']})
             previous_consumed = dict(consumed)
-            completed = state.get('researched')
-            if not isinstance(completed, list) or any(not isinstance(v, str) or len(v) > 128 for v in completed):
-                raise ValueError('Invalid research completion evidence')
-            completed = set(completed)
+            completed = completed_now
             reject(not researched_before <= completed, 'research_completion_regressed')
             research = factory.get('research')
             progress = factory.get('research_progress')
