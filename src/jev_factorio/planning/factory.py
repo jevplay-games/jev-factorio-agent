@@ -10,7 +10,7 @@ import math
 from copy import deepcopy
 from dataclasses import asdict, replace
 
-from ..factory_contract import connected
+from ..factory_contract import canonical_resource_site, connected
 from ..skills import Plan, Step, compile_plans
 from ..state import GameSnapshot
 from .catalog import Catalog
@@ -242,12 +242,18 @@ class FactoryPlanner:
             # chooses any later tree normally.
             quantity = 1 if item == "wood" else min(50, missing)
             target = have + quantity
+            targets = self.factory.get("fair_resource_targets")
+            evidence = targets.get(item) if isinstance(targets, dict) else None
+            site = canonical_resource_site(evidence, item) if item == "wood" else None
+            if item == "wood" and site is None:
+                return self._explore(item)
             identity = self._fair_resource_identity(item, target)
             if identity is None:
                 return self._explore(item)
             plan = self._plan(
                 "factory_gather", "inventory", item, target,
-                parameters={"resource": item, "quantity": quantity}, timeout=18000,
+                parameters={"resource": item, "quantity": quantity,
+                            **({"site": site} if item == "wood" else {})}, timeout=18000,
                 description=f"Gather {quantity} observed {item}; inventory target {target}",
                 identity=identity,
             )

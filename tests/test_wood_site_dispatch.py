@@ -1,0 +1,249 @@
+from copy import deepcopy
+from types import SimpleNamespace
+
+import pytest
+
+from jev_factorio.backends.native_factory import NativeFactory
+from jev_factorio.factory_contract import allowed, validate_command
+from jev_factorio.planning.factory import FactoryPlanner
+from test_factory import catalog, snapshot
+
+SITE = {"name": "tree-01", "surface_index": 1, "position": {"x": 512.0, "y": 0.0}}
+
+
+def planned():
+    state = snapshot(inventory={"wood": 12}, nearby_resources={"wood": 512})
+    state.factory["fair_resource_targets"] = {"wood": deepcopy(SITE)}
+    return state, FactoryPlanner(catalog(), state, "iron_smelting")._need("wood", 20)
+
+
+def test_plan_binds_site_and_checks_fresh_evidence_and_headroom():
+    state, plan = planned()
+    step = plan.steps[0]
+    assert step.parameters == {"resource": "wood", "quantity": 1, "site": SITE}
+    assert step.allowed(state)
+    for site in ({**SITE, "name": "tree-02"}, {**SITE, "surface_index": 2},
+                 {**SITE, "position": {"x": 640, "y": 8}}, None):
+        state.factory["fair_resource_targets"] = {"wood": site}
+        assert not step.allowed(state)
+    state.factory["fair_resource_targets"] = {"wood": deepcopy(SITE)}
+    state.factory["inventory_insertable"] = {"wood": 0}
+    assert not step.allowed(state)
+    assert not allowed("factory_gather", {"resource": "wood", "quantity": 1}, state)
+
+
+@pytest.mark.parametrize("site", [
+    {}, {**SITE, "name": " "}, {**SITE, "name": "x" * 129},
+    {**SITE, "surface_index": True}, {**SITE, "surface_index": 0},
+    {**SITE, "position": {"x": float("nan"), "y": 0}},
+    {**SITE, "position": {"x": True, "y": 0}}, {**SITE, "extra": 1},
+])
+def test_invalid_site_rejected(site):
+    with pytest.raises(ValueError):
+        validate_command("factory_gather", {"resource": "wood", "quantity": 1, "site": site})
+
+
+def test_native_dispatch_uses_bound_site_and_refuses_conflicting_cache():
+    state, plan = planned()
+    calls = []
+    fair = SimpleNamespace(harvest_bound_wood=lambda *args: calls.append(args) or 1)
+    backend = SimpleNamespace(_tools=None, _fair=fair, _resources={"wood": SimpleNamespace(x=512, y=0)})
+    factory = object.__new__(NativeFactory)
+    factory.backend = backend
+    assert factory.execute("factory_gather", plan.steps[0].parameters) == "Harvested 1 wood"
+    assert len(calls) == 1 and calls[0][:2] == ("tree-01", 1) and calls[0][3] == 1
+    backend._resources["wood"] = SimpleNamespace(x=640, y=8)
+    with pytest.raises((ValueError, RuntimeError)):
+        factory.execute("factory_gather", plan.steps[0].parameters)
+    with pytest.raises((ValueError, RuntimeError)):
+        factory.execute("factory_gather", {"resource": "wood", "quantity": 1})
+    assert len(calls) == 1
+
+
+class DiscoveredBackend:
+    def __init__(self, monkeypatch, sites, *, fail=False):
+        import json
+        import sys
+        import types
+        from dataclasses import dataclass
+
+        @dataclass
+        class Position:
+            x: float
+            y: float
+
+        env = types.ModuleType("fle.env")
+        env.Position = Position
+        env.Resource = SimpleNamespace(Water="water", CrudeOil="oil")
+        monkeypatch.setitem(sys.modules, "fle", types.ModuleType("fle"))
+        monkeypatch.setitem(sys.modules, "fle.env", env)
+        self.sites, self.fail, self.observations = sites, fail, 0
+        self.harvests = []
+        self.state, self.plan = planned()
+        self.state.inventory["coal"] = 5
+        self.state.placed_entities = ["burner-mining-drill"]
+        self.state.drill_output_connected = True
+        self.state.drill_status = "working"
+        self.state.iron_ore_collected = 5
+        self._resources, self._drill = {}, None
+        self._tools = SimpleNamespace(nearest=lambda _: Position(1, 1))
+        self._fair = SimpleNamespace(call=self.discover, harvest_bound_wood=self.harvest)
+        self.native = object.__new__(NativeFactory)
+        self.native.backend = self
+        self.native.catalog = catalog()
+        self.native.command = lambda _: json.dumps({
+            "tick": self.state.tick, "entities": {}, "researched": [],
+            "rockets_launched": 0, "rocket_baseline": 0,
+            "player_connected": True, "player_bound": True, "crafting_queue": 0,
+            "receipts": {}, "produced": {}, "exploration_radius": 32,
+        })
+
+    def enable_factory(self):
+        return catalog()
+
+    def discover(self, action, resource, origin, radius):
+        assert action == "discover_mine_target" and radius == 1024
+        if resource != "wood":
+            return {}
+        site = self.sites[min(self.observations - 1, len(self.sites) - 1)]
+        return deepcopy(site) if site else {}
+
+    def observe(self):
+        self.observations += 1
+        self.state.tick += 1
+        return self.native.observe(deepcopy(self.state))
+
+    def harvest(self, name, surface, position, quantity):
+        self.harvests.append((name, surface, position.x, position.y, quantity))
+        if self.fail:
+            raise RuntimeError("Synthetic lost native reply")
+        self.state.inventory["wood"] += 1
+        return 1
+
+    def execute(self, action, parameters):
+        return self.native.execute(action, parameters)
+
+    def act(self, action):
+        assert action == "idle"
+        return "Observation wait"
+
+
+def saved_controller(tmp_path, backend, plan):
+    from jev_factorio.controller import HierarchicalLoop
+    from jev_factorio.memory import CampaignMemory
+
+    path = tmp_path / "checkpoint.json"
+    CampaignMemory(session_id="test-factory", target="iron_smelting",
+                   active_goal="iron_smelting", active_plan=plan.to_dict(),
+                   completed_goals={"stockpile_fuel": 10, "bootstrap_mining": 10},
+                   last_tick=10).save(path)
+    return HierarchicalLoop(backend, policy="deterministic", target="iron_smelting",
+                            checkpoint=str(path), resume_controller=True, tick_seconds=0)
+
+
+@pytest.mark.parametrize("changed", [
+    {"name": "tree-02", "surface_index": 1, "position": {"x": 640, "y": 8}},
+    {**SITE, "name": "tree-02"}, {**SITE, "surface_index": 2},
+    {**SITE, "position": {"x": 640, "y": 8}}, None,
+])
+def test_retained_checkpoint_rechecks_fresh_discovery_without_dispatch(tmp_path, monkeypatch, changed):
+    backend = DiscoveredBackend(monkeypatch, [SITE, changed])
+    controller = saved_controller(tmp_path, backend, backend.plan)
+    record = controller.step()
+    assert record["action"] == "observe"
+    assert not backend.harvests
+    assert controller.memory.pending is None
+    assert controller.memory.failures == {backend.plan.id: 1}
+    if changed:
+        state, _ = planned()
+        state.factory["fair_resource_targets"]["wood"] = changed
+        other = FactoryPlanner(catalog(), state, "iron_smelting")._need("wood", 20)
+        assert controller.memory.failures.get(other.id, 0) == 0
+
+
+def test_retained_checkpoint_dispatches_same_distant_site(tmp_path, monkeypatch):
+    backend = DiscoveredBackend(monkeypatch, [SITE])
+    controller = saved_controller(tmp_path, backend, backend.plan)
+    record = controller.step()
+    assert record["verified"]
+    assert backend.harvests == [("tree-01", 1, 512.0, 0.0, 1)]
+    assert not controller.memory.failures
+
+
+def test_ambiguous_native_failure_survives_reload_without_redispatch(tmp_path, monkeypatch):
+    backend = DiscoveredBackend(monkeypatch, [SITE], fail=True)
+    controller = saved_controller(tmp_path, backend, backend.plan)
+    record = controller.step()
+    assert record["outcome"] == "Ambiguous dispatch; verification required"
+    assert controller.memory.pending["dispatch"] == "ambiguous"
+    from jev_factorio.controller import HierarchicalLoop
+    resumed = HierarchicalLoop(backend, policy="deterministic", target="iron_smelting",
+                               checkpoint=str(tmp_path / "checkpoint.json"),
+                               resume_controller=True, tick_seconds=0)
+    resumed.step()
+    assert len(backend.harvests) == 1
+    assert resumed.memory.pending is not None
+    assert resumed.memory.active_plan["id"] == backend.plan.id
+
+
+def test_legacy_checkpoint_refuses_new_wood_dispatch(tmp_path, monkeypatch):
+    from dataclasses import replace
+    backend = DiscoveredBackend(monkeypatch, [SITE])
+    step = replace(backend.plan.steps[0], parameters={"resource": "wood", "quantity": 1})
+    legacy = replace(backend.plan, steps=(step,))
+    controller = saved_controller(tmp_path, backend, legacy)
+    record = controller.step()
+    assert record["action"] == "observe"
+    assert backend.harvests == [] and controller.memory.pending is None
+    assert controller.memory.failures == {legacy.id: 1}
+
+
+def test_ore_and_journaled_coal_keep_existing_dispatch(monkeypatch):
+    from jev_factorio.backends import native_attachment
+
+    calls = []
+    position = SimpleNamespace(x=2, y=3)
+    fair = SimpleNamespace(harvest=lambda *args: calls.append(args) or 3)
+    backend = SimpleNamespace(_tools=None, _fair=fair,
+                              _resources={"coal": position, "iron-ore": position},
+                              _native_attachment={})
+    factory = object.__new__(NativeFactory)
+    factory.backend = backend
+    commands = []
+    def command(script):
+        commands.append(script)
+        return '{"status":"complete","coal_before":2,"coal_after":5}'
+    factory.command = command
+    monkeypatch.setattr(native_attachment, "require_asset", lambda attachment, name: None)
+    assert factory.execute("factory_gather", {"resource": "coal", "quantity": 3,
+                                               "receipt": "coal-1"}) == "Harvested 3 coal"
+    assert len(commands) == 2 and ".begin(" in commands[0] and ".finish(" in commands[1]
+    assert factory.execute("factory_gather", {"resource": "iron-ore", "quantity": 3}) == "Harvested 3 iron-ore"
+    assert calls == [("coal", position, 3), ("iron-ore", position, 3)]
+
+
+def test_legacy_ambiguous_checkpoint_stays_available_for_reconciliation(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from jev_factorio.controller import HierarchicalLoop
+    from jev_factorio.memory import CampaignMemory
+    from jev_factorio.telemetry import make_attempt
+
+    backend = DiscoveredBackend(monkeypatch, [SITE])
+    step = replace(backend.plan.steps[0], parameters={"resource": "wood", "quantity": 1})
+    legacy = replace(backend.plan, steps=(step,))
+    pending = {"started_tick": 10, "polls": 0, "action": "factory_gather",
+               "dispatch": "ambiguous"}
+    memory = CampaignMemory(session_id="test-factory", target="iron_smelting",
+                            active_goal="iron_smelting", active_plan=legacy.to_dict(),
+                            completed_goals={"stockpile_fuel": 10, "bootstrap_mining": 10},
+                            pending=pending, reservations={legacy.id: {}}, last_tick=10)
+    memory.attempt = make_attempt(memory.session_id, memory.target, memory.active_plan,
+                                  0, pending, process_id="a" * 32)
+    path = tmp_path / "checkpoint.json"
+    memory.save(path)
+    controller = HierarchicalLoop(backend, policy="deterministic", target="iron_smelting",
+                                  checkpoint=str(path), resume_controller=True, tick_seconds=0)
+    controller.step()
+    assert not backend.harvests
+    assert controller.memory.pending["dispatch"] == "ambiguous"
+    assert controller.memory.active_plan["id"] == legacy.id
