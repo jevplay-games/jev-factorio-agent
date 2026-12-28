@@ -21,6 +21,10 @@ def finite(value) -> bool:
     return type(value) in {int, float} and math.isfinite(value)
 
 
+def _valid_tick(value) -> bool:
+    return type(value) is int and value >= 0
+
+
 def _sample(snapshot, catalog, role: str, machine: dict) -> dict | None:
     from .economics import solid_recipe
     recipe = catalog.recipes.get(machine.get('recipe', ''), {})
@@ -80,6 +84,15 @@ class CapacityHistory:
         self.latest: dict[str, dict] = {}
 
     def observe(self, snapshot, catalog) -> dict:
+        tick = getattr(snapshot, 'tick', None)
+        if not _valid_tick(tick):
+            self.rows.clear()
+            self.latest.clear()
+            self.session, self.last_tick = None, -1
+            evidence = {'schema': 1, 'session_id': snapshot.session_id, 'tick': tick,
+                        'basis': 'sampled_observations_not_continuous_utilization', 'producers': {}}
+            snapshot._capacity_evidence = evidence
+            return deepcopy(evidence)
         if snapshot.session_id != self.session or snapshot.tick < self.last_tick:
             self.rows.clear()
             self.latest.clear()
@@ -151,8 +164,10 @@ class CapacityHistory:
 def capacity_evidence(snapshot, catalog, role: str) -> dict | None:
     """Recheck freshness and live identity before accepting an optional investment."""
     data = getattr(snapshot, '_capacity_evidence', None)
-    if (not isinstance(data, dict) or data.get('schema') != 1 or data.get('session_id') != snapshot.session_id
-            or data.get('tick') != snapshot.tick):
+    tick = getattr(snapshot, 'tick', None)
+    if (not _valid_tick(tick) or not isinstance(data, dict) or not _valid_tick(data.get('tick'))
+            or data.get('schema') != 1 or data.get('session_id') != snapshot.session_id
+            or data.get('tick') != tick):
         return None
     row = data.get('producers', {}).get(role, {})
     try:
