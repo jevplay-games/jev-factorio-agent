@@ -7,6 +7,7 @@ an explicit selection, and cyclic production requires a different solver.
 from __future__ import annotations
 
 import math
+import sys
 from dataclasses import dataclass, field
 
 
@@ -15,7 +16,7 @@ def quantities(values: dict[str, float]) -> dict[str, float]:
     for name, value in values.items():
         if not isinstance(name, str) or not name or isinstance(value, bool):
             raise ValueError("Invalid material entry")
-        if not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        if not isinstance(value, (int, float)) or not 0 <= value <= sys.float_info.max:
             raise ValueError(f"Invalid quantity for {name}")
         result[name] = float(value)
     return result
@@ -89,7 +90,10 @@ def requirements(demand: dict[str, float], inventory: dict[str, float],
             result.shortages[item] = result.shortages.get(item, 0) + amount
             return
         recipe = choices[0]
-        count = math.ceil(amount / recipe.products[item])
+        required_batches = amount / recipe.products[item]
+        if not math.isfinite(required_batches):
+            raise ValueError(f"Nonfinite recipe batch count for {item}")
+        count = math.ceil(required_batches)
         for ingredient, required in sorted(recipe.ingredients.items()):
             consume(ingredient, required * count, (*path, item))
         result.batches[recipe.id] = result.batches.get(recipe.id, 0) + count

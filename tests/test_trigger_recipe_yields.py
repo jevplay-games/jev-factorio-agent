@@ -175,3 +175,34 @@ def test_fractional_input_is_subtracted_before_rounding_machine_shortfall(setup)
     furnace.update(recipe='iron-plate', crafting=True, input={'iron-ore': 1})
     _, machine = requirements(state, data, trigger)
     assert machine['machine_input_units_required_now'] == 6
+
+
+@pytest.mark.parametrize('output', [5e-324, 1e-310, 1e-10])
+def test_trigger_planner_rejects_unsupported_batch_count(setup, output):
+    state, data, _ = setup
+    data.recipes['iron-plate']['products'][0]['amount'] = output
+    planner = MiningOutpostPlanner(data, state, 'rocket_launch')
+    with pytest.raises(ValueError, match='batch count'):
+        planner._recipe('offshore-pump', ())
+
+
+@pytest.mark.parametrize('amount, stack', [
+    (5e-324, 50), (1e-10, 50), (1, 10**400), (1, 2**31), (1, True),
+    (10**400, 50),
+])
+def test_trigger_planner_rejects_unsupported_stack_calculation(setup, amount, stack):
+    state, data, trigger = setup
+    data.recipes['iron-plate']['ingredients'][0]['amount'] = amount
+    data.stack_sizes['iron-ore'] = stack
+    assert requirements(state, data, trigger)[1] is None
+    planner = MiningOutpostPlanner(data, state, 'rocket_launch')
+    with pytest.raises(ValueError):
+        planner._recipe('offshore-pump', ())
+
+
+def test_trigger_planner_rejects_oversized_buffer_during_ledger_capture(setup):
+    state, data, _ = setup
+    data.recipes['iron-plate']['ingredients'][0]['amount'] = 0.5
+    state.factory['entities']['recipe:iron-plate']['input']['iron-ore'] = 10**400
+    with pytest.raises(ValueError, match='Invalid quantity for iron-ore'):
+        MiningOutpostPlanner(data, state, 'rocket_launch')

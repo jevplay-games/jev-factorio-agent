@@ -3,16 +3,11 @@ from __future__ import annotations
 
 import math
 
-from .factory import recipe_batches
-
-
-# Keep derived quantities within the existing trigger counter's integer domain;
-# larger calculations are not evidence that an actionable quantity is known.
-_MAX_UNITS = 2**31 - 1
+from .factory import MAX_RECIPE_UNITS, recipe_batches, stack_batch_limit
 
 
 def _positive_number(value):
-    return (type(value) in {int, float} and 0 < value <= _MAX_UNITS
+    return (type(value) in {int, float} and 0 < value <= MAX_RECIPE_UNITS
             and (type(value) is int or math.isfinite(value)))
 
 
@@ -43,7 +38,7 @@ def _target_yield(recipe, item):
 
 def _bounded_ceil(value):
     result = math.ceil(value)
-    return result if 1 <= result <= _MAX_UNITS else None
+    return result if 1 <= result <= MAX_RECIPE_UNITS else None
 
 
 def current_trigger(snapshot, catalog, technology, outer_recipe):
@@ -160,7 +155,7 @@ def trigger_input_requirement(snapshot, catalog, trigger, resource, path):
     if type(batch_count) is not int or not 1 <= batch_count <= min(20, trigger['trigger_remaining_now']):
         return None
     try:
-        planned_batches = recipe_batches(batch_count, output, max_required=_MAX_UNITS)
+        planned_batches = recipe_batches(batch_count, output, max_required=MAX_RECIPE_UNITS)
     except ValueError:
         return None
     required = _bounded_ceil(ingredient * planned_batches)
@@ -238,23 +233,18 @@ def current_machine_input_requirement(snapshot, catalog, trigger, resource, path
     ingredient = ingredients[0].get('amount')
     buffered = machine['input'].get(resource, 0)
     if (not _positive_number(ingredient) or type(buffered) is not int
-            or not 0 <= buffered <= _MAX_UNITS):
+            or not 0 <= buffered <= MAX_RECIPE_UNITS):
         return None
     batches = requirement['planned_recipe_batches']
     # Match the native planner's per-ingredient stack cap so evidence does not
     # claim a larger single machine fill than its selected batch can require.
     for row in recipe['ingredients']:
         if row.get('type') == 'item':
-            amount = row.get('amount')
-            if not _positive_number(amount):
-                return None
             stack = catalog.stack_sizes.get(row.get('name'), 200)
-            if type(stack) is not int or not 1 <= stack <= _MAX_UNITS:
+            try:
+                batches = min(batches, stack_batch_limit(stack, row.get('amount')))
+            except ValueError:
                 return None
-            stack_batches = stack / amount
-            if stack_batches > _MAX_UNITS:
-                return None
-            batches = min(batches, max(1, math.floor(stack_batches)))
     planned_input = _bounded_ceil(ingredient * batches)
     if planned_input is None:
         return None
