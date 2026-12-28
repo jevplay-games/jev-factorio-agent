@@ -66,6 +66,22 @@ def test_fresh_observation_after_partial_pickup_transfers_existing_stock():
     assert second.materials['fuel_service']['observed_tick'] == state.tick
 
 
+def test_partial_pickup_lead_only_counts_new_coal_with_held_stock():
+    state, data = boiler_state(fuel=1)
+    state.factory['inventory_insertable'] = {'coal': 2}
+    state.inventory['coal'] = 3
+    plan = planner_for(state, data, held=2)._fuel('utility:boiler', ())
+    assert plan.steps[0].parameters['quantity'] == 2
+    assert plan.steps[0].threshold == 5
+    lead = plan.materials['fuel_service']['lead_ticks_estimate']
+    assert lead is not None
+
+    state.inventory['coal'] = 0
+    empty = planner_for(state, data)._fuel('utility:boiler', ())
+    assert empty.steps[0].parameters['quantity'] == 2
+    assert empty.materials['fuel_service']['lead_ticks_estimate'] == lead
+
+
 def test_capped_reserve_and_lead_reflect_actual_pickup():
     state, data = boiler_state(fuel=1)
     state.factory['research'] = ''

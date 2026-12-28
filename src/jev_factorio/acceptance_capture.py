@@ -34,6 +34,13 @@ FACTORY_FIELDS = set('tick entities produced consumed researched research resear
 DENIED = {'password', 'api_key', 'authorization', 'headers', 'environment', 'endpoint', 'endpoints',
           'prompt', 'prompts', 'questions', 'answers', 'request', 'response', 'raw_request', 'raw_response',
           'provider_body', 'provider_response', 'provider_request', 'access_token', 'refresh_token', 'secret'}
+# Fields emitted by SolidRouteMixin and the coal controller's record extras.
+EXPERIMENTAL_RECORD_FIELDS = set('solid_routes solid_route_evidence solid_route_fault solid_science_policy '
+    'solid_investment_evidence solid_funding_schema solid_funding coal_supply coal_supply_evidence '
+    'coal_supply_fault coal_kit_policy coal_kit_evidence coal_economic_admission coal_admission_evidence'.split())
+EXPERIMENTAL_CONFIGURATION_FIELDS = set('solid_routes solid_science_policy coal_supply coal_kit_policy '
+                                        'coal_economic_admission'.split())
+EXPERIMENTAL_NATIVE_FIELDS = {'solid_routes', 'coal_supply'}
 TRIAL_KEYS = {'schema', 'experiment_id', 'trial_id', 'pair_id', 'arm', 'expected_commit', 'expected_policy',
               'expected_model', 'initial_save_sha256', 'initial_checkpoint_sha256', 'vm_uuid',
               'production_vm_uuid', 'goal', 'configuration', 'expected_source_sha256'}
@@ -63,14 +70,14 @@ def project_record(row: dict, redactor: Redactor, counts: Counter) -> dict:
     # Never strip their ownership/flow evidence and certify the remaining record
     # under the older trial schema. A future capture version must preserve and
     # validate the complete treatment, native identities and immutable intent.
-    unsupported = bool({'solid_routes', 'solid_route_evidence', 'solid_route_fault', 'solid_science_policy', 'solid_investment_evidence'} & row.keys())
+    unsupported = bool(EXPERIMENTAL_RECORD_FIELDS & row.keys())
     for label in ('acceptance_configuration', 'campaign_treatment'):
         configuration = row.get(label)
-        unsupported |= isinstance(configuration, dict) and 'solid_routes' in configuration
+        unsupported |= isinstance(configuration, dict) and bool(EXPERIMENTAL_CONFIGURATION_FIELDS & configuration.keys())
     for label in ('state', 'after_state'):
         observation = row.get(label)
         factory = observation.get('factory') if isinstance(observation, dict) else None
-        unsupported |= isinstance(factory, dict) and 'solid_routes' in factory
+        unsupported |= isinstance(factory, dict) and bool(EXPERIMENTAL_NATIVE_FIELDS & factory.keys())
     if unsupported:
         raise ValueError('Experimental solid-route evidence requires a qualified acceptance schema')
     result = {key: deepcopy(row[key]) for key in RECORD_FIELDS if key in row}
@@ -157,8 +164,9 @@ def verify(directory: Path) -> dict:
     if directory.is_symlink(): raise ValueError('Capture directory cannot be a symlink')
     if {p.name for p in directory.iterdir()} != FILES | {'SHA256SUMS'}:
         raise ValueError('Unexpected or missing capture files')
+    checksum_bytes = stable_read(directory / 'SHA256SUMS')
     entries = {}
-    for line in stable_read(directory / 'SHA256SUMS').decode().splitlines():
+    for line in checksum_bytes.decode().splitlines():
         match = re.fullmatch(r'([0-9a-f]{64})  ([a-zA-Z0-9._-]+)', line)
         if not match or match[2] in entries: raise ValueError('Invalid checksum manifest')
         entries[match[2]] = match[1]
@@ -182,7 +190,9 @@ def verify(directory: Path) -> dict:
         raise ValueError('Capture record count mismatch')
     result = {name[:-5]: load_json(value) for name, value in content.items() if name.endswith('.json')}
     validate_trial(result['trial'])
-    result.update(rows=rows, bundle_sha256=sha256(stable_read(directory / 'SHA256SUMS')))
+    if stable_read(directory / 'SHA256SUMS') != checksum_bytes:
+        raise ValueError('Capture checksum file changed during verification')
+    result.update(rows=rows, bundle_sha256=sha256(checksum_bytes))
     return result
 
 

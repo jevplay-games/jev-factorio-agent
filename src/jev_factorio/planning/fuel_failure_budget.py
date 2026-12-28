@@ -9,6 +9,24 @@ PREFIX = 'factory:factory_gather:coal:target:'
 REMAINDER = re.compile(r':remainder-quantity:[1-9][0-9]*$')
 
 
+def _unique_object(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError('duplicate site field')
+        value[key] = item
+    return value
+
+
+def _finite_coordinate(value):
+    if type(value) not in {int, float}:
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 def _site(key: str):
     if not isinstance(key, str) or len(key) > 4096:
         return None
@@ -19,8 +37,8 @@ def _site(key: str):
     if not marker or not amount.isdigit():
         return None
     try:
-        value, end = json.JSONDecoder().raw_decode(encoded)
-    except (ValueError, TypeError):
+        value, end = json.JSONDecoder(object_pairs_hook=_unique_object).raw_decode(encoded)
+    except (ValueError, TypeError, RecursionError):
         return None
     if encoded[end:] and not REMAINDER.fullmatch(encoded[end:]):
         return None
@@ -28,8 +46,7 @@ def _site(key: str):
             or value['name'] != 'coal' or type(value['surface_index']) is not int
             or value['surface_index'] <= 0 or not isinstance(value['position'], dict)
             or set(value['position']) != {'x', 'y'}
-            or any(type(v) not in {int, float} or not math.isfinite(v)
-                   for v in value['position'].values())):
+            or any(not _finite_coordinate(v) for v in value['position'].values())):
         return None
     return value
 

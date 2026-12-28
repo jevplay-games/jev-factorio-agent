@@ -7,12 +7,25 @@ from jev_factorio.latency_report import distribution
 from jev_factorio.observation import ObservationProfile
 
 
+def _same_json(value, expected):
+    """Compare JSON values without Python's bool/int numeric equivalence."""
+    if type(value) is not type(expected):
+        return False
+    if isinstance(expected, dict):
+        return value.keys() == expected.keys() and all(
+            _same_json(value[key], item) for key, item in expected.items())
+    if isinstance(expected, list):
+        return len(value) == len(expected) and all(
+            _same_json(actual, wanted) for actual, wanted in zip(value, expected))
+    return value == expected
+
+
 def benchmark(samples=1000):
     if type(samples) is not int or not 20 <= samples <= 10000:
         raise ValueError('samples must be between 20 and 10000')
-    payload = json.dumps({'inventory': {'coal': 8}, 'values': list(range(128))})
+    expected = {'inventory': {'coal': 8}, 'values': list(range(128))}
+    payload = json.dumps(expected)
     wall={False:[],True:[]};cpu={False:[],True:[]}
-    outputs=[]
     for index in range(samples):
         # Alternate order to avoid assigning warmup/drift to one treatment only.
         for enabled in ((False,True) if index%2 else (True,False)):
@@ -26,8 +39,8 @@ def benchmark(samples=1000):
                 value=json.loads(payload)
             cpu[enabled].append(time.process_time_ns()-cpu_began)
             wall[enabled].append(time.perf_counter_ns()-began)
-            outputs.append(value['inventory']['coal'])
-    assert set(outputs)=={8}
+            if not _same_json(value, expected):
+                raise ValueError('benchmark output disagrees with the fixed workload')
     return {'schema':1,'evidence_kind':'deterministic_fixture_not_native_game',
             'samples_per_arm':samples,'workload':'same JSON response and parse; no live transport',
             'arms':{str(enabled).lower():{'wall':distribution(wall[enabled]),'process_cpu':distribution(cpu[enabled])}

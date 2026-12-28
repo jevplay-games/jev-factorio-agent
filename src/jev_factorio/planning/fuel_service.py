@@ -275,6 +275,7 @@ def service_plan(planner, primary: str, source: str | None, path, acquire):
                 reserve, reserve_basis = 0, 'science_or_power_deadline_defers_optional_reserve'
     target = min(MAX_COAL_TARGET, deficit + reserve)
     if capacity is not None:
+        # Insertable capacity is additional space, not total usable stock.
         target = min(target, spendable + capacity)
     reserve = max(0, target - deficit)
     if lead is not None:
