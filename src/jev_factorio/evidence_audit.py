@@ -110,8 +110,8 @@ def measurements(rows: list[dict]) -> dict:
             or any(b < a for a, b in zip(ticks, ticks[1:]))
             or any(b < a for a, b in zip(times, times[1:]))):
         raise ValueError('Gameplay timestamps or ticks regressed')
-    record_ids = [json.dumps([r.get(k) for k in ('execution_id', 'tick', 'recorded_at_utc')],
-                             sort_keys=True) for r in rows]
+    record_ids = [(json.dumps([r.get('execution_id'), r.get('tick')], sort_keys=True), time)
+                  for r, time in zip(rows, times)]
     if len(set(record_ids)) != len(record_ids):
         raise ValueError('Duplicate gameplay records must be removed before aggregation')
     calls = [r for r in rows if r.get('model_call') is True]
