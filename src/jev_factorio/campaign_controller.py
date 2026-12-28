@@ -20,9 +20,10 @@ def campaign_loop_type(base):
             self._campaign_snapshot = None
             super().__init__(*args, **kwargs)
 
-        def step(self):
-            self._campaign_profiles = []
-            return super().step()
+        def _observe(self, stage="observe"):
+            if stage == "observe":
+                self._campaign_profiles = []
+            return super()._observe(stage)
 
         def _observe_snapshot(self):
             snapshot = super()._observe_snapshot()  # original identity, budgets and receipt boundaries
