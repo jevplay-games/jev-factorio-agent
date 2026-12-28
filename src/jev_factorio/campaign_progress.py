@@ -8,7 +8,7 @@ from collections import Counter, deque
 from copy import deepcopy
 from fractions import Fraction
 
-from .planning.demand import SupplyAliasConflict
+from .planning.demand import SupplyValidationError
 
 MAX_FINITE = int(sys.float_info.max)
 SCIENCE = {"automation-science-pack", "logistic-science-pack", "chemical-science-pack",
@@ -116,7 +116,7 @@ class ReplenishmentHistory:
             return self.evidence(snapshot.tick)
         try:
             rows = research_schedule(snapshot, catalog)
-        except SupplyAliasConflict:
+        except SupplyValidationError:
             return self.evidence(snapshot.tick)
         needed = {row["item"] for row in rows if row["due"]}
         self.pending = {item: start for item, start in self.pending.items()
@@ -226,7 +226,7 @@ class ProgressMonitor:
         supply_unavailable_reason = None
         try:
             supplies = research_schedule(snapshot, catalog) if catalog else []
-        except SupplyAliasConflict as exc:
+        except SupplyValidationError as exc:
             supplies = None
             supply_unavailable_reason = exc.reason
         starved = ([row["item"] for row in supplies if row["available"] == 0 and row["remaining"] > 0]

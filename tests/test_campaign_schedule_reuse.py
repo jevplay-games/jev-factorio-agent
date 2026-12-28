@@ -194,3 +194,26 @@ def test_conflicting_lab_inputs_block_coverage_in_either_role(available, alias_a
     assert record['research_supply']['schedule'] is None
     assert record['campaign_progress']['starved_science'] is None
     assert record['campaign_progress']['supply_unavailable_reason'] == SupplyAliasConflict.reason
+
+
+@pytest.mark.parametrize('available', [100, 0])
+def test_invalid_supply_preserves_history_and_disables_lookahead(available):
+    state, catalog = scenario(available=0)
+    loop = make_loop(state, catalog)
+    loop._observe_snapshot()
+    pending = deepcopy(loop._supply_history.pending)
+    assert 'red' in pending
+    entities = state.factory['entities']
+    entities['utility:lab']['input']['red'] = available
+    entities['recipe:iron-plate']['output'] = {'iron-plate': 2**53 + 1}
+    state.tick += 1
+    observed = loop._observe_snapshot()
+    assert loop._supply_history.pending == pending
+    record = loop._record(observed, 'observe', 'ok')
+    assert record['research_supply']['schedule'] is None
+    assert record['research_supply']['lookahead'] == {
+        'eligible': False, 'reason': 'Invalid supply evidence', 'supplies': None}
+    assert record['campaign_progress']['starved_science'] is None
+    assert record['campaign_progress']['supply_unavailable_reason'] == 'Invalid supply evidence'
+    with pytest.raises(ValueError, match='Invalid supply evidence'):
+        scheduling.research_schedule(state, catalog)

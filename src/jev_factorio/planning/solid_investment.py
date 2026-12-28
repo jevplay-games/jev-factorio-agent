@@ -14,7 +14,7 @@ from statistics import median
 from .. import solid_routes as contract
 from ..skills import Plan
 from ..telemetry import validate_attempt
-from .demand import SupplyLedger, uncommitted_input
+from .demand import SupplyAliasConflict, SupplyLedger, uncommitted_input
 from .solid_routes import candidates as build_candidates, next_component
 from . import solid_funding
 from .scheduling import SERVICE_TICKS, TRAVEL_TICKS_PER_TILE
@@ -109,6 +109,8 @@ def _requirements(snapshot, catalog, get_ledger) -> tuple[dict, str]:
                 carried[item] = carried.get(item, 0) - used
                 demand[name][item] = wanted - used
         return demand, "current_research_recipe_bill"
+    except SupplyAliasConflict:
+        return {}, SupplyAliasConflict.reason
     except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
         return {}, "bounded_demand_unavailable"
 

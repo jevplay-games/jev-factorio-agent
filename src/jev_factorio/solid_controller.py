@@ -367,8 +367,10 @@ class SolidRouteMixin:
             try:
                 if solid_funding.catalog_digest(row, snapshot, self.catalog) != state["catalog_sha256"]:
                     reason = "kit_catalog_changed"
-                demand, _ = solid_investment.requirements(snapshot, self.catalog,
+                demand, status = solid_investment.requirements(snapshot, self.catalog,
                     reserved=self._solid_reservations(), job=getattr(self, "_job", lambda: None)())
+                if reason is None and status == SupplyAliasConflict.reason:
+                    return  # Recheck payback when the machine observations agree.
                 if not solid_investment.offer_value(row, snapshot, self.catalog, demand,
                                                     self.memory.attempt_outcomes).get("eligible"):
                     reason = reason or "kit_demand_or_payback_changed"

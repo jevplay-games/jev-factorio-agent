@@ -268,7 +268,7 @@ def candidate(snapshot: GameSnapshot, catalog: Catalog, *, reserved=None, job=No
 
 
 def held_stock(snapshot: GameSnapshot, catalog: Catalog, kit: dict, reserved=None, job=None) -> dict:
-    ledger = SupplyLedger.capture(snapshot, catalog, reserved=reserved, job=job)
+    ledger = SupplyLedger.capture_inventory(snapshot, reserved=reserved, job=job)
     return {item: int(min(amount, ledger.carried.get(item, 0))) for item, amount in kit.items()
             if min(amount, ledger.carried.get(item, 0)) > 0}
 

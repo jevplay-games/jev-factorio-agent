@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 from dataclasses import replace
 
-from .demand import SupplyLedger
+from .demand import SupplyLedger, SupplyValidationError
 
 # Explicit conservative policy estimates, not measured native speed constants.
 RAW_TICKS_PER_ITEM = 120
@@ -91,7 +91,12 @@ def research_schedule(snapshot, catalog, *, early: bool = False) -> list[dict]:
             or type(progress) not in {int, float} or not math.isfinite(progress) or not 0 <= progress <= 1):
         return []
     # Even a fully stocked lab needs consistent supply evidence for lookahead.
-    ledger = SupplyLedger.capture(snapshot, catalog)
+    try:
+        ledger = SupplyLedger.capture(snapshot, catalog)
+    except SupplyValidationError:
+        raise
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as exc:
+        raise SupplyValidationError() from exc
     energy = positive(tech.get('energy_ticks'))
     speed = positive(lab.get('research_speed'), 1)
     rows = []
