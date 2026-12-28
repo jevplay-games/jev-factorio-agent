@@ -230,3 +230,72 @@ def test_decode_can_be_the_only_positive_leaf(tmp_path):
     p = ObservationProfile(iter(range(6)).__next__, iter(range(6)).__next__)
     p.rpc('other', lambda: p.decode('{}'))
     assert capture(tmp_path, [p.summary()])['reconciled_partitions'] == 1
+
+
+@pytest.mark.parametrize('case', ['single', 'same_name', 'zero_call', 'repeated'])
+def test_wall_and_cpu_must_share_a_possible_leaf(tmp_path, case):
+    wall = iter([0, 0, 6, 10, 10, 10])
+    cpu = iter([0, 0, 2, 5, 5, 5])
+    p = ObservationProfile(wall.__next__, cpu.__next__)
+    helper = 'other' if case == 'same_name' else 'entities'
+    p.subcall(helper, lambda: p.rpc('other', lambda: None))
+    profile = p.summary()
+    # Keep both partitions intact but make CPU require the opposite nesting.
+    profile['subcalls'][helper]['process_cpu_ns'] = 2
+    rpc = profile['calls']['other']
+    rpc['process_cpu_ns'] = 5
+    if case == 'zero_call':
+        profile['calls']['inventory'] = {
+            'count': 1, 'total_ns': 0, 'exclusive_ns': 0,
+            'process_cpu_ns': 0, 'exclusive_process_cpu_ns': 0,
+        }
+    elif case == 'repeated':
+        # Six ns of child CPU cannot fit in just one of the two RPCs.
+        rpc.update(count=2, process_cpu_ns=9)
+    with pytest.raises(ValueError, match='Invalid latency record at line 1'):
+        capture(tmp_path, [profile])
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+@pytest.mark.parametrize('repeated', [False, True])
+def test_shared_leaf_can_be_zero_on_one_clock(tmp_path, reverse, repeated):
+    # Only the RPC advances one clock. Only the helper advances the other.
+    first = [0, 0, 0, 4, 4, 4]
+    second = [0, 0, 2, 2, 2, 2]
+    if repeated:
+        first = [0, *first, 4]
+        second = [0, *second, 2]
+    wall, cpu = (second, first) if reverse else (first, second)
+    p = ObservationProfile(iter(wall).__next__, iter(cpu).__next__)
+
+    def nested_pair():
+        p.subcall('entities', lambda: p.rpc('other', lambda: None))
+
+    if repeated:
+        p.rpc('other', nested_pair)
+    else:
+        nested_pair()
+    assert capture(tmp_path, [p.summary()])['reconciled_partitions'] == 1
+
+
+@pytest.mark.parametrize('group', ['calls', 'subcalls'])
+def test_legacy_label_counters_keep_their_original_range(tmp_path, group):
+    large = 10**15 + 1
+    entry = {'count': large, 'failed': large, 'total_ns': large, 'max_ns': 1,
+             'exclusive_ns': large, 'process_cpu_ns': large, 'exclusive_process_cpu_ns': large}
+    legacy = {'schema': 1, 'total_ns': large, group: {'other': entry}}
+    result = capture(tmp_path, [legacy])
+    prefix = f'observation_{group}:other:'
+    assert result['counts'][prefix + 'count'] == large
+    assert result['counts'][prefix + 'failed'] == large
+    assert result['distributions'][prefix + 'inclusive_aggregate']['total_ns'] == large
+    assert result['distributions'][prefix + 'exclusive_process_cpu_aggregate']['total_ns'] == large
+
+    # The next attributed profile must still enforce the label budget.
+    current = ObservationProfile(clock=lambda: 0, cpu_clock=lambda: 0)
+    current.rpc('other', lambda: None)
+    current.subcall('other', lambda: None)
+    profile = current.summary()
+    profile[group]['other']['count'] = large
+    with pytest.raises(ValueError, match='Invalid latency record at line 2'):
+        capture(tmp_path, [legacy, profile])

@@ -32,6 +32,8 @@ LABEL_METRICS = {'total_ns': 'inclusive_aggregate',
                  'exclusive_ns': 'exclusive_aggregate',
                  'process_cpu_ns': 'process_cpu_aggregate',
                  'exclusive_process_cpu_ns': 'exclusive_process_cpu_aggregate'}
+LABEL_CLOCKS = (('total_ns', 'exclusive_ns', 'wall_partition_ns'),
+                ('process_cpu_ns', 'exclusive_process_cpu_ns', 'process_cpu_partition_ns'))
 CHECKPOINT_OPERATIONS = ({'capture_calls', 'serialization_calls', 'measured_calls',
                          'io_measured_calls', 'phase_fields_present_calls'}
                         | CHECKPOINT_IO_OPERATIONS)
@@ -65,22 +67,36 @@ def label_counter(value) -> int:
     return value
 
 
-def _validate_label_leaf(profile, partition, inclusive, exclusive, duration):
-    if not duration or profile[partition]['decode']:
+def _validate_label_leaves(profile, attributed):
+    if 'calls' not in profile or 'subcalls' not in profile:
         return
-    # The deepest positive-duration frame has no positive-duration children.
-    # Only the other calls of its label can contribute child time.
-    for group in ('calls', 'subcalls'):
-        if group not in profile:
-            return
-        for entry in profile[group].values():
-            if inclusive not in entry or exclusive not in entry:
-                return
-            limit = entry.get('max_ns', duration) if inclusive == 'total_ns' else duration
-            child_time = entry[inclusive] - entry[exclusive]
-            if entry[exclusive] and child_time <= (entry['count'] - 1) * limit:
-                return
-    raise ValueError('No possible positive-duration leaf call')
+    entries = [*profile['calls'].values(), *profile['subcalls'].values()]
+
+    def can_be_leaf(entry, inclusive, exclusive):
+        # Only the other calls of this label can contribute child time.
+        limit = attributed[inclusive]
+        if inclusive == 'total_ns':
+            limit = entry.get('max_ns', limit)
+        return entry[inclusive] - entry[exclusive] <= (entry['count'] - 1) * limit
+
+    clocks = []
+    for inclusive, exclusive, partition in LABEL_CLOCKS:
+        if not attributed[inclusive] or profile[partition]['decode']:
+            continue
+        if any(inclusive not in entry or exclusive not in entry for entry in entries):
+            continue
+        if not any(entry[exclusive] and can_be_leaf(entry, inclusive, exclusive)
+                   for entry in entries):
+            raise ValueError('No possible positive-duration leaf call')
+        clocks.append((inclusive, exclusive))
+
+    # Both clocks use the same stack. The deepest frame with time on either
+    # clock has no child time on either, even if one clock stood still.
+    if len(clocks) == 2 and not any(
+            (entry['exclusive_ns'] or entry['exclusive_process_cpu_ns'])
+            and all(can_be_leaf(entry, *clock) for clock in clocks)
+            for entry in entries):
+        raise ValueError('No possible shared leaf call')
 
 
 def _validate_clock_window(value: object, *, scope: str) -> dict:
@@ -295,10 +311,13 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                             raise ValueError('Native profiler stage exceeds budget')
                         samples['observation_native_stage:' + stage + ':nested'].append(value)
                         counts['observation_native_stage:' + stage + ':available'] += 1
+                    validate_counter = label_counter
                     label_timings_available = True
                     attributed = {}
                     if 'attribution_schema' not in profile:
                         legacy += 1
+                        # Legacy counters predate the attributed label budget.
+                        validate_counter = nonnegative
                     elif type(profile['attribution_schema']) is not int or profile['attribution_schema'] != 1:
                         raise ValueError('Unsupported attribution schema')
                     else:
@@ -341,20 +360,19 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                         for name, entry in table.items():
                             if not isinstance(entry, dict):
                                 raise ValueError('Invalid profile entry')
-                            count = label_counter(entry['count'])
+                            count = validate_counter(entry['count'])
                             if not count:
                                 raise ValueError('Invalid call count')
-                            failed = label_counter(entry.get('failed', 0))
+                            failed = validate_counter(entry.get('failed', 0))
                             if failed > count:
                                 raise ValueError('Invalid failure count')
-                            values = {key: label_counter(entry[key]) for key in LABEL_METRICS if key in entry}
+                            values = {key: validate_counter(entry[key]) for key in LABEL_METRICS if key in entry}
                             if 'total_ns' not in values:
                                 raise ValueError('Missing inclusive duration')
                             for key, duration in attributed.items():
                                 if key in values and values[key] > count * duration:
                                     raise ValueError('Inclusive duration exceeds attributed time bound')
-                            for exclusive, inclusive in (('exclusive_ns', 'total_ns'),
-                                                         ('exclusive_process_cpu_ns', 'process_cpu_ns')):
+                            for inclusive, exclusive, _ in LABEL_CLOCKS:
                                 if exclusive in values and inclusive in values and values[exclusive] > values[inclusive]:
                                     raise ValueError('Exclusive duration exceeds inclusive duration')
                             prefix = 'observation_' + group + ':' + name
@@ -366,7 +384,7 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                             counts[prefix + ':failed'] += failed
                             for key in ('max_ns', 'request_bytes', 'response_bytes'):
                                 if key in entry:
-                                    value = label_counter(entry[key])
+                                    value = validate_counter(entry[key])
                                     if key == 'max_ns' and not value <= values['total_ns'] <= count * value:
                                         raise ValueError('Impossible timed-call total')
                                     if key == 'max_ns' and attributed and value > attributed['total_ns']:
@@ -378,9 +396,7 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                             status = 'complete_profiles' if complete else 'incomplete_profiles'
                             counts['observation_' + group + ':' + metric + ':' + status] += 1
                         if attributed:
-                            for exclusive, inclusive, partition in (
-                                    ('exclusive_ns', 'total_ns', 'wall_partition_ns'),
-                                    ('exclusive_process_cpu_ns', 'process_cpu_ns', 'process_cpu_partition_ns')):
+                            for inclusive, exclusive, partition in LABEL_CLOCKS:
                                 remaining = profile[partition][category]
                                 missing = []
                                 for entry in table.values():
@@ -393,10 +409,7 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                                 if remaining < 0 or (None not in missing and remaining > sum(missing)):
                                     raise ValueError('Label totals do not reconcile with partition')
                     if attributed:
-                        _validate_label_leaf(profile, 'wall_partition_ns', 'total_ns',
-                                             'exclusive_ns', attributed['total_ns'])
-                        _validate_label_leaf(profile, 'process_cpu_partition_ns', 'process_cpu_ns',
-                                             'exclusive_process_cpu_ns', attributed['process_cpu_ns'])
+                        _validate_label_leaves(profile, attributed)
                 prior = row.get('previous_iteration_timing')
                 if prior is None:
                     missing_prior += 1

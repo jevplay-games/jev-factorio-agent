@@ -82,8 +82,11 @@ The inclusive and exclusive elapsed aggregates and inclusive and exclusive
 process CPU aggregates are separate distributions. Inclusive helper and nested
 RPC measurements overlap, so do not add them. Exclusive label sums reconcile to
 the corresponding RPC or helper partition when the table and all its exclusive
-values are present and the partition is complete. CPU covers the whole Python
-process, not the native server.
+values are present and the partition is complete. When both clocks are fully
+measured and decode takes no time, the report checks that the same call could
+be a leaf on both clocks. A leaf can take zero time on one clock, and other
+calls with its label can have children. Process CPU covers the whole Python
+process and excludes the native server.
 
 When an attributed profile marks its partition incomplete, either clock may
 have gone backwards and the profiler may have clamped a duration to zero.
@@ -97,6 +100,9 @@ missing fields, and excluded timings. Per-group
 `complete_profiles`, `incomplete_profiles`, and `missing_profiles` distinguish
 complete tables, partial tables, and absent tables for each metric. An absent
 label or missing field is not a measured zero; a zero from an eligible profile is a sample.
-Counts and timings have a per-counter limit of 10^15. Medians use the middle
-pair mean and p95 uses nearest rank. The report does not infer helper retry
-counts, backoff, or transport time from these measurements.
+Attributed profiles have a per-counter limit of 10^15 for label counts, byte
+totals and timings. Legacy label counters retain their original integer range.
+All duration samples must be representable as finite floating-point numbers.
+For even sample counts the median averages the middle pair. The p95 uses
+nearest rank. The report does not infer helper retry counts, backoff, or
+transport time from these measurements.
