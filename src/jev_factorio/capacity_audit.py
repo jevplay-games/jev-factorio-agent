@@ -7,6 +7,7 @@ See docs/CAPACITY_AUDIT.md for sampling, owner review and exact rollback.
 from __future__ import annotations
 
 import argparse
+from decimal import Decimal
 from fractions import Fraction
 import json
 import math
@@ -28,9 +29,12 @@ MEM_COUNTERS = {'MemTotal', 'MemAvailable', 'SwapTotal', 'SwapFree'}
 
 def _text(path: Path) -> str | None:
     """Only bounded regular files; no symlink/file device/FIFO payloads."""
+    nonblock = getattr(os, 'O_NONBLOCK', None)
+    if nonblock is None:
+        return None
     descriptor = None
     try:
-        descriptor = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | os.O_NONBLOCK)
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | nonblock)
         if not stat.S_ISREG(os.fstat(descriptor).st_mode):
             return None
         with os.fdopen(descriptor, 'rb') as stream:
@@ -109,11 +113,15 @@ def parse_proc_stat(text: str) -> dict:
             'advertised_cpu_count': len(cpu_names)}
 
 
-def _pressure(text: str) -> dict:
+def _pressure(text: str, *, reject_unknown=False) -> dict:
     result = {}
     for line in text.splitlines():
         parts = line.split()
-        if not parts or parts[0] not in {'some', 'full'}:
+        if not parts:
+            continue
+        if parts[0] not in {'some', 'full'}:
+            if reject_unknown:
+                raise ValueError('Unknown pressure row')
             continue
         values = {}
         for token in parts[1:]:
@@ -126,9 +134,12 @@ def _pressure(text: str) -> dict:
         if any(not re.fullmatch(r'[0-9]+(?:\.[0-9]+)?', values[key])
                for key in ('avg10', 'avg60', 'avg300')):
             raise ValueError('Invalid pressure number syntax')
-        row = {key: float(values[key]) for key in ('avg10', 'avg60', 'avg300')}
-        if any(not math.isfinite(value) or not 0 <= value <= 100 for value in row.values()):
-            raise ValueError('Invalid pressure percentage')
+        row = {}
+        for key in ('avg10', 'avg60', 'avg300'):
+            percentage = Decimal(values[key])
+            if percentage > 100:
+                raise ValueError('Invalid pressure percentage')
+            row[key] = float(percentage)
         row['total_usec'] = _integer(values['total'])
         result[parts[0]] = row
     return result
@@ -148,9 +159,12 @@ def _memory(text: str) -> dict:
     result = {}
     for line in text.splitlines():
         parts = line.split()
-        key = parts[0].partition(':')[0] if parts else None
+        match = re.match(r'\w+', parts[0]) if parts else None
+        key = match.group() if match else None
         if key in MEM_COUNTERS:
-            if parts[0] != key + ':' or len(parts) != 3 or parts[2] != 'kB' or key + '_bytes' in result:
+            if (not line.startswith(key + ':') or parts[0] != key + ':'
+                    or len(parts) != 3 or parts[2] != 'kB'
+                    or key + '_bytes' in result):
                 raise ValueError('Invalid memory counter')
             result[key + '_bytes'] = _integer(parts[1]) * 1024
     for total, available in (('MemTotal_bytes', 'MemAvailable_bytes'),

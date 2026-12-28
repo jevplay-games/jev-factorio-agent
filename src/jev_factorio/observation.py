@@ -8,8 +8,8 @@ import time
 from collections import Counter
 from copy import deepcopy
 from contextlib import contextmanager
-from decimal import Decimal
 from pathlib import Path
+from .capacity_audit import MEM_COUNTERS, _memory, _parsed, _pressure
 from .iteration_timing import measured, span, native_io, request_size
 
 MAX_PAYLOAD_BYTES = 8 * 1024 * 1024
@@ -338,65 +338,26 @@ def parse_snapshot(raw: str, profile: ObservationProfile, *, schemas: tuple[int,
 
 
 def host_pressure(root: Path = Path("/proc")) -> dict:
-    """Read fixed host counters; malformed evidence invalidates the whole sample."""
-    result = {"schema": 1, "sampled_monotonic_ns": time.monotonic_ns(), "available": False}
-    try:
-        memory = {}
-        for line in (root / "meminfo").read_text().splitlines():
-            if match := re.match(r"\s*(MemAvailable|MemTotal|SwapTotal|SwapFree)\b", line):
-                key, separator, value = line.partition(":")
-                if not separator or key != match.group(1):
-                    raise ValueError("Invalid memory counter name")
-                parts = value.split()
-                if (key + "_kib" in memory or len(parts) != 2 or parts[1] != "kB"
-                        or not re.fullmatch(r"[0-9]+", parts[0])):
-                    raise ValueError("Invalid memory counter")
-                memory[key + "_kib"] = int(parts[0])
-        if not {"MemTotal_kib", "MemAvailable_kib"} <= memory.keys():
-            raise ValueError("Missing memory counter")
-        for available, total in (("MemAvailable_kib", "MemTotal_kib"),
-                                 ("SwapFree_kib", "SwapTotal_kib")):
-            if available in memory and total in memory and memory[available] > memory[total]:
-                raise ValueError("Impossible memory counter")
-        pressure = {}
-        for kind in ("cpu", "memory", "io"):
-            try:
-                content = (root / "pressure" / kind).read_text()
-            except FileNotFoundError:
-                continue
-            rows = {}
-            for line in content.splitlines():
-                parts = line.split()
-                if not parts:
-                    continue
-                if parts[0] not in {"some", "full"}:
-                    raise ValueError("Unknown pressure row")
-                if parts[0] in rows:
-                    raise ValueError("Duplicate pressure row")
-                values = {}
-                for part in parts[1:]:
-                    key, separator, value = part.partition("=")
-                    if not separator or key in values:
-                        raise ValueError("Invalid pressure field")
-                    values[key] = value
-                if set(values) != {"avg10", "avg60", "avg300", "total"}:
-                    raise ValueError("Incomplete pressure row")
-                row = {}
-                for key in ("avg10", "avg60", "avg300"):
-                    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", values[key]):
-                        raise ValueError("Invalid pressure percentage")
-                    percentage = Decimal(values[key])
-                    if not 0 <= percentage <= 100:
-                        raise ValueError("Pressure percentage out of range")
-                    row[key] = float(percentage)
-                if not re.fullmatch(r"[0-9]+", values["total"]):
-                    raise ValueError("Invalid pressure total")
-                row["total"] = int(values["total"])
-                rows[parts[0]] = row
-            if not rows:
-                raise ValueError("Missing pressure row")
-            pressure[kind] = rows
-        result.update(available=True, memory=memory, pressure=pressure)
-    except (OSError, ValueError, OverflowError):
+    """Read allowlisted counters using the capacity audit's validation rules."""
+    sampled = time.monotonic_ns()
+    memory_bytes = _parsed(root / "meminfo", _memory)
+    memory = None if not memory_bytes else {
+        key.removesuffix("_bytes") + "_kib": value // 1024
+        for key, value in memory_bytes.items()
+    }
+    pressure = {}
+    for kind in ("cpu", "memory", "io"):
+        rows = _parsed(root / "pressure" / kind,
+                       lambda text: _pressure(text, reject_unknown=True))
+        pressure[kind] = ({name: {**{k: v for k, v in row.items() if k != "total_usec"},
+                                  "total": row["total_usec"]}
+                           for name, row in rows.items()} if rows else None)
+    available = bool(memory) or any(pressure.values())
+    result = {"schema": 1, "sampled_monotonic_ns": sampled,
+              "available": available, "memory": memory,
+              "memory_missing": sorted(MEM_COUNTERS - {
+                  key.removesuffix("_kib") for key in memory or {}}),
+              "pressure": pressure}
+    if not available:
         result["reason"] = "host_counters_unavailable"
     return result
