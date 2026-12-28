@@ -56,7 +56,8 @@ class Ledger:
             if any(type(v) is not int or v < 0 for v in value):
                 raise ValueError('invalid clock')
             if self.last_sample is not None and any(a < b for a, b in zip(value, self.last_sample)):
-                raise ValueError('clock regression')
+                # The final reading can still start a valid gap.
+                self.valid = False
             self.last_sample = value
             return value
         except Exception:

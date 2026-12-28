@@ -151,6 +151,8 @@ def test_iteration_and_sleep_regressions_stay_independently_unknown(monkeypatch,
     first = loop.step()
     timing.validate_timing(first)
     assert not first['partition_complete']
+    assert first['gap']['complete']
+    assert first['gap']['total_ns'][timing.CLOCKS[index]] == 12
     clock.set(index, 32)
     timing.loop_sleep(loop, 0, lambda: clock.set(index, 40))
     clock.set(index, 39)
