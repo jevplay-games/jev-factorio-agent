@@ -92,3 +92,51 @@ def test_incomplete_call_remains_pending_and_unknown(tmp_path):
                                                   "duration_ms", "input_tokens", "output_tokens"))
     assert result.summary["input_tokens"] is None
     assert "unresolved_model_requests" in result.summary["warnings"]
+
+
+@pytest.mark.parametrize("field", ["session_id", "observation_id", "decision_id"])
+@pytest.mark.parametrize("side,status", [
+    ("request", "ok"), ("response", "ok"), ("response", "error"), ("pending", "ok"),
+])
+def test_provider_identity_must_match_event(tmp_path, side, field, status):
+    event = {**BINDINGS, "provider_identity": {field: "different"}}
+    path = make_run(tmp_path / "run", status=status, include_response=side != "pending",
+                    **{"request" if side == "pending" else side: event})
+    with pytest.raises(EvidenceError, match=field):
+        evaluate_run(path, allow_mixed_treatments=True)
+
+
+@pytest.mark.parametrize("status", ["ok", "error"])
+@pytest.mark.parametrize("field", ["session_id", "observation_id"])
+@pytest.mark.parametrize("source", ["both_nested", "request_nested", "response_nested"])
+def test_provider_identity_binds_across_events(tmp_path, field, source, status):
+    request = {"requested_model": "alias"}
+    response = {}
+    if source == "response_nested":
+        request[field] = "first"
+    else:
+        request["provider_identity"] = {field: "first"}
+    if source == "request_nested":
+        response[field] = "second"
+    else:
+        response["provider_identity"] = {field: "second"}
+    path = make_run(tmp_path / "run", request, response, status=status)
+    with pytest.raises(EvidenceError, match=f"model response changes {field} identity"):
+        evaluate_run(path, allow_mixed_treatments=True)
+
+
+@pytest.mark.parametrize("provider", [[], {"session_id": False}, {"observation_id": " "}])
+def test_invalid_pending_provider_identity(tmp_path, provider):
+    path = make_run(tmp_path / "run", request={"provider_identity": provider},
+                    include_response=False)
+    with pytest.raises(EvidenceError, match="provider_identity"):
+        evaluate_run(path, allow_mixed_treatments=True)
+
+
+def test_provider_session_with_missing_top_level_and_null_response_ids(tmp_path):
+    request = {"requested_model": "alias", "provider_identity": {"session_id": "session"}}
+    response = {"provider_identity": {"session_id": None, "observation_id": None}}
+    result = evaluate_run(make_run(tmp_path / "run", request, response))
+    assert result.summary["session_id"] == "session"
+    call, = result.tables["model_calls"]
+    assert (call["input_tokens"], call["duration_ms"]) == (7, 12)
