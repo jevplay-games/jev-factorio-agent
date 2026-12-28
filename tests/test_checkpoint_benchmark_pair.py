@@ -12,6 +12,10 @@ import jev_factorio.checkpoint_io as checkpoint
 def test_paired_repeats_and_changed_ticks_keep_durable_writes(monkeypatch, skip_directory_sync):
     if skip_directory_sync:
         monkeypatch.setattr(checkpoint, '_directory_sync', lambda *args, **kwargs: None)
+        if os.name == 'posix':
+            with pytest.raises(RuntimeError, match='directory_sync_calls'):
+                benchmark.run(30)
+            return
     result = benchmark.run(30)
     reference = result['arms']['reference']
     reuse = result['arms']['reuse']
