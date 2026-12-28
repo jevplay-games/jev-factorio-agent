@@ -79,7 +79,26 @@ def validate(parameters: dict) -> None:
 
 
 def _number(value, low=0, high=2**53 - 1) -> bool:
-    return type(value) in (int, float) and math.isfinite(value) and low <= value <= high
+    return type(value) in (int, float) and low <= value <= high and math.isfinite(value)
+
+
+def _energy_balance_matches(flow) -> bool:
+    """Reproduce q.sample's binary64 balance, allowing only rounding noise."""
+    initial = float(flow["initial_fuel_joules"])
+    target = float(flow["target_fuel_joules"])
+    delivered = float(flow["delivered_lower"]) + float(flow["manual_inserted"])
+    supplied = delivered * float(flow["fuel_value_joules"])
+    total = initial + supplied
+    balance = total - target
+    if not all(math.isfinite(v) for v in (delivered, supplied, total, balance)):
+        return False
+    expected = max(0.0, balance)
+    burned = flow["burned_lower_joules"]
+    # Never let a tolerance turn zero consumption into positive evidence.
+    if expected == 0 or burned == 0:
+        return expected == burned
+    tolerance = 4 * math.ulp(max(initial, supplied, total, target))
+    return abs(burned - expected) <= tolerance
 
 
 def _bounds(value, center=None, maximum=6):
@@ -191,7 +210,8 @@ def validate_row(row: dict, target: str) -> None:
             or flow["target_unit"] != row["target"]["unit_number"]
             or not flow["first_tick"] <= flow["last_positive_tick"] <= flow["last_tick"]
             or flow["delivered_lower"] > flow["mined"]
-            or flow["burned_lower_joules"] > flow["initial_fuel_joules"] + (flow["mined"] + flow["manual_inserted"])*flow["fuel_value_joules"] + 1):
+            or flow["burned_lower_joules"] > flow["initial_fuel_joules"] + (flow["mined"] + flow["manual_inserted"])*flow["fuel_value_joules"] + 1
+            or not _energy_balance_matches(flow)):
         raise ValueError("Invalid coal source/consumer lower-bound evidence")
 
 

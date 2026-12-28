@@ -145,6 +145,7 @@ def read_run(path: Path, *, manifest_path: Path | None = None) -> VerifiedRun:
     manifest_hash = digest(manifest)
     events: list[dict] = []
     previous = None
+    segment_clocks: dict[str, int] = {}
     source_hash = hashlib.sha256()
     with events_path.open("rb") as stream:
         while True:
@@ -170,7 +171,7 @@ def read_run(path: Path, *, manifest_path: Path | None = None) -> VerifiedRun:
                 if not isinstance(event.get(key), dict):
                     raise EvidenceError(f"Event {key} must be an object")
             utc(event["time"].get("utc"))
-            nonnegative_int(event["time"].get("monotonic_ns"), "monotonic_ns")
+            monotonic = nonnegative_int(event["time"].get("monotonic_ns"), "monotonic_ns")
             if event["time"].get("factorio_tick") is not None:
                 nonnegative_int(event["time"]["factorio_tick"], "factorio_tick")
             for key, value in event["correlation"].items():
@@ -193,6 +194,10 @@ def read_run(path: Path, *, manifest_path: Path | None = None) -> VerifiedRun:
                 raise EvidenceError("Duplicate run_started; resumes are not new runs")
             if events and events[-1]["event_type"] == "run_finished":
                 raise EvidenceError("Events after run_finished are not permitted")
+            segment = event["segment_id"]
+            if segment in segment_clocks and monotonic < segment_clocks[segment]:
+                raise EvidenceError(f"monotonic_ns decreased within segment at sequence {seq}")
+            segment_clocks[segment] = monotonic
             events.append(event)
             previous = claimed
     if not events:

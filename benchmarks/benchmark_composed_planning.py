@@ -142,6 +142,11 @@ def paired_benchmark(samples):
                     for arm in ('current', 'redundant_control')}
         original_init, original_visit = ReadyWorkPlanner.__init__, FactoryPlanner._visit
         counts = Counter()
+        expected_action = (
+            ('factory_insert', {'item': 'logistic-science-pack', 'role': 'utility:lab'})
+            if science else ('factory_craft', {'recipe': 'logistic-science-pack'})
+        )
+        frontier = None
 
         def initialize(self, *args, **kwargs):
             counts['builders'] += 1
@@ -189,6 +194,20 @@ def paired_benchmark(samples):
                                                 'blocker': blocker}, sort_keys=True)
                     if pair['current'] != pair['redundant_control']:
                         raise RuntimeError('Paired arms changed frontier semantics')
+                    # Validate after timing both arms; the ordered signature includes
+                    # every plan body and the blocker, not just the first action.
+                    if not plans or not plans[0].steps:
+                        raise RuntimeError(f'{name}: missing first science action')
+                    step = plans[0].steps[0]
+                    action, parameters = expected_action
+                    if step.action != action or any(
+                            step.parameters.get(key) != value
+                            for key, value in parameters.items()):
+                        raise RuntimeError(f'{name}: unexpected first science action')
+                    if frontier is None:
+                        frontier = pair['current']
+                    elif frontier != pair['current']:
+                        raise RuntimeError(f'{name}: frontier changed between pairs')
         results[name] = {
             'arms': {arm: {key: distribution(values) for key, values in metrics.items()}
                      for arm, metrics in measures.items()},
