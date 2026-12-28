@@ -486,6 +486,7 @@ def test_solid_fault_flag_must_be_explicitly_false(fault):
 def test_failed_iteration_is_not_a_successful_timing_sample():
     args = evidence()
     args[0][4]['previous_iteration_timing']['status'] = 'error'
+    args[0][4]['previous_iteration_timing']['phases']['iteration']['failed'] = 1
     value = report.analyze_rows(*args)
     assert 'failed_iteration_timing' in value['issues']
     assert not value['measurement_checks_passed']
