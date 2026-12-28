@@ -269,25 +269,48 @@ def _measure_patch(node: Any, base: Any, anchor: Any, budget: list[int],
     raise ValueError("Unknown wait delta node")
 
 
-def _patch(value: Any, base: Any, path: list[Any]) -> dict:
-    """Choose the smallest existing typed node; tiny references can cost more."""
+def _fits_patch_depth(node: dict, depth: int) -> bool:
+    # Source values have already been validated by Encoder.prepare. A failure
+    # here means only that this representation cannot fit in the envelope.
+    try:
+        _validate_json(node, depth)
+        return True
+    except ValueError:
+        return False
+
+
+def _patch(value: Any, base: Any, path: list[Any], depth: int = 0) -> dict | None:
+    """Choose the smallest typed node that fits at its physical wire depth."""
+    if depth > MAX_JSON_DEPTH:
+        return None
     inline = {"k": "v", "v": value}
-    if (_same_json_type(value, base) and canonical(value) == canonical(base)):
+    choices = [inline] if _fits_patch_depth(inline, depth) else []
+    candidate = None
+    if _same_json_type(value, base) and canonical(value) == canonical(base):
         candidate = {"k": "r", "p": path, "h": digest(base)}
     elif type(value) is dict and type(base) is dict:
         fields = {}
         for key in sorted(value):
-            fields[key] = (_patch(value[key], base[key], [*path, key])
-                           if key in base else {"k": "v", "v": value[key]})
-        candidate = {"k": "o", "d": sorted(base.keys() - value.keys()), "f": fields}
+            child = (_patch(value[key], base[key], [*path, key], depth + 2)
+                     if key in base else {"k": "v", "v": value[key]})
+            if child is None or not _fits_patch_depth(child, depth + 2):
+                break
+            fields[key] = child
+        else:
+            candidate = {"k": "o", "d": sorted(base.keys() - value.keys()), "f": fields}
     elif type(value) is list and type(base) is list and len(value) == len(base):
-        candidate = {"k": "a", "v": [_patch(item, old, [*path, index])
-                                     for index, (item, old) in enumerate(zip(value, base))]}
-    else:
-        return inline
-    # Both nodes use the unchanged decoder grammar and exact JSON type checks.
+        children = []
+        for index, (item, old) in enumerate(zip(value, base)):
+            child = _patch(item, old, [*path, index], depth + 2)
+            if child is None:
+                break
+            children.append(child)
+        else:
+            candidate = {"k": "a", "v": children}
+    if candidate is not None and _fits_patch_depth(candidate, depth):
+        choices.append(candidate)
     # Prefer inline on ties rather than retain an unnecessary anchor dependency.
-    return min((inline, candidate), key=lambda node: len(canonical(node)))
+    return min(choices, key=lambda node: len(canonical(node))) if choices else None
 
 
 def _apply(node: Any, base: Any, anchor: Any, depth: int = 0) -> Any:
@@ -388,15 +411,16 @@ class Encoder:
             and _anchor_eligible(self.anchor)
         )
         if can_reference:
+            patch = _patch(row, self.anchor, [], depth=2)
             wire = {MARKER: {
                 "version": VERSION, "channel": self.channel,
                 "scope_sha256": digest(scope), "anchor_sha256": self.anchor_hash,
                 "anchor_tick": _tick(self.anchor, self.channel),
                 "record_tick": _tick(row, self.channel),
-                "record_sha256": digest(row), "patch": _patch(row, self.anchor, []),
+                "record_sha256": digest(row), "patch": patch,
             }}
-            wire_size = len(canonical(wire)) + 1
-            if (self.bytes_since_anchor + wire_size <= MAX_REFERENCE_BYTES
+            wire_size = len(canonical(wire)) + 1 if patch is not None else 0
+            if (patch is not None and self.bytes_since_anchor + wire_size <= MAX_REFERENCE_BYTES
                     and wire_size - 1 <= full_size - MIN_SAVINGS_BYTES
                     and wire_size - 1 <= full_size * (1 - MIN_SAVINGS_RATIO)):
                 return PreparedRecord(wire, row, False, scope, True)
