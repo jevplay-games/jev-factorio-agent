@@ -319,6 +319,9 @@ def save_checkpoint(memory, path: Path | None) -> None:
         cache = getattr(memory, '_checkpoint_cache', None)
         if (cache is not None and cache[0] == path and cache[1] == payload
                 and cache[2] is not None and cache[2] == _stamp(path)):
+            # The bytes are installed, but an equivalent JSON shape may have
+            # changed. Retain this detached capture for the next fast compare.
+            memory._checkpoint_cache = (cache[0], cache[1], cache[2], data)
             metrics['status'] = 'unchanged'
             return
         memory._checkpoint_cache = None

@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import threading
 import time
 
 from .iteration_timing import validate_timing
@@ -38,6 +39,7 @@ class SetupTiming:
         self.thread_clock = (getattr(time, 'thread_time_ns', None)
                              if thread_clock is None else thread_clock)
         self.thread_valid = callable(self.thread_clock)
+        self._sampling_thread = None
         self._last_thread_sample = None
         self.cuts: list[tuple[str, int, int]] = []
         self.backend_cuts: list[tuple[str, int, int]] = []
@@ -54,6 +56,12 @@ class SetupTiming:
         if type(wall) is not int or type(cpu) is not int or wall < 0 or cpu < 0:
             return None
         thread = None
+        if self.thread_valid:
+            sampling_thread = threading.current_thread()
+            if self._sampling_thread is None:
+                self._sampling_thread = sampling_thread
+            elif sampling_thread is not self._sampling_thread:
+                self.thread_valid = False
         if self.thread_valid:
             try:
                 thread = self.thread_clock()
@@ -83,12 +91,17 @@ class SetupTiming:
         if self.cuts and (wall < self.cuts[-1][1] or cpu < self.cuts[-1][2]):
             self.valid = False
             return
+        if (self.backend_cuts and self.cuts and self.cuts[-1][0] == 'dashboard_ready'
+                and (wall < self.backend_cuts[-1][1] or cpu < self.backend_cuts[-1][2])):
+            self.valid = False
+            return
         self.cuts.append((stage, wall, cpu))
         self.thread_cuts.append((thread,))
 
     def mark_backend(self, stage: str) -> None:
-        if stage not in BACKEND_STAGES or (self.backend_cuts and
-                BACKEND_STAGES.index(stage) <= BACKEND_STAGES.index(self.backend_cuts[-1][0])):
+        if (not self.cuts or self.cuts[-1][0] != 'dashboard_ready'
+                or stage not in BACKEND_STAGES or (self.backend_cuts and
+                BACKEND_STAGES.index(stage) <= BACKEND_STAGES.index(self.backend_cuts[-1][0]))):
             self.valid = False
             return
         sample = self._sample()
@@ -96,8 +109,8 @@ class SetupTiming:
             self.valid = False
             return
         wall, cpu, thread = sample
-        if (self.backend_cuts
-                and (wall < self.backend_cuts[-1][1] or cpu < self.backend_cuts[-1][2])):
+        previous = self.backend_cuts[-1] if self.backend_cuts else self.cuts[-1]
+        if wall < previous[1] or cpu < previous[2]:
             self.valid = False
             return
         self.backend_cuts.append((stage, wall, cpu))

@@ -86,16 +86,41 @@ def atomic_json(path: Path, value: dict) -> None:
             os.unlink(temporary)
 
 
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def _finite_json_float(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("Nonfinite JSON number")
+    return number
+
+
+def _invalid_json_constant(value):
+    raise ValueError("Nonfinite JSON constant")
+
+
 def read_json(path: Path, *, maximum_bytes: int = 1048576) -> dict | None:
     if path.is_symlink():
         raise SafetyStateError("Safety state must not be a symlink")
     try:
         if path.stat().st_size > maximum_bytes:
             raise SafetyStateError("Safety state exceeds its size bound")
-        data = json.loads(path.read_text())
+        with path.open("rb") as stream:
+            payload = stream.read(maximum_bytes + 1)
+        if len(payload) > maximum_bytes:
+            raise SafetyStateError("Safety state exceeds its size bound")
+        data = json.loads(payload.decode("utf-8"), object_pairs_hook=_unique_json_object,
+                          parse_float=_finite_json_float, parse_constant=_invalid_json_constant)
     except FileNotFoundError:
         return None
-    except (ValueError, UnicodeError) as error:
+    except (ValueError, UnicodeError, RecursionError) as error:
         raise SafetyStateError("Invalid safety state") from error
     if not isinstance(data, dict):
         raise SafetyStateError("Safety state must be an object")
