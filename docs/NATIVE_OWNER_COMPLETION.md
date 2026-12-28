@@ -46,7 +46,12 @@ electricity route must record payment for the same pole unit at the same
 position. Both routes must share the same source role and unit, actor,
 surface, force and session. An external reference alone cannot establish
 payment. Connector cells must have units distinct from endpoints and paid
-route parts.
+route parts. Connector cells must also lie outside paid construction and the
+saved bounds of every solid route source and target.
+
+All retained mining outposts and connectors must agree on surface and force
+with each other and with any bound solid epoch. This check also applies to
+outposts when there are no connectors.
 
 Each coal source must have exactly one corridor matching its paid wooden
 chest, including the chest inventory and empty recipe, as well as its

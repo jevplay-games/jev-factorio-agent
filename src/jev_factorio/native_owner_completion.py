@@ -55,23 +55,27 @@ def _check_route_identities(memory: CampaignMemory) -> None:
         for saved in getattr(memory, field, {}).values():
             bind_parts(saved['parts'], {step['part']: step['name'] for step in saved['steps']})
     # Each coal source already matches a solid corridor with the same target.
+    endpoints = []
     for route in getattr(memory, 'solid_commitments', {}).values():
         for endpoint in (route['source'], route['target']):
+            endpoints.append(endpoint)
             bind(endpoint['role'], endpoint['unit_number'], endpoint['name'])
 
-    if memory.connector_ownership is not None:
-        routes = memory.connector_ownership['routes']
-        actor = None
-        context = None
-        epoch = getattr(memory, 'solid_epoch', {})
+    epoch = getattr(memory, 'solid_epoch', {})
+    outposts = getattr(memory, 'outpost_commitments', {})
+    routes = memory.connector_ownership['routes'] if memory.connector_ownership is not None else {}
+    worlds = {(row['surface_index'], row['force_index'])
+              for row in (*outposts.values(), *routes.values())}
+    if epoch:
+        worlds.add((epoch['surface_index'], epoch['force_index']))
+    if len(worlds) > 1:
+        raise CompletionRefused("Retained routes disagree on surface or force")
+
+    if routes:
+        actor = next(iter(routes.values()))['actor_unit']
         for route in routes.values():
-            current = tuple(route[key] for key in ('actor_unit', 'surface_index', 'force_index'))
-            if context is None:
-                context = current
-                actor = current[0]
-            if current != context or (epoch and any(route[key] != epoch[key]
-                    for key in ('surface_index', 'force_index'))):
-                raise CompletionRefused("Connector routes disagree on actor or world")
+            if route['actor_unit'] != actor:
+                raise CompletionRefused("Connector routes disagree on actor")
             if route['source'] == route['target']:
                 raise CompletionRefused("Connector endpoints must be distinct")
             for side in ('source', 'target'):
@@ -82,7 +86,7 @@ def _check_route_identities(memory: CampaignMemory) -> None:
         for field in ('solid_commitments', 'coal_commitments', 'outpost_commitments'):
             for saved in getattr(memory, field, {}).values():
                 surface = (saved['surface_index'] if field == 'outpost_commitments'
-                           else getattr(memory, 'solid_epoch', {})['surface_index'])
+                           else epoch['surface_index'])
                 for step in saved['steps']:
                     if step['part'] in saved['parts']:
                         point = step['position']
@@ -91,10 +95,10 @@ def _check_route_identities(memory: CampaignMemory) -> None:
                                    else (0,))
                         occupied.update((surface, point['x'] + dx, point['y'] + dy)
                                         for dx in offsets for dy in offsets)
-        _check_connector_cells(routes, set(roles) | {actor}, occupied)
+        _check_connector_cells(routes, set(roles) | {actor}, occupied, endpoints)
 
 
-def _check_connector_cells(routes, endpoint_and_part_units, occupied) -> None:
+def _check_connector_cells(routes, endpoint_and_part_units, occupied, endpoints) -> None:
     locations = {}
     occupants = {}
     for receipt, route in routes.items():
@@ -106,6 +110,9 @@ def _check_connector_cells(routes, endpoint_and_part_units, occupied) -> None:
                 raise CompletionRefused("A connector cell reuses a retained route unit")
             position = cell['position']
             location = (route['surface_index'], position['x'], position['y'])
+            # All retained routes have already been matched to one surface.
+            if any(solid_routes._inside(location[1:], endpoint) for endpoint in endpoints):
+                raise CompletionRefused("Connector cell overlaps a solid route endpoint")
             if location in occupied:
                 raise CompletionRefused("Connector cell overlaps paid construction")
             identity = (unit, route['kind'])

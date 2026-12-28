@@ -863,10 +863,59 @@ def test_connector_matches_solid_epoch(tmp_path, field):
     owner['session_id'] = memory.session_id
     route = next(iter(owner['routes'].values()))
     route['session_id'] = memory.session_id
+    route['cells'][0]['position'] = {'x': .5, 'y': 2.5}
     if field:
         route[field] += 1
     memory.connector_ownership = owner
     check_retained_owners(tmp_path, asdict(memory), allowed=field is None)
+
+
+@pytest.mark.parametrize('side', ['source', 'target'])
+def test_connector_avoids_solid_endpoint_footprint(tmp_path, side):
+    from test_cross_family_paid_identity import _solid_memory
+
+    memory = _solid_memory()
+    endpoint = next(iter(memory.solid_commitments.values()))[side]
+    owner = connector_owner()
+    owner['session_id'] = memory.session_id
+    route = next(iter(owner['routes'].values()))
+    route['session_id'] = memory.session_id
+    point = endpoint['position']
+    route['cells'][0]['position'] = {'x': point['x'], 'y': point['y'] + 1}
+    memory.connector_ownership = owner
+    check_retained_owners(tmp_path, asdict(memory), allowed=False)
+
+
+@pytest.mark.parametrize('peer', ['connector', 'solid', 'outpost'])
+@pytest.mark.parametrize('field', ['surface_index', 'force_index', None])
+def test_outpost_matches_retained_world(tmp_path, peer, field):
+    from test_cross_family_paid_identity import _outpost_memory, _solid_memory
+
+    value = asdict(_outpost_memory())
+    outposts = value['outpost_commitments']
+    saved = next(iter(outposts.values()))
+    if peer == 'connector':
+        owner = connector_owner()
+        owner['session_id'] = value['session_id']
+        route = next(iter(owner['routes'].values()))
+        route['session_id'] = value['session_id']
+        route['cells'][0]['position'] = {'x': 999.5, 'y': 999.5}
+        value['connector_ownership'] = owner
+    elif peer == 'solid':
+        solid = asdict(_solid_memory())
+        value.update({key: row for key, row in solid.items() if key.startswith('solid_')})
+    else:
+        second = deepcopy(saved)
+        for step in second['steps']:
+            step['position']['x'] += 20
+        for part in second['parts'].values():
+            part['role'] = part['role'].replace('iron-ore', 'copper-ore')
+            part['unit_number'] += 10
+            part['receipt'] += ':copper'
+        outposts['copper-ore'] = second
+    if field:
+        saved[field] += 1
+    check_retained_owners(tmp_path, value, allowed=field is None)
 
 
 @pytest.mark.parametrize('actor', [11, 12, 100, 13])
