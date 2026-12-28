@@ -83,15 +83,26 @@ def test_single_delivery_tracks_each_arm_and_belt_lane(lane):
 @pytest.mark.parametrize('contamination', ['foreign', 'quality'])
 def test_invalid_held_item_faults_without_flow_credit_or_payment(arm, contamination):
     factory, state, lua, calls, identity, paid, commands, stock = paid_route()
-    row = observe(factory, state)
-    before = deepcopy(row['flow'])
     lua.globals().ARM = arm
+    lua.execute('''
+        local cell=select(2,next(storage.solid_routes.cells))
+        source.output.values[cell.item]=source.output.values[cell.item]-1
+        cell.parts[ARM].entity.held_stack={valid_for_read=true,
+            name=cell.item,count=1,quality={name="normal"}}
+        game.tick=game.tick+60
+    ''')
+    row = observe(factory, state)
+    assert routes.current(row, state) and row['topology']
+    before = deepcopy(row['flow'])
+    assert (before['sent'], before['received'], before['positive_samples']) == (1, 0, 0)
+    check_paid(row, lua, calls, identity, paid, commands, stock)
+
+    # Keep the pipeline count constant so only the held item can cause a fault.
     lua.globals().FOREIGN = contamination == 'foreign'
     lua.execute('''
         local cell=select(2,next(storage.solid_routes.cells))
-        cell.parts[ARM].entity.held_stack={valid_for_read=true,
-            name=FOREIGN and "copper-plate" or cell.item,count=1,
-            quality={name=FOREIGN and "normal" or "rare"}}
+        local stack=cell.parts[ARM].entity.held_stack
+        if FOREIGN then stack.name="copper-plate" else stack.quality.name="rare" end
         game.tick=game.tick+60
     ''')
     for _ in range(2):
