@@ -85,8 +85,6 @@ def pending(controller):
     if (binding["confidence_floor"] != controller.confidence_floor
             or binding["max_request_bytes"] != controller.max_request_bytes):
         raise ValueError("Pending two-stage decision configuration changed")
-    if record["phase"] in {"assessment_ready", "choice_ready"}:
-        protocol.require_client_quantum(controller.jev, prepared)
     return True
 
 

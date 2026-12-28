@@ -56,6 +56,23 @@ def test_resume_all_rejected_settles_without_matching_precision(
     assert client.calls == [] and backend.actions == []
 
 
+@pytest.mark.parametrize("phase", ["assessment_ready", "choice_ready"])
+@pytest.mark.parametrize("saved,current", [(0, .01), (.01, 0)])
+def test_stale_ready_checkpoint_settles_without_matching_precision(
+        tmp_path, monkeypatch, phase, saved, current):
+    backend, checkpoint, original = checkpoint_at(tmp_path, monkeypatch, phase, saved)
+    backend.inv["iron-ore"] = 3
+    client = LiveClient()
+    client.answer_quantum = current
+    loop, _, _ = campaign(tmp_path, monkeypatch, client=client, backend=backend, resume=True)
+    loop.step()
+    record = CampaignMemory.load(checkpoint, backend.session_id, "bootstrap_mining").two_stage_decision
+    assert record["phase"] == "settled"
+    assert record["outcome"] == "stale_evidence"
+    assert record["assessment"] == json.loads(encoded(original["assessment"]))
+    assert client.calls == [] and backend.actions == []
+
+
 @pytest.mark.parametrize("phase,calls", [("assessment_ready", 2),
                                          ("assessment_received", 1),
                                          ("choice_ready", 1)])
