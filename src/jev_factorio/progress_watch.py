@@ -164,6 +164,7 @@ def smelting_sample(observation, validation, **binding):
     if not isinstance(entities, dict):
         raise ValueError('missing native furnace observations')
     machines = []
+    seen_units = set()
     for recipe in ('iron-plate', 'copper-plate', 'steel-plate'):
         role = 'recipe:' + recipe
         row = entities.get(role)
@@ -172,6 +173,11 @@ def smelting_sample(observation, validation, **binding):
         if (not isinstance(row, dict) or row.get('name') not in {
                 'stone-furnace', 'steel-furnace', 'electric-furnace'}):
             raise ValueError('invalid registered furnace')
+        unit = row.get('unit_number')
+        if type(unit) is int and unit > 0:
+            if unit in seen_units:
+                raise ValueError('duplicate registered furnace')
+            seen_units.add(unit)
         # Empty furnaces have no active recipe. Neither idle inventory nor an
         # unrelated recipe supplies activity credit for this registered role.
         if row.get('recipe') != recipe:

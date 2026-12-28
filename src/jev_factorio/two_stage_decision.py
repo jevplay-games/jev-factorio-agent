@@ -264,8 +264,20 @@ def validate(record, session_id, target):
     if (record["outcome"] is not None and record["outcome"] not in _OUTCOMES
             or (phase == "settled") != (record["outcome"] is not None)):
         raise ValueError("Invalid two-stage disposition")
-    if record["provider"] is not None and not isinstance(record["provider"], dict):
+    outcome = record["outcome"]
+    provider = record["provider"]
+    if ((outcome == "provider_blocked" and not isinstance(provider, dict))
+            or (outcome != "provider_blocked" and provider is not None)):
         raise ValueError("Invalid two-stage provider disposition")
+    # A failed call has saved either no answers or only an assessment and its
+    # derived choice request. Request construction fails between those calls.
+    evidence = tuple(record[key] is not None
+                     for key in ("assessment", "choice_request", "choice"))
+    if (outcome in {"invalid_answer", "provider_blocked"}
+            and evidence not in {(False, False, False), (True, True, False)}):
+        raise ValueError("Two-stage failure disagrees with saved responses")
+    if outcome == "request_rejected" and evidence != (True, False, False):
+        raise ValueError("Two-stage request rejection disagrees with saved responses")
     if record["outcome"] == "selected":
         if (record["choice"] is None or record["choice"]["candidate"]["choice"] == "observe"
                 or record["choice"]["candidate"]["confidence"] < binding["confidence_floor"]):
