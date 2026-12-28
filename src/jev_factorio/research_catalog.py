@@ -137,7 +137,7 @@ def parse(data: Any) -> dict:
         trigger = tech.get("trigger")
         if trigger is not None:
             trigger = {key: trigger[key] for key in ("type", "item", "entity", "fluid")
-                       if isinstance(trigger, dict) and isinstance(trigger.get(key), str) and NAME.match(trigger[key])}
+                       if isinstance(trigger, dict) and isinstance(trigger.get(key), str) and NAME.fullmatch(trigger[key])}
             count = _count(trigger and tech["trigger"].get("count"))
             if count is not None:
                 trigger["count"] = count

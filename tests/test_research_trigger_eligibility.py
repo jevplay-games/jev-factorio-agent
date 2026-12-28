@@ -43,6 +43,16 @@ def test_malformed_trigger_metadata_is_not_a_trigger(trigger):
     assert summary(raw)['current'] is None
 
 
+def test_trigger_type_with_trailing_newline_does_not_mask_eligible_sibling():
+    raw = catalog()
+    raw['technologies']['a-blocked']['prerequisites'] = []
+    raw['technologies']['a-blocked']['trigger'] = {'type': 'craft-item\n', 'item': 'iron-plate'}
+    parsed = rc.parse(raw)
+    assert 'type' not in parsed['technologies']['a-blocked']['trigger']
+    result = rc.Tree(parsed).summary(set(), None, None, {})
+    assert result['current']['name'] == 'b-ready'
+
+
 def test_known_prerequisite_and_deterministic_order_and_gates():
     raw = catalog()
     raw['technologies']['missing'] = {}
