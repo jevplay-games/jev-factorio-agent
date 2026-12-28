@@ -45,6 +45,12 @@ def load_json(raw: bytes | str):
     return value
 
 
+def _same_regular_entry(path: Path, descriptor_stat: os.stat_result) -> bool:
+    entry = path.lstat()
+    return (stat.S_ISREG(entry.st_mode)
+            and (entry.st_dev, entry.st_ino) == (descriptor_stat.st_dev, descriptor_stat.st_ino))
+
+
 def stable_read(path: Path, maximum: int = MAX_JSON, *, private: bool = False) -> bytes:
     """Reject symlink/nonregular endpoints and reads changed during collection."""
     descriptor = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
@@ -56,8 +62,9 @@ def stable_read(path: Path, maximum: int = MAX_JSON, *, private: bool = False) -
             raise ValueError('Private configuration must be owned by this user with mode 0600 or stricter')
         raw = stream.read(maximum + 1)
         after = os.fstat(stream.fileno())
+        same_entry = _same_regular_entry(path, after)
     keys = ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns')
-    if (path.is_symlink() or len(raw) > maximum or len(raw) != before.st_size
+    if (not same_entry or len(raw) > maximum or len(raw) != before.st_size
             or any(getattr(before, k) != getattr(after, k) for k in keys)):
         raise ValueError('Input changed during capture')
     return raw
@@ -75,7 +82,8 @@ def hash_file(path: Path, maximum: int = 16 * 1024**3) -> dict:
             if size > maximum: raise ValueError('Save size exceeded budget')
             digest.update(chunk)
         after = os.fstat(stream.fileno())
-    if path.is_symlink() or size != before.st_size or any(getattr(before, k) != getattr(after, k)
+        same_entry = _same_regular_entry(path, after)
+    if not same_entry or size != before.st_size or any(getattr(before, k) != getattr(after, k)
             for k in ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns')):
         raise ValueError('Save changed during capture')
     return {'sha256': digest.hexdigest(), 'bytes': size}
