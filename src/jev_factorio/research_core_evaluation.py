@@ -43,6 +43,10 @@ def reduce_core_run(run: VerifiedRun, *, allow_mixed_treatments: bool = False) -
 
     for event in run.events:
         payload, kind, sequence = event["payload"], event["event_type"], event["sequence"]
+        if kind in {"model_request", "model_response"}:
+            for field in ("observation_id", "requested_model"):
+                if payload.get(field) is not None:
+                    text(payload[field], field)
         trace = payload.get("trace_id")
         if trace is not None:
             traces.add(text(trace, "trace_id"))

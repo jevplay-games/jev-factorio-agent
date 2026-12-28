@@ -60,6 +60,30 @@ def test_missing_optional_binding_is_unknown(tmp_path, field, missing_from):
     assert call["requested_model"] == request.get("requested_model")
 
 
+@pytest.mark.parametrize("value", [1, True, "", [], {}])
+@pytest.mark.parametrize("side", ["request", "response", "pending"])
+def test_invalid_observation_identity_rejected(tmp_path, value, side):
+    request, response = dict(BINDINGS), dict(BINDINGS)
+    if side in {"request", "pending"}:
+        request["observation_id"] = value
+        response["observation_id"] = True if value == 1 else None
+    else:
+        request["observation_id"] = None
+        response["observation_id"] = value
+    path = make_run(tmp_path / "run", request, response, include_response=side != "pending")
+    with pytest.raises(EvidenceError, match="observation_id must be a nonempty string"):
+        evaluate_run(path, allow_mixed_treatments=True)
+
+
+@pytest.mark.parametrize("value", [1, True, "", [], {}])
+def test_invalid_response_requested_model_rejected_when_request_missing(tmp_path, value):
+    request = {**BINDINGS, "requested_model": None}
+    response = {**BINDINGS, "requested_model": value}
+    path = make_run(tmp_path / "run", request, response)
+    with pytest.raises(EvidenceError, match="requested_model must be a nonempty string"):
+        evaluate_run(path, allow_mixed_treatments=True)
+
+
 def test_incomplete_call_remains_pending_and_unknown(tmp_path):
     result = evaluate_run(make_run(tmp_path / "run", include_response=False))
     call, = result.tables["model_calls"]
