@@ -176,8 +176,16 @@ def source_revision(cwd: Path, *, timeout: float = 10,
         return None
 
 
+def _sync_audit_directory(path: Path) -> None:
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
 def append_audit(path: Path, record: dict) -> None:
-    """Append an outbox event once, or verify an already-durable identical tail.
+    """Append an outbox event once, or synchronize an identical tail.
 
     Caller holds the supervisor lock. A partial tail is evidence of an interrupted
     append and requires explicit repair; it is never silently truncated.
@@ -204,9 +212,10 @@ def append_audit(path: Path, record: dict) -> None:
         if tail.get("event_id") == record["event_id"]:
             if tail != record:
                 raise ValueError("Supervisor audit event ID collision")
-            # The previous process may have died before its fsync completed.
+            # A previous append may have failed at either durability barrier.
             with path.open("ab") as stream:
                 os.fsync(stream.fileno())
+            _sync_audit_directory(path)
             return
         if tail.get("run_id") not in {None, record["run_id"]}:
             raise ValueError("Supervisor audit belongs to a different run")
@@ -218,8 +227,4 @@ def append_audit(path: Path, record: dict) -> None:
         stream.write((json.dumps(record, sort_keys=True, allow_nan=False) + "\n").encode("utf-8"))
         stream.flush()
         os.fsync(stream.fileno())
-    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(directory)
-    finally:
-        os.close(directory)
+    _sync_audit_directory(path)
