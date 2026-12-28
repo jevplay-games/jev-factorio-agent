@@ -8,7 +8,7 @@ import pytest
 from jev_factorio.acceptance_io import canonical
 from jev_factorio.complete_capture import capture, verify
 from jev_factorio.dev_preflight_v2 import REPORT_SCHEMA, SCOPE, query_sha256
-from test_complete_capture import test_complete_capture_v2_admission_roundtrip as legacy_fixture
+from test_complete_capture import seed_complete_trial as legacy_fixture
 from test_transport_ownership_preflight_v2 import native_for_checkpoint, wire_native
 
 

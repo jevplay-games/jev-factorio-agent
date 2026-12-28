@@ -182,11 +182,15 @@ until a new full anchor arrives. Offline evidence readers reconstruct rows befor
 measuring them; raw-file hashes continue to bind the encoded file bytes. Model, action, and
 hash-chained research events remain full records.
 
-Decoder expansion is bounded before copying referenced subtrees: one reconstructed row may use
-at most 16 MiB and one million JSON values, and materializing a JSONL stream is capped at 512 MiB
-of reconstructed rows. Skipped blank lines still count toward an anchor's byte/row retention
+Full rows and decoder expansion are bounded before copying an anchor or referenced subtrees:
+one row may use at most 16 MiB of canonical JSON and one million JSON values. The physical line
+has a separate byte limit; escaped text can make the canonical form larger than the input line.
+Materializing a JSONL stream is capped at 512 MiB of reconstructed rows. Skipped blank lines still count toward an anchor's byte/row retention
 window. The gameplay writer uses LF explicitly so its recorded byte count matches the bytes on
-disk on Windows as well as POSIX systems.
+disk on Windows as well as POSIX systems. Before each gameplay append, the writer checks the
+opened file's device, inode and size against the last successful append. A changed file or
+unexpected size starts a new full anchor; an append or close failure discards the reference.
+A partial line is not repaired, and concurrent writers are not supported.
 
 Historical `persistent_wait_repeat` omission-marker rows from the earlier format remain readable
 as opaque legacy rows; their omitted fields cannot be recovered retroactively. The new writer
@@ -242,7 +246,10 @@ less inline than a path and SHA256 reference; changed small objects can also
 cost less inline than one node per field. Reconstruction still returns the
 complete original typed JSON record. The version, decoder grammar, checksums,
 source/session scope, 12-row and 512 KiB anchor windows, and reconstruction
-limits are unchanged. Model, action and research records retain their existing
+limits are unchanged. When nesting would make a typed node or its envelope exceed
+the JSON depth limit, the writer selects a legal alternative or writes a full
+record, which becomes the next eligible anchor. Invalid or excessively nested
+source records remain errors. Model, action and research records retain their existing
 full-record behavior. Size savings depend on the recorded workload and do not
 establish native latency or throughput improvement.
 
