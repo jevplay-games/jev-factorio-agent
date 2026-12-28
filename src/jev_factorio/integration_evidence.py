@@ -363,7 +363,7 @@ def _final_output_ownership_issues(final: dict, session: str, last_tick: int,
     factory = snapshot_data.get('factory', {}) if isinstance(snapshot_data, dict) else {}
     try:
         snapshot = SimpleNamespace(session_id=session, tick=last_tick, factory=factory)
-        observed = output_buffers.sources(snapshot)
+        observed = output_buffers.source_envelope_rows(snapshot)
         typed_final = load_checkpoint_data(final, session, 'rocket_launch')
         retained = output_buffers.expected_commitments(typed_final)
     except (ValueError, KeyError, TypeError, AttributeError):
@@ -375,6 +375,13 @@ def _final_output_ownership_issues(final: dict, session: str, last_tick: int,
             issues.add('final_output_evidence_log_mismatch')
     except (TypeError, ValueError):
         issues.add('final_output_evidence_log_mismatch')
+
+    # A bad pickup identity can also contradict the checkpoint's paid owner.
+    # Keep comparing the captured rows even when they cannot authorize pickup.
+    try:
+        output_buffers.validate_source_rows(observed)
+    except ValueError:
+        issues.add('invalid_final_composed_observation')
 
     supported_sources = output_buffers.SOURCES | output_buffers.SUCCESSOR_SOURCES
     for source, row in observed.items():
@@ -908,7 +915,7 @@ def analyze_rows(rows: list[dict], trial: dict, initial: dict, final: dict) -> d
     evidence_hash = hashlib.sha256()
     previous_tick = previous_time = None
     first_time = first_tick = last_time = last_tick = None
-    received_receipts, receipt_values, window_receipts = set(), {}, {}
+    received_receipts, receipt_values, receipt_first_ticks, window_receipts = set(), {}, {}, {}
     deliveries, consumptions = Counter(), Counter()
     first_consumed = previous_consumed = observed_consumed = None
     observed_research = set()
@@ -1154,10 +1161,13 @@ def analyze_rows(rows: list[dict], trial: dict, initial: dict, final: dict) -> d
             observed_consumed = dict(consumed_now)
             completed_now = state.get('researched')
             if (not isinstance(completed_now, list) or len(completed_now) > 4096
-                    or any(not isinstance(v, str) or len(v) > 128 for v in completed_now)):
+                    or any(not isinstance(v, str) or len(v) > 128
+                           or not any(char.isalnum() for char in v) for v in completed_now)
+                    or len(set(completed_now)) != len(completed_now)):
                 raise ValueError('Invalid research completion evidence')
-            reject(not observed_research <= set(completed_now), 'research_completion_regressed')
-            observed_research = set(completed_now)
+            completed_now = set(completed_now)
+            reject(not observed_research <= completed_now, 'research_completion_regressed')
+            observed_research = completed_now
             research_now, progress_now = factory.get('research'), factory.get('research_progress')
             if isinstance(research_now, str) and research_now and _number(progress_now, 0, 1):
                 reject(progress_now < observed_progress.get(research_now, 0), 'research_progress_regressed')
@@ -1172,6 +1182,7 @@ def analyze_rows(rows: list[dict], trial: dict, initial: dict, final: dict) -> d
                 reject(receipt_id in receipt_values and receipt_value != receipt_values[receipt_id],
                        'receipt_identity_rewritten')
                 receipt_values.setdefault(receipt_id, receipt_value)
+                receipt_first_ticks.setdefault(receipt_id, tick)
             lab = factory.get('entities', {}).get('utility:lab', {})
             unit = lab.get('unit_number') if isinstance(lab, dict) else None
             reject(not _integer(unit, 1) or lab.get('name') != 'lab', 'owned_lab_missing')
@@ -1200,12 +1211,14 @@ def analyze_rows(rows: list[dict], trial: dict, initial: dict, final: dict) -> d
                                 or not _integer(receipt.get('unit_number'), 1) or receipt['unit_number'] != unit
                                 or not _integer(receipt.get('tick'))
                                 or not first_tick < receipt['tick'] <= tick
+                                or receipt['tick'] > receipt_first_ticks[receipt_id]
                                 or prior_after_tick is not None and receipt['tick'] <= prior_after_tick):
                             issues.add('unbound_science_delivery')
                         else:
                             deliveries[receipt['item']] += receipt['quantity']
                 if (receipt_id not in received_receipts and index > 0
-                        and _integer(receipt.get('tick')) and first_tick < receipt['tick'] <= tick):
+                        and _integer(receipt.get('tick')) and first_tick < receipt['tick'] <= tick
+                        and receipt['tick'] <= receipt_first_ticks[receipt_id]):
                     window_receipts[receipt_id] = deepcopy(receipt)
                 received_receipts.add(receipt_id)
             consumed = _counter(factory.get('consumed'))
@@ -1216,10 +1229,7 @@ def analyze_rows(rows: list[dict], trial: dict, initial: dict, final: dict) -> d
             increment = sum(max(0, consumed.get(p, 0) - (previous_consumed or consumed).get(p, 0)) for p in trial['science_packs'])
             consumptions = Counter({p: consumed.get(p, 0) - first_consumed.get(p, 0) for p in trial['science_packs']})
             previous_consumed = dict(consumed)
-            completed = state.get('researched')
-            if not isinstance(completed, list) or any(not isinstance(v, str) or len(v) > 128 for v in completed):
-                raise ValueError('Invalid research completion evidence')
-            completed = set(completed)
+            completed = completed_now
             reject(not researched_before <= completed, 'research_completion_regressed')
             research = factory.get('research')
             progress = factory.get('research_progress')

@@ -36,6 +36,12 @@ state only as part of an accepted complete read: decorator or final verification
 failure restores their exact previous values, including absent first-use fields.
 Attempted-read profiling remains available after a rejection.
 
+When `acceptance_runtime.player_index` is supplied, it must be an integer from 1
+through 2**53 - 1. The observer binds the first index only after the entire
+snapshot validates; later observations must supply the same index. Older snapshots
+may omit it until binding occurs. The existing session/actor/surface/force identity
+and its consumers are unchanged.
+
 An isolated base-only Factorio 2.0.77 diagnostic on 2026-09-28 exposed its
 empty-sequence encoding: a bootstrap with no placed drills or chests emits
 `placed_entities: {}`. Python normalizes exactly empty objects at the known
@@ -47,6 +53,10 @@ wire contract, not paid gameplay, performance or complete native acceptance.
 The researched sequence accepts up to the catalog limit of 5,000 distinct names;
 duplicates and larger sequences fail before publication. Existing envelope byte
 limits and other map bounds still apply.
+The primary snapshot JSON rejects repeated object members at any depth,
+nonfinite numbers (including overflow), and nesting beyond the parser's
+recursion limit. Invalid JSON fails before coherent state is published; the
+optional sidecar policies are unchanged.
 
 The FLE actor-state RPC, standalone fair-control RPC, actor/chest inventory
 helpers, broad FLE entity conversion and water/oil `nearest` helpers are absent

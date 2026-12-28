@@ -18,6 +18,28 @@ from .catalog import Catalog
 RAW_ITEMS = {"coal", "iron-ore", "copper-ore", "stone", "wood"}
 
 
+MAX_RECIPE_UNITS = 2**31 - 1
+
+
+def stack_batch_limit(stack: int, amount: int | float) -> int:
+    """Match machine fills and trigger evidence within the native counter range."""
+    if (type(stack) is not int or not 1 <= stack <= MAX_RECIPE_UNITS
+            or type(amount) not in {int, float} or not 0 < amount <= MAX_RECIPE_UNITS):
+        raise ValueError("Unsupported recipe ingredient or stack size")
+    limit = stack / amount
+    if limit > MAX_RECIPE_UNITS:
+        raise ValueError("Stack batch count outside the supported counter range")
+    return max(1, math.floor(limit))
+
+
+def recipe_batches(missing: int, output: int | float, *, max_required: int | None = None) -> int:
+    """Round the observed quotient once, then cap a single production step."""
+    required = missing / output
+    if not math.isfinite(required) or (max_required is not None and required > max_required):
+        raise ValueError("Recipe batch count outside the supported counter range")
+    return min(20, math.ceil(required))
+
+
 class FactoryPlanner:
     def __init__(self, catalog: Catalog, snapshot: GameSnapshot, goal: str,
                  max_expansions: int = 512) -> None:
@@ -127,6 +149,10 @@ class FactoryPlanner:
         identity = json.dumps(site, sort_keys=True, separators=(",", ":"), allow_nan=False)
         return f"{item}:target:{target}:site:{identity}"
 
+    def _private_successor_output(self, role: str) -> bool:
+        from ..successors import private_output
+        return 'successors' in self.factory and private_output(role, self.snapshot)
+
     def _output_pickup(self, item, missing):
         from ..coal_supply import private_source_roles
         network_sources = private_source_roles(self.snapshot)
@@ -143,10 +169,8 @@ class FactoryPlanner:
                     continue
             if role in network_sources:
                 continue  # Do not strand a raw-material need behind an illegal pickup.
-            if 'successors' in self.factory:
-                from ..successors import private_output
-                if private_output(role, self.snapshot):
-                    continue  # Trial or preferred output needs the successor-aware planner.
+            if self._private_successor_output(role):
+                continue  # Trial or preferred output needs the successor-aware planner.
             available = machine.get("output", {}).get(item, 0)
             if available:
                 candidates.append((role, machine, min(200, useful_missing, available)))
@@ -286,7 +310,10 @@ class FactoryPlanner:
             ))
         output = next(product["amount"] for product in recipe["products"]
                       if product["name"] == item)
-        batches = min(20, math.ceil(missing / output))
+        batches = recipe_batches(
+            missing, output,
+            max_required=MAX_RECIPE_UNITS if self._active_native_research_trigger else None,
+        )
         if self.catalog.hand_categories.get(recipe["category"]) and all(
             ingredient["type"] == "item" for ingredient in recipe["ingredients"]
         ):
@@ -456,7 +483,7 @@ class FactoryPlanner:
         for ingredient in recipe["ingredients"]:
             if ingredient["type"] == "item":
                 stack_size = self.catalog.stack_sizes.get(ingredient["name"], 200)
-                batches = min(batches, max(1, math.floor(stack_size / ingredient["amount"])))
+                batches = min(batches, stack_batch_limit(stack_size, ingredient["amount"]))
         name = self._machine_type(recipe)
         prerequisite = self._machine(role, name, path)
         if prerequisite:

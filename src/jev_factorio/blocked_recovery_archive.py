@@ -94,10 +94,12 @@ def _ensure_directory(checkpoint: Path) -> Path:
     return directory
 
 
-def _read_regular(path: Path, *, max_bytes: int = MAX_SEGMENT_BYTES) -> tuple[bytes, tuple]:
+def _read_regular(path: Path, *, max_bytes: int = MAX_SEGMENT_BYTES,
+                  sync_expected: bytes | None = None) -> tuple[bytes, tuple]:
     # Opening a FIFO for reading otherwise waits for a writer before fstat can
     # reject it. Nonblocking mode has no effect on reads of regular files.
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    flags = ((os.O_RDWR if sync_expected is not None else os.O_RDONLY)
+             | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     fd = os.open(path, flags)
     try:
         before = os.fstat(fd)
@@ -120,7 +122,34 @@ def _read_regular(path: Path, *, max_bytes: int = MAX_SEGMENT_BYTES) -> tuple[by
         _check_owner_mode(path_info, directory=False)
         if _metadata(before) != _metadata(after) or not _same_handle_path(after, path_info):
             raise ValueError("Blocked-recovery archive segment changed while reading")
-        return b"".join(chunks), _metadata(path_info)
+        raw = b"".join(chunks)
+        if sync_expected is not None:
+            if raw != sync_expected:
+                raise ValueError("Blocked-recovery orphan segment does not match exact history")
+            # A complete orphan can have been left by a failed file sync. Keep
+            # the verified descriptor open through the durability barrier, then
+            # recheck both its bytes and its binding to the directory entry.
+            os.fsync(fd)
+            os.lseek(fd, 0, os.SEEK_SET)
+            remaining = len(raw)
+            chunks = []
+            while remaining:
+                part = os.read(fd, min(remaining, 1024 * 1024))
+                if not part:
+                    raise ValueError("Blocked-recovery archive segment was truncated during sync")
+                chunks.append(part)
+                remaining -= len(part)
+            if os.read(fd, 1) or b"".join(chunks) != sync_expected:
+                raise ValueError("Blocked-recovery archive segment changed during sync")
+            synced = os.fstat(fd)
+            synced_path = path.lstat()
+            _check_owner_mode(synced, directory=False)
+            _check_owner_mode(synced_path, directory=False)
+            if (_metadata(before) != _metadata(synced)
+                    or not _same_handle_path(synced, synced_path)):
+                raise ValueError("Blocked-recovery archive segment changed during sync")
+            path_info = synced_path
+        return raw, _metadata(path_info)
     finally:
         os.close(fd)
 
@@ -512,9 +541,7 @@ def archive_full_tail(checkpoint: Path, memory) -> VerifiedAttemptArchive:
         fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL
                      | getattr(os, "O_NOFOLLOW", 0), 0o600)
     except FileExistsError:
-        existing, _ = _read_regular(destination)
-        if existing != raw:
-            raise ValueError("Blocked-recovery orphan segment does not match exact history")
+        _read_regular(destination, sync_expected=raw)
     else:
         try:
             _check_owner_mode(os.fstat(fd), directory=False)
@@ -533,8 +560,7 @@ def archive_full_tail(checkpoint: Path, memory) -> VerifiedAttemptArchive:
                 raise OSError("Blocked-recovery archive entry changed during write")
         finally:
             os.close(fd)
-    # Also sync on exact-orphan reuse: the previous writer may have crashed
-    # after file fsync but before making the directory entry durable.
+    # Publish the directory entry only after the segment contents are synced.
     _sync_directory(directory)
     new_pointer = {
         "schema": 1, "session_id": memory.session_id, "target": memory.target,

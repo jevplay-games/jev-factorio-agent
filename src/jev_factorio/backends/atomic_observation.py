@@ -216,6 +216,11 @@ def observe_atomic(native: Any, snapshot: GameSnapshot) -> GameSnapshot:
     for key in ('actor_unit', 'surface_index', 'force_index'):
         if type(runtime.get(key)) is not int or runtime[key] != result[key]:
             raise ValueError('Atomic runtime identity changed')
+    prior_player = getattr(native, '_coherent_player_index', None)
+    player_index = (_integer(runtime['player_index'], 'player index', 1)
+                    if 'player_index' in runtime else None)
+    if prior_player is not None and player_index != prior_player:
+        raise ValueError('Atomic player identity changed or missing')
     for key in ('entities', 'receipts'):
         factory[key] = _map(factory.get(key), key)
     # Capacity is private same-tick planning evidence. Keep it off factory and
@@ -418,6 +423,8 @@ def observe_atomic(native: Any, snapshot: GameSnapshot) -> GameSnapshot:
     backend._resources, backend._drill = resources, drill
     backend._bootstrap_output_pending = factory.get('bootstrap_output_pending', False)
     native._coherent_identity, native._coherent_tick = identity, tick
+    # The crafting wrapper and backend still have to verify this snapshot.
+    snapshot._coherent_player_index = player_index
     native._coherent_drill = drill.unit_number if drill else None
     for name, value in counts.items():
         backend._observation_profile.cache[name] += value

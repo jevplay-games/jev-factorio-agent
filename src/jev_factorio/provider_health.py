@@ -10,6 +10,7 @@ import math
 import time
 import types
 from copy import deepcopy
+from datetime import timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from uuid import uuid4
@@ -17,6 +18,24 @@ from uuid import uuid4
 import requests
 
 from .operational_safety import SafetyStateError, atomic_json, read_json
+
+
+def _retry_after_seconds(raw, now: float) -> float | None:
+    """Project a Retry-After value onto the receipt clock, bounded to one hour."""
+    try:
+        seconds = float(raw)
+    except (ValueError, TypeError, OverflowError):
+        try:
+            date = parsedate_to_datetime(raw)
+            if date.tzinfo is None:
+                # HTTP's obsolete asctime form has no zone but denotes GMT.
+                date = date.replace(tzinfo=timezone.utc)
+            seconds = date.timestamp() - now
+        except (ValueError, TypeError, OverflowError, OSError, AttributeError):
+            return None
+    if not math.isfinite(seconds):
+        return None
+    return min(3600.0, max(0.0, seconds))
 
 
 # Legacy checkpoint migration must know which concrete provider implementation
@@ -737,16 +756,9 @@ class ProviderCircuit:
             delay = self._delay(budget_category, attempts)
             response = error.response if isinstance(error, requests.HTTPError) else None
             if response is not None:
-                try:
-                    retry_after = float(response.headers.get("Retry-After", "0"))
-                    if math.isfinite(retry_after):
-                        delay = max(delay, min(3600, max(0, retry_after)))
-                except (ValueError, TypeError):
-                    try:
-                        retry_at = parsedate_to_datetime(response.headers.get("Retry-After", "")).timestamp()
-                        delay = max(delay, min(3600, max(0, retry_at - failure_at)))
-                    except (ValueError, TypeError, OverflowError):
-                        pass
+                retry_after = _retry_after_seconds(response.headers.get("Retry-After"), failure_at)
+                if retry_after is not None:
+                    delay = max(delay, retry_after)
             self.state.update(category=kind,
                               phase="exhausted" if attempts >= budget_limit else "cooldown",
                               next_probe_at=failure_at + delay, in_flight=None)
@@ -927,7 +939,7 @@ class ProviderCircuit:
         self.state = before
         self._save_decision_state(expected)
 
-    def _decision_failure_state(self, lease, record, flight):
+    def _decision_failure_state(self, lease, record, flight, *, failure_at=None):
         """Finish one already-durable provider error exactly once."""
         from .provider_decision_wal import MAY_HAVE_BEEN_SENT, NOT_SENT
 
@@ -976,14 +988,13 @@ class ProviderCircuit:
             budget_limit = min(self.state.get("budget_limit") or self._limit(budget_category),
                                self._limit(kind))
             self.state.update(budget_category=budget_category, budget_limit=budget_limit)
-        delay = self._delay(budget_category, attempts)
+        # Older records lack a receipt time; conservatively start at recovery.
+        backoff_start = record.failure_at if record.failure_at is not None else (
+            failure_at if failure_at is not None else now)
+        next_probe = backoff_start + self._delay(budget_category, attempts)
         cooldown = record.cooldown
         if cooldown is not None:
-            cooldown_end = cooldown["received_at"] + cooldown["retry_after_seconds"]
-            delay = max(delay, max(0.0, cooldown_end - now))
-        next_probe = now + delay
-        if cooldown is not None:
-            next_probe = max(now + self._delay(budget_category, attempts),
+            next_probe = max(next_probe,
                              cooldown["received_at"] + cooldown["retry_after_seconds"])
         self.state.update(category=kind,
                           phase="exhausted" if attempts >= budget_limit else "cooldown",
@@ -1158,6 +1169,7 @@ class ProviderCircuit:
             if record.state != "response_received":
                 raise SafetyStateError("Provider returned without a durable WAL response")
         except BaseException as error:
+            failure_at = self.clock()
             record = lease.inspect_optional()
             current_flight = self.state.get("in_flight")
             if (record is not None and record.state == "failed"
@@ -1167,7 +1179,7 @@ class ProviderCircuit:
             if (record is not None and record.state == "failed"
                     and record.phase == RESPONSE_RECEIVED
                     and record.error_category is not None):
-                self._decision_failure_state(lease, record, current_flight)
+                self._decision_failure_state(lease, record, current_flight, failure_at=failure_at)
                 raise ProviderBlocked(
                     self.state, called=True, identity=identity,
                     delivery_phase=RESPONSE_RECEIVED,
@@ -1179,7 +1191,7 @@ class ProviderCircuit:
                 if record is not None and record.state == "ambiguous":
                     if kind == "unknown_outcome":
                         raise
-                    self._decision_failure_state(lease, record, current_flight)
+                    self._decision_failure_state(lease, record, current_flight, failure_at=failure_at)
                     raise ProviderBlocked(
                         self.state, called=True, identity=identity,
                         delivery_phase=getattr(error, "delivery_phase", MAY_HAVE_BEEN_SENT),
@@ -1294,17 +1306,9 @@ class ProviderCircuit:
                     delay = self._delay(budget_category, attempts)
                     response = error.response if isinstance(error, requests.HTTPError) else None
                     if response is not None:
-                        try:
-                            retry_after = float(response.headers.get("Retry-After", "0"))
-                            if math.isfinite(retry_after):
-                                delay = max(delay, min(3600, max(0, retry_after)))
-                        except (ValueError, TypeError):
-                            try:
-                                retry_at = parsedate_to_datetime(
-                                    response.headers.get("Retry-After", "")).timestamp()
-                                delay = max(delay, min(3600, max(0, retry_at - failure_at)))
-                            except (ValueError, TypeError, OverflowError):
-                                pass
+                        retry_after = _retry_after_seconds(response.headers.get("Retry-After"), failure_at)
+                        if retry_after is not None:
+                            delay = max(delay, retry_after)
                     self.state.update(category=kind,
                                       phase="exhausted" if attempts >= budget_limit else "cooldown",
                                       next_probe_at=failure_at + delay, in_flight=None)

@@ -38,6 +38,7 @@ receipt is retained. The source reads and checks this witness; it does not
 substitute that file for signature verification. Both the pinned witness and the
 atomic sidecar reject duplicate JSON keys at any depth, nonfinite numbers and
 JSON nesting deeper than 128 containers before publishing an observation.
+A rejected sidecar leaves the input observation’s pending-work flag unchanged.
 
 The atomic observation appends a read sidecar in the same native command. It
 binds current full normal-quality output and separately typed iron-ore actor

@@ -131,3 +131,22 @@ def test_decorator_exception_is_preserved(monkeypatch):
     assert caught.value is error
     assert_restored(prior)
     assert len(calls) == 2
+
+
+def test_rejected_first_player_restores_publication_before_rebinding(monkeypatch):
+    backend, native, payload, calls = setup(monkeypatch, craft=True)
+    prior = saved_fields(backend, native)
+    runtime = payload['factory']['acceptance_runtime']
+    runtime['player_index'] = 7
+    payload['factory']['craft_job_inventory']['items']['coal'] = 7
+
+    with pytest.raises(ValueError, match='inventory'):
+        backend.observe()
+    assert_restored(prior)
+    assert getattr(native, '_coherent_player_index', None) is None
+
+    payload['factory']['craft_job_inventory']['items']['coal'] = 8
+    runtime['player_index'] = 8
+    backend.observe()
+    assert native._coherent_player_index == 8
+    assert len(calls) == 2
