@@ -11,6 +11,7 @@ durably selects one.
 """
 from __future__ import annotations
 
+import copy
 import errno
 import hashlib
 import json
@@ -78,7 +79,7 @@ class WALBusyError(ProviderDecisionWALError):
 
 
 class WALCapacityError(ProviderDecisionWALError):
-    """A fixed record, unresolved-request, or byte bound has been reached."""
+    """A fixed record, unresolved-request, JSON shape, or byte bound has been reached."""
 
 
 class WALIdentityConflict(ProviderDecisionWALError):
@@ -101,14 +102,14 @@ class WALResponseConsumed(WALInvalidTransition):
     """The saved response was already committed by the future controller."""
 
 
-def _check_json(value: Any, *, max_bytes: int) -> bytes:
+def _check_json_shape(value: Any, *, max_nodes: int | None) -> int:
     nodes = 0
     active: set[int] = set()
 
     def visit(item: Any, depth: int) -> None:
         nonlocal nodes
         nodes += 1
-        if nodes > MAX_JSON_NODES or depth > MAX_JSON_DEPTH:
+        if (max_nodes is not None and nodes > max_nodes) or depth > MAX_JSON_DEPTH:
             raise ValueError("JSON value exceeds the decision ledger shape bound")
         kind = type(item)
         if item is None or kind is bool:
@@ -146,6 +147,11 @@ def _check_json(value: Any, *, max_bytes: int) -> bytes:
             active.remove(marker)
 
     visit(value, 0)
+    return nodes
+
+
+def _check_json(value: Any, *, max_bytes: int) -> bytes:
+    _check_json_shape(value, max_nodes=MAX_JSON_NODES)
     try:
         encoded = json.dumps(
             value, sort_keys=True, separators=(",", ":"),
@@ -276,7 +282,10 @@ def _record_unsigned(record: dict) -> dict:
 
 
 def _seal_record(record: dict) -> None:
-    record["record_sha256"] = _digest_json(_record_unsigned(record))
+    try:
+        record["record_sha256"] = _digest_json(_record_unsigned(record))
+    except ValueError as error:
+        raise WALCapacityError("Provider decision record exceeds JSON bounds") from error
 
 
 def _seal_document(document: dict) -> None:
@@ -763,16 +772,69 @@ class ProviderDecisionWAL:
         if self.path.parent.is_symlink() or not self.path.parent.is_dir():
             raise WALIntegrityError("Decision ledger parent must be an existing real directory")
 
-    def _commit(self, document: dict) -> None:
-        _seal_document(document)
+    @staticmethod
+    def _storage_size(document: dict) -> int:
         try:
-            storage_payload = json.dumps(
-                document, sort_keys=True, allow_nan=False,
-            ).encode("utf-8")
+            return len(json.dumps(document, sort_keys=True, allow_nan=False).encode("utf-8"))
         except (TypeError, ValueError, OverflowError, UnicodeError) as error:
             raise WALIntegrityError("Decision ledger cannot be encoded") from error
-        if len(storage_payload) > MAX_LEDGER_BYTES:
+
+    @classmethod
+    def _reservation_deficit(cls, document: dict) -> tuple[int, int]:
+        # Project one maximum-sized terminal failure for every dispatch
+        # still awaiting an outcome. Every subsequent write repeats this
+        # check under the writer lock, including writes by other actors.
+        # The nonnegative, finite cooldown floats serialize in at most
+        # 23 characters; the values below attain that width.
+        projected = copy.deepcopy(document)
+        for record in projected["records"]:
+            if record["events"][-1]["kind"] != "dispatch_authorized":
+                continue
+            projected["last_sequence"] += 1
+            record["events"].append({
+                "sequence": projected["last_sequence"],
+                "kind": "failed",
+                "phase": RESPONSE_RECEIVED,
+                "previous_event_sha256": "0" * 64,
+                "event_sha256": "0" * 64,
+                "error_category": "authentication_authorization",
+                "cooldown": {
+                    "received_at": 1.2345678901234567e-308,
+                    "retry_after_seconds": 1.2345678901234567e-308,
+                },
+                "http_status": 599,
+            })
+            record["error_category"] = "authentication_authorization"
+        size = cls._storage_size(projected)
+        # Sealing hashes the unsigned document. Count past the limit here
+        # so we can measure progress on ledgers written before reservation.
+        del projected["ledger_sha256"]
+        try:
+            nodes = _check_json_shape(projected, max_nodes=None)
+        except ValueError as error:
+            raise WALCapacityError("Projected provider failures exceed JSON bounds") from error
+        return max(0, size - MAX_LEDGER_BYTES), max(0, nodes - MAX_JSON_NODES)
+
+    def _commit(self, document: dict, *, settling_dispatch: bool = False,
+                failure_settlement: bool = False) -> None:
+        try:
+            _seal_document(document)
+        except ValueError as error:
+            raise WALCapacityError("Provider decision ledger exceeds JSON bounds") from error
+        if self._storage_size(document) > MAX_LEDGER_BYTES:
             raise WALCapacityError("Provider decision ledger byte bound reached")
+
+        deficit = self._reservation_deficit(document)
+        if any(deficit):
+            # Only a settlement can leave a legacy deficit. Compare with
+            # the durable state under the same writer lock, without trading
+            # a smaller byte shortfall for a larger node shortfall or vice versa.
+            if not settling_dispatch:
+                raise WALCapacityError("Insufficient room for pending provider failures")
+            previous = self._reservation_deficit(_read_document(self.path))
+            if ((deficit == previous and not failure_settlement)
+                    or any(new > old for new, old in zip(deficit, previous))):
+                raise WALCapacityError("Insufficient room for pending provider failures")
         atomic_json(self.path, document)
         observed = _read_document(self.path)
         if observed != document:
@@ -964,7 +1026,7 @@ class ProviderDecisionWAL:
                 document, record, "response_saved", RESPONSE_RECEIVED,
                 result_sha256=result_hash,
             )
-            self._commit(document)
+            self._commit(document, settling_dispatch=True)
             return self._view(record)
 
     def record_error(self, identity: ProviderDecisionIdentity, request: dict,
@@ -1010,7 +1072,8 @@ class ProviderDecisionWAL:
             )
             record["error_category"] = category
             _seal_record(record)
-            self._commit(document)
+            self._commit(document, settling_dispatch=view.state == "may_have_been_sent",
+                         failure_settlement=view.state == "may_have_been_sent")
             return self._view(record)
 
     def recover_response(self, identity: ProviderDecisionIdentity,
