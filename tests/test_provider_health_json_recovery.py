@@ -1,6 +1,6 @@
 """Malformed private provider state must fail closed before dispatch."""
 from pathlib import Path
-from types import SimpleNamespace
+import os
 
 import pytest
 
@@ -44,14 +44,17 @@ def test_actual_read_is_bounded_when_stat_is_stale(tmp_path, monkeypatch):
     path = tmp_path / "provider.json"
     payload = b'{}' + b' ' * (1048576 - 1)
     path.write_bytes(payload)
-    original_stat = Path.stat
+    original_lstat = Path.lstat
 
-    def stale_stat(self, *args, **kwargs):
-        if self == path and kwargs.get("follow_symlinks", True):
-            return SimpleNamespace(st_size=0)
-        return original_stat(self, *args, **kwargs)
+    def stale_lstat(self):
+        result = original_lstat(self)
+        if self == path:
+            values = list(result)
+            values[6] = 0
+            return os.stat_result(values)
+        return result
 
-    monkeypatch.setattr(Path, "stat", stale_stat)
+    monkeypatch.setattr(Path, "lstat", stale_lstat)
     client = Client()
     with pytest.raises(SafetyStateError, match="size bound"):
         ProviderCircuit(client, path).evaluate({}, {})

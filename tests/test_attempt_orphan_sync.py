@@ -59,12 +59,14 @@ def test_complete_orphan_retry_syncs_before_publication_and_reload(tmp_path, mon
     real_open = os.open
     opened = {}
     segment_modes = []
+    segment_flags = []
 
     def tracked_open(path, flags, *args, **kwargs):
         fd = real_open(path, flags, *args, **kwargs)
         opened[fd] = flags
         if os.path.basename(path).startswith('segment-'):
             segment_modes.append(flags & (os.O_WRONLY | os.O_RDWR))
+            segment_flags.append(flags)
         return fd
 
     def fsync(fd):
@@ -91,6 +93,8 @@ def test_complete_orphan_retry_syncs_before_publication_and_reload(tmp_path, mon
         assert events == ['file', 'directory']
         assert os.O_RDONLY in segment_modes
         assert os.O_RDWR in segment_modes
+        if hasattr(os, 'O_NONBLOCK'):
+            assert all(flags & os.O_NONBLOCK for flags in segment_flags)
         assert restored.blocked_recovery_archive['entry_count'] == 2048
         assert restored.blocked_recovery['attempts'] == []
         monkeypatch.setattr(archive.os, 'fsync', real_fsync)
