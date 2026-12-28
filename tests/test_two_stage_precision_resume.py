@@ -13,8 +13,8 @@ class PowerLoss(BaseException):
     pass
 
 
-def checkpoint_at(tmp_path, monkeypatch, phase, quantum):
-    client = LiveClient()
+def checkpoint_at(tmp_path, monkeypatch, phase, quantum, client=None):
+    client = client or LiveClient()
     client.answer_quantum = quantum
     loop, backend, checkpoint = campaign(tmp_path, monkeypatch, client=client)
     save = loop._save
@@ -30,6 +30,30 @@ def checkpoint_at(tmp_path, monkeypatch, phase, quantum):
         loop.step()
     assert not backend.actions
     return backend, checkpoint, deepcopy(loop.memory.two_stage_decision)
+
+
+@pytest.mark.parametrize("saved,current", [(0, .01), (.01, 0)])
+def test_resume_all_rejected_settles_without_matching_precision(
+        tmp_path, monkeypatch, saved, current):
+    class RejectingClient(LiveClient):
+        def evaluate(self, state, questions):
+            result = super().evaluate(state, questions)
+            for key, answer in result.items():
+                if key.endswith("/needs_observation"):
+                    answer["noul"] = .8
+            return result
+
+    backend, checkpoint, original = checkpoint_at(
+        tmp_path, monkeypatch, "assessment_received", saved, RejectingClient())
+    client = LiveClient()
+    client.answer_quantum = current
+    loop, _, _ = campaign(tmp_path, monkeypatch, client=client, backend=backend, resume=True)
+    loop.step()
+    record = CampaignMemory.load(checkpoint, backend.session_id, "bootstrap_mining").two_stage_decision
+    assert record["phase"] == "settled"
+    assert record["outcome"] == "all_candidates_rejected"
+    assert record["assessment"] == json.loads(encoded(original["assessment"]))
+    assert client.calls == [] and backend.actions == []
 
 
 @pytest.mark.parametrize("phase,calls", [("assessment_ready", 2),
@@ -119,5 +143,5 @@ def test_precision_change_between_calls_preserves_assessment(tmp_path, monkeypat
     with pytest.raises(ValueError, match="configuration changed"):
         loop.step()
     saved = CampaignMemory.load(checkpoint, backend.session_id, "bootstrap_mining").two_stage_decision
-    assert saved["phase"] == "choice_ready" and saved["assessment"] is not None
+    assert saved["phase"] == "assessment_received" and saved["assessment"] is not None
     assert len(client.calls) == 1 and backend.actions == []

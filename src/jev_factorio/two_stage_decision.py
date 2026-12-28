@@ -359,13 +359,15 @@ def advance(record, client, *, commit, fresh_native_digest):
         if not fresh():
             return result()
         try:
-            record["choice_request"] = choice_request(record)
+            choice = choice_request(record)
         except ValueError:
             finish("request_rejected")
             return result()
-        if record["choice_request"] is None:
+        if choice is None:
             finish("all_candidates_rejected")
             return result()
+        require_client_quantum(client, record["prepared"])
+        record["choice_request"] = choice
         record["phase"] = "choice_ready"
         save()
     if record["phase"] == "choice_ready":
