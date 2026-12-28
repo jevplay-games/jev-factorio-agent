@@ -18,6 +18,12 @@ from jev_factorio import causal_trace, research_log
 from jev_factorio.state import GameSnapshot
 
 
+# SHA-256 of the canonical redacted snapshot_fixture payload. Update only when
+# an intentional fixture or canonical format change has been reviewed.
+FIXTURE_SHA256 = "c3dbb9f83876328226114714a4ad055c146971eb5bd5d395c317231b2aa44e66"
+MISMATCH = "normalization arms changed the causal payload"
+
+
 def distribution(values: list[int]) -> dict:
     ordered = sorted(values)
     return {
@@ -90,7 +96,6 @@ def benchmark(samples: int = 100) -> dict:
     snapshot = snapshot_fixture()
     secrets = ("fixture-token-1234",)
     arms = {}
-    outputs = []
     implementations = (
         ("legacy_asdict_and_two_pass", lambda: legacy_safe_payload(
             {"snapshot": asdict(snapshot)}, secrets)),
@@ -98,30 +103,38 @@ def benchmark(samples: int = 100) -> dict:
             {"snapshot": causal_trace._snapshot_payload(snapshot)}, secrets)),
     )
     timings = {name: {"wall": [], "cpu": []} for name, _ in implementations}
-    results = {}
+    reference = None
     for _, operation in implementations:
         for _ in range(3):
             operation()
 
     for index in range(samples):
         paired_arms = implementations if index % 2 == 0 else tuple(reversed(implementations))
+        results = {}
         for name, operation in paired_arms:
             wall_start, cpu_start = time.perf_counter_ns(), time.process_time_ns()
             results[name] = operation()
             timings[name]["cpu"].append(time.process_time_ns() - cpu_start)
             timings[name]["wall"].append(time.perf_counter_ns() - wall_start)
 
+        # Encode and compare only after both timed operations have finished.
+        for name, _ in implementations:
+            encoded = research_log.canonical_bytes(results[name])
+            if reference is None:
+                if hashlib.sha256(encoded).hexdigest() != FIXTURE_SHA256:
+                    raise AssertionError(MISMATCH)
+                reference = encoded
+            elif encoded != reference:
+                raise AssertionError(MISMATCH)
+
     for name, _ in implementations:
-        result = results[name]
         wall, cpu = timings[name]["wall"], timings[name]["cpu"]
-        encoded = research_log.canonical_bytes(result)
-        outputs.append(encoded)
         arms[name] = {
             "timed_phase": "snapshot capture through normalized and redacted payload",
             "wall_ns": distribution(wall),
             "process_cpu_ns": distribution(cpu),
-            "payload_bytes": len(encoded),
-            "payload_sha256": hashlib.sha256(encoded).hexdigest(),
+            "payload_bytes": len(reference),
+            "payload_sha256": FIXTURE_SHA256,
             "per_sample_operations": ({
                 "snapshot_asdict_calls": 1,
                 "shallow_field_maps": 0,
@@ -141,7 +154,6 @@ def benchmark(samples: int = 100) -> dict:
             }),
         }
 
-    assert outputs[0] == outputs[1], "normalization arms changed the causal payload"
     source_paths = (
         "src/jev_factorio/causal_trace.py",
         "src/jev_factorio/research_log.py",
@@ -161,7 +173,7 @@ def benchmark(samples: int = 100) -> dict:
             for path in source_paths
         },
         "limitation": "Synthetic Python snapshot only; no log write, fsync, Factorio process, or native gameplay workload.",
-        "timing_note": "Canonical payload encoding and digest comparison happen once per arm outside the timed samples.",
+        "timing_note": "After each timed pair, both payloads are canonically encoded and compared to a stable reference; its fixture SHA-256 is checked once. Verification is outside the timed samples.",
         "pairing_note": "Each sample pair runs both arms; arm order alternates to reduce ordering bias.",
     }
 

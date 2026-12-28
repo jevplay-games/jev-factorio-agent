@@ -752,15 +752,16 @@ class ProviderCircuit:
                 budget_limit = min(self.state.get("budget_limit") or self._limit(budget_category),
                                    self._limit(kind))
                 self.state.update(budget_category=budget_category, budget_limit=budget_limit)
+            failure_at = self.clock()
             delay = self._delay(budget_category, attempts)
             response = error.response if isinstance(error, requests.HTTPError) else None
             if response is not None:
-                retry_after = _retry_after_seconds(response.headers.get("Retry-After"), now)
+                retry_after = _retry_after_seconds(response.headers.get("Retry-After"), failure_at)
                 if retry_after is not None:
                     delay = max(delay, retry_after)
             self.state.update(category=kind,
                               phase="exhausted" if attempts >= budget_limit else "cooldown",
-                              next_probe_at=now + delay, in_flight=None)
+                              next_probe_at=failure_at + delay, in_flight=None)
             self.client.last_usage = self.client.last_model = None
             try:
                 self._save()
@@ -1299,15 +1300,16 @@ class ProviderCircuit:
                         budget_limit = min(self.state.get("budget_limit") or self._limit(budget_category),
                                            self._limit(kind))
                         self.state.update(budget_category=budget_category, budget_limit=budget_limit)
+                    failure_at = self.clock()
                     delay = self._delay(budget_category, attempts)
                     response = error.response if isinstance(error, requests.HTTPError) else None
                     if response is not None:
-                        retry_after = _retry_after_seconds(response.headers.get("Retry-After"), now)
+                        retry_after = _retry_after_seconds(response.headers.get("Retry-After"), failure_at)
                         if retry_after is not None:
                             delay = max(delay, retry_after)
                     self.state.update(category=kind,
                                       phase="exhausted" if attempts >= budget_limit else "cooldown",
-                                      next_probe_at=now + delay, in_flight=None)
+                                      next_probe_at=failure_at + delay, in_flight=None)
                     try:
                         self._save()
                     except BaseException:

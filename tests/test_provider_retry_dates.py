@@ -143,3 +143,17 @@ def test_unusable_timestamp_preserves_http_failure(monkeypatch):
         circuit.evaluate(STATE, QUESTIONS)
     assert blocked.value.state["category"] == "rate_limit"
     assert blocked.value.state["next_probe_at"] == 1005
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_slow_failure_with_timezone_free_date_uses_receipt_time(tmp_path, asynchronous):
+    from test_provider_slow_failure import Clock as SlowClock, SlowAsyncClient, SlowClient, invoke
+
+    clock = SlowClock()
+    client = (SlowAsyncClient if asynchronous else SlowClient)(
+        clock, "Thu Jan  1 00:20:50 1970"
+    )
+    circuit = ProviderCircuit(client, tmp_path / "health.json", clock=clock)
+    with pytest.raises(ProviderBlocked):
+        invoke(circuit, asynchronous)
+    assert circuit.state["next_probe_at"] == 1250

@@ -95,7 +95,9 @@ As an alternative, at least three successful extract and three insert attempt
 records can supply median game-tick service durations. Records must be new,
 verified, chronological and non-overlapping, have unique IDs/receipts, match the
 native endpoint unit, canonical transfer plan ID and item-bound receipt, and be
-within the 216,000-tick age/duration bounds. Only the most recent 64 history
+within the 216,000-tick age/duration bounds. The receipt tick must be canonical
+ASCII decimal (zero is `0`, with no leading zeros) and may precede dispatch,
+but cannot be later than the attempt start. Only the most recent 64 history
 entries are scanned. Legacy, ambiguous, duplicate, wrong-item, wrong-unit,
 overlapping or stale records are not measured evidence.
 
