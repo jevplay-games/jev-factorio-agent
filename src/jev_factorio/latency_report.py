@@ -15,6 +15,7 @@ import math
 from pathlib import Path
 import re
 import statistics
+import zlib
 
 from .observation import LABELS
 from .performance import (CHECKPOINT_STATUSES, CHECKPOINT_TIMINGS,
@@ -178,7 +179,13 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
     from .wait_record_codec import Decoder as WaitRecordDecoder, parse_json as parse_wait_json
     wait_decoder = WaitRecordDecoder('gameplay')
     with opener(path, 'rb') as stream:
-        while raw := stream.readline(MAX_LINE + 1):
+        while True:
+            try:
+                raw = stream.readline(MAX_LINE + 1)
+            except (EOFError, gzip.BadGzipFile, zlib.error):
+                raise ValueError('Invalid compressed latency capture') from None
+            if not raw:
+                break
             records += 1
             try:
                 if records > max_records or not raw.endswith(b'\n') or len(raw) > MAX_LINE:
