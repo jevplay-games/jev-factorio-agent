@@ -8,6 +8,7 @@ from __future__ import annotations
 import math
 from dataclasses import replace
 
+from ..campaign_progress import SCIENCE
 from .capacity_evidence import capacity_evidence
 
 RAW = {'coal', 'iron-ore', 'copper-ore', 'stone', 'wood'}
@@ -91,7 +92,7 @@ def remaining_products(snapshot, catalog):
             if not isinstance(row, dict):
                 return {}
             name, amount = row.get('name'), row.get('amount')
-            if (not isinstance(name, str) or not name or name in names
+            if (not isinstance(name, str) or name not in SCIENCE or name in names
                     or row.get('type', 'item') != 'item'
                     or type(amount) is not int or amount <= 0 or not math.isfinite(amount)
                     or any(row.get(key) is not None for key in (

@@ -16,6 +16,8 @@ from test_factory import recipe
 def invalid_case(data, state, case):
     tech = data.technologies['study']
     if case == 'missing_progress': state.factory.pop('research_progress')
+    elif case == 'non_science': tech['ingredients'] = [{'name': 'iron-plate', 'amount': 1}]
+    elif case == 'mixed_non_science': tech['ingredients'].append({'name': 'iron-plate', 'amount': 1})
     elif case == 'unresolved_pack':
         tech['ingredients'].append({'name': 'unknown-science-pack', 'amount': 1})
     elif case == 'disabled': tech['enabled'] = False
@@ -56,7 +58,7 @@ def invalid_case(data, state, case):
     elif case == 'lab_bad_mapping': state.factory['entities']['utility:lab']['input'] = None
 
 
-INVALID = ['disabled', 'overflowing_shortage', 'missing_progress',
+INVALID = ['disabled', 'overflowing_shortage', 'missing_progress', 'non_science', 'mixed_non_science',
            'unresolved_pack', 'completed', 'researched', 'catalog_researched', 'ninth', 'too_many',
            'duplicate', 'empty', 'fluid', 'bad_row', 'count_zero', 'count_fraction',
            'count_bool', 'count_huge', 'amount_zero', 'amount_fraction', 'amount_bool',
