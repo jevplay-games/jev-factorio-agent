@@ -47,7 +47,7 @@ def test_retained_capital_offer_rechecks_deadline_after_checkpoint_resume(
     if should_dispatch:
         assert result["verified"] and result["action"] == "factory_craft"
         assert [action for action, _ in backend.calls] == ["factory_craft"]
-        assert resumed.memory.capital_investment == intent
+        assert resumed.memory.capital_investment == {**intent, "unpaid": False}
         assert state.inventory != before_inventory
         return
 

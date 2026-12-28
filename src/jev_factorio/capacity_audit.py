@@ -304,6 +304,53 @@ def _delta(before, after, *, same_epoch=True) -> dict:
     return {'state': 'measured', 'value': after - before}
 
 
+def _binding_report(sample: dict) -> dict:
+    raw = sample.get('target_binding')
+    raw = raw if isinstance(raw, dict) else {}
+    state, selection = raw.get('state'), raw.get('selection')
+    if (selection not in ('automatic', 'explicit_leaf')
+            or state == 'explicit_unbound' and selection != 'explicit_leaf'):
+        state = 'unknown'
+    return {
+        'state': state if state in ('observed_stable', 'changed', 'unknown', 'explicit_unbound') else 'unknown',
+        'selection': selection if selection in ('automatic', 'explicit_leaf') else 'legacy',
+        'pid_reuse_checked': False,
+        'semantics': 'two_membership_reads_not_atomic_no_PID_reuse_check'
+                    if raw else 'legacy_target_binding_unverified'}
+
+
+def _interval_binding(before: dict, after: dict, boot_same) -> dict:
+    def leaf_identity(sample):
+        rows = [row for row in sample.get('levels', []) if row.get('level') == 0]
+        identity = rows[0].get('identity') if len(rows) == 1 else None
+        if (isinstance(identity, (tuple, list)) and len(identity) == 2
+                and all(type(value) is int and value >= 0 for value in identity)):
+            return tuple(identity)
+        return None
+
+    first, last = _binding_report(before), _binding_report(after)
+    states = (first['state'], last['state'])
+    result = 'unknown'
+    if 'changed' in states:
+        result = 'changed'
+    elif boot_same is False:
+        result = 'epoch_changed'
+    elif first['selection'] == last['selection'] and first['selection'] != 'legacy':
+        if 'explicit_unbound' in states:
+            result = 'explicit_unbound'
+            if (set(states) == {'observed_stable', 'explicit_unbound'}
+                    and boot_same is True):
+                old, new = leaf_identity(before), leaf_identity(after)
+                if old is not None and old == new:
+                    result = 'changed'
+        elif states == ('observed_stable', 'observed_stable') and boot_same is True:
+            old, new = leaf_identity(before), leaf_identity(after)
+            if old is not None and new is not None:
+                result = 'observed_stable' if old == new else 'changed'
+    return {'state': result, 'pid_reuse_checked': False,
+            'semantics': 'bounded_endpoint_evidence_not_atomic_or_pid_reuse_protection'}
+
+
 def compare_samples(before: dict, after: dict) -> dict:
     elapsed = ((after['started_ns'] + after['ended_ns']) -
                (before['started_ns'] + before['ended_ns'])) // 2
@@ -350,21 +397,7 @@ def compare_samples(before: dict, after: dict) -> dict:
             (before['pressure'].get(resource) or {}).get(kind, {}).get('total_usec'),
             (after['pressure'].get(resource) or {}).get(kind, {}).get('total_usec'), same_epoch=boot_same)
             for kind in ('some', 'full')}
-    raw_binding = after.get('target_binding')
-    raw_binding = raw_binding if isinstance(raw_binding, dict) else {}
-    state = raw_binding.get('state')
-    selection = raw_binding.get('selection')
-    if (selection not in ('automatic', 'explicit_leaf')
-            or state == 'explicit_unbound' and selection != 'explicit_leaf'):
-        state = 'unknown'
-    # The report emits only this bounded vocabulary, never the private path or
-    # arbitrary additive input metadata. Old samples have no verified binding.
-    target_binding = {
-        'state': state if state in ('observed_stable', 'changed', 'unknown', 'explicit_unbound') else 'unknown',
-        'selection': selection if selection in ('automatic', 'explicit_leaf') else 'legacy',
-        'pid_reuse_checked': False,
-        'semantics': 'two_membership_reads_not_atomic_no_PID_reuse_check'
-                    if raw_binding else 'legacy_target_binding_unverified'}
+    target_binding = _binding_report(after)
     if target_binding.get('state') == 'observed_stable':
         capacity_scope = 'observed_target_membership'
     elif target_binding.get('selection') == 'explicit_leaf':
@@ -375,6 +408,7 @@ def compare_samples(before: dict, after: dict) -> dict:
         capacity_scope = 'target_binding_unavailable'
     return {'schema': 1, 'elapsed_ns': elapsed, 'clock': 'monotonic_ns',
         'target_binding': dict(target_binding),
+        'interval_target_binding': _interval_binding(before, after, boot_same),
         'sampling_scope': 'sequential_local_reads_not_atomic_or_cross_host_aligned',
         'capacity': {'scope': capacity_scope, 'visible_cpu_quota_ceiling': ceiling,
             'restricting_quota_levels': [level for value, level in limits if value == ceiling],

@@ -10,11 +10,11 @@ import hashlib
 import json
 import math
 from dataclasses import dataclass
-from email.utils import parsedate_to_datetime
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from .provider_health import _retry_after_seconds
 from .provider_decision_wal import (
     MAY_HAVE_BEEN_SENT,
     NOT_SENT,
@@ -57,20 +57,9 @@ def _retry_after(error, now: float) -> tuple[dict | None, int | None]:
     headers = getattr(response, "headers", None)
     if headers is None:
         return None, status
-    raw = headers.get("Retry-After")
-    if raw is None:
+    seconds = _retry_after_seconds(headers.get("Retry-After"), now)
+    if seconds is None:
         return None, status
-    try:
-        seconds = float(raw)
-        if not math.isfinite(seconds):
-            return None, status
-        seconds = min(3600.0, max(0.0, seconds))
-    except (ValueError, TypeError):
-        try:
-            retry_at = parsedate_to_datetime(raw).timestamp()
-            seconds = min(3600.0, max(0.0, retry_at - now))
-        except (ValueError, TypeError, OverflowError):
-            return None, status
     return {"received_at": float(now), "retry_after_seconds": seconds}, status
 
 
@@ -255,6 +244,7 @@ class ProviderDecisionLease:
             raise ValueError("Unsupported provider delivery phase")
         http_status = None
         cooldown = None
+        failure_at = None
         if isinstance(error, AsyncProviderLocalError) or phase == NOT_SENT:
             error_category = "local_admission"
         elif isinstance(error, AsyncProviderCancelled):
@@ -265,14 +255,16 @@ class ProviderDecisionLease:
             error_category = "service_network"
         else:
             error_category = category(error) or "unknown_outcome"
-        if phase == RESPONSE_RECEIVED and getattr(error, "response", None) is not None:
+        if phase == RESPONSE_RECEIVED:
             try:
                 now = float(self.clock())
             except (TypeError, ValueError, OverflowError):
                 now = float("nan")
-            if math.isfinite(now):
-                cooldown, http_status = _retry_after(error, now)
+            if math.isfinite(now) and 0 <= now <= 253402300799:
+                failure_at = now
+                if getattr(error, "response", None) is not None:
+                    cooldown, http_status = _retry_after(error, now)
         return self.wal.record_error(
             self.identity, self.wal_request, error_category, phase,
-            cooldown=cooldown, http_status=http_status,
+            cooldown=cooldown, http_status=http_status, failure_at=failure_at,
         )

@@ -171,7 +171,7 @@ class ReplayReport:
 
 
 def _read(path: Path, report: ReplayReport, max_line_bytes: int,
-          max_input_bytes: int, max_events: int) -> list[tuple[int, dict]]:
+          max_input_bytes: int, max_events: int, sizes: list[int]) -> list[tuple[int, dict]]:
     rows = []
     size = 0
     digest = hashlib.sha256()
@@ -206,6 +206,7 @@ def _read(path: Path, report: ReplayReport, max_line_bytes: int,
                     consumed_all = False
                     break
                 rows.append((line, row))
+                sizes.append(len(raw))
                 if not raw.endswith(b"\n"):
                     report.add("gap", "unterminated_record", "Final record has no newline", line)
     except OSError as error:
@@ -650,11 +651,53 @@ class _Audit:
             self.issue(prepared, "plan_step_mismatch", "Dispatched action/parameters differ from the captured plan step")
 
 
-def _legacy(rows: list[tuple[int, dict]], report: ReplayReport) -> None:
+def _legacy_full_size(row: dict) -> int:
+    """Count canonical JSON bytes without imposing the wait codec's limits."""
+    size = 0
+    stack = [row]
+    while stack:
+        value = stack.pop()
+        if isinstance(value, dict):
+            size += 2 + max(0, len(value) - 1) + len(value)
+            size += sum(len(json.dumps(key, ensure_ascii=True)) for key in value)
+            stack.extend(value.values())
+        elif isinstance(value, list):
+            size += 2 + max(0, len(value) - 1)
+            stack.extend(value)
+        else:
+            size += len(json.dumps(value, ensure_ascii=True, allow_nan=False))
+    return size
+
+
+def _legacy(rows: list[tuple[int, dict]], sizes: list[int], report: ReplayReport,
+            max_input_bytes: int) -> None:
     report.format = "legacy"
     report.integrity["status"] = "unverified_legacy"
     report.add("gap", "legacy_evidence", "Legacy records lack a hash chain and complete causal event boundaries")
-    for line, record in rows:
+    from .wait_record_codec import Decoder, MARKER, _measure_json
+
+    decoder = Decoder("gameplay")
+    decoded_bytes = 0
+    for (line, wire), raw_size in zip(rows, sizes):
+        try:
+            if MARKER in wire:
+                record = decoder.decode(wire, raw_size)
+                row_bytes, _ = _measure_json(record)
+            else:
+                record = wire
+                row_bytes = _legacy_full_size(record)
+                try:
+                    decoder.decode(wire, raw_size)
+                except (ValueError, TypeError, KeyError, RecursionError):
+                    # A full row need not meet the codec's anchor limits.
+                    decoder.reset()
+        except (ValueError, TypeError, KeyError, RecursionError):
+            report.add("error", "invalid_wait_record", "Invalid or unreconstructable legacy record; replay stopped", line)
+            break
+        decoded_bytes += row_bytes
+        if decoded_bytes > max_input_bytes:
+            report.add("error", "reconstructed_limit", "Reconstructed data exceeds the configured input limit", line)
+            break
         if "schema" in record or "event_type" in record or record.get("controller") not in (None, "hierarchical"):
             report.add("error", "mixed_format", "Unsupported or mixed log formats", line)
             break
@@ -762,7 +805,8 @@ truth or authorship. Missing evidence remains unknown and appears as a gap.
             except OSError as error:
                 raise ReplayInputError("Cannot read the run manifest") from error
         source = source / "events.jsonl"
-    rows = _read(source, report, max_line_bytes, max_input_bytes, max_events)
+    sizes: list[int] = []
+    rows = _read(source, report, max_line_bytes, max_input_bytes, max_events, sizes)
     actual = rows and rows[0][1].get("schema") == EVENT_SCHEMA and "schema_version" in rows[0][1]
     if format == "research-v1" or (format == "auto" and actual):
         from .research_log import digest as research_digest, validate_manifest
@@ -812,7 +856,7 @@ truth or authorship. Missing evidence remains unknown and appears as a gap.
         if format == "proposed-v1":
             report.add("error", "mixed_format", "Input does not match the selected proposed format")
             return report
-        _legacy(rows, report)
+        _legacy(rows, sizes, report, max_input_bytes)
         if expected_head is not None:
             report.add("error", "unverifiable_head", "Legacy logs cannot satisfy a chain-head assertion")
         return report

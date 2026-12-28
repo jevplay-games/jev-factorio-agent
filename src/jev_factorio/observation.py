@@ -116,11 +116,13 @@ class ObservationProfile:
         with self._timed('helpers', name):
             return operation()
 
-    def decode(self, raw):
+    def decode(self, raw, *, strict_snapshot=False):
         if not isinstance(raw, str) or len(raw.encode('utf-8')) > MAX_PAYLOAD_BYTES:
             raise ValueError('Observation payload exceeds the declared budget')
         with self._timed('decode', 'other'), span('native_decode'):
-            return json.loads(raw)
+            if not strict_snapshot:
+                return json.loads(raw)
+            return _decode_snapshot(raw)
 
     def summary(self):
         end, cpu_end = self._sample()
@@ -241,8 +243,66 @@ def profile_backend(backend):
             raise cleanup_error
 
 
+def _unique_members(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('Duplicate member')
+        result[key] = value
+    return result
+
+
+def _decode_snapshot(raw: str):
+    # Keep the field context for capacity diagnostics without a second parse.
+    invalid = object()
+    nonfinite = False
+
+    def number(token):
+        nonlocal nonfinite
+        value = float(token)
+        if math.isfinite(value):
+            return value
+        nonfinite = True
+        return invalid
+
+    try:
+        result = json.loads(raw, object_pairs_hook=_unique_members,
+                            parse_constant=number, parse_float=number)
+    except (ValueError, RecursionError):
+        raise ValueError('Invalid native observation JSON') from None
+    if not nonfinite:
+        return result
+
+    def contains_invalid(value):
+        pending = [value]
+        while pending:
+            item = pending.pop()
+            if item is invalid:
+                return True
+            if isinstance(item, dict):
+                pending.extend(item.values())
+            elif isinstance(item, list):
+                pending.extend(item)
+        return False
+
+    if isinstance(result, dict) and result.get('schema') == 2:
+        if contains_invalid(result.get('inventory_capacity')):
+            raise ValueError('Invalid atomic inventory capacity')
+        factory = result.get('factory')
+        entities = factory.get('entities') if isinstance(factory, dict) else None
+        if isinstance(entities, dict):
+            for entity in entities.values():
+                if isinstance(entity, dict) and contains_invalid(entity.get('fuel_insertable')):
+                    raise ValueError('Invalid atomic capacity')
+    raise ValueError('Invalid native observation JSON')
+
+
 def parse_snapshot(raw: str, profile: ObservationProfile, *, schemas: tuple[int, ...] = (1,)) -> dict:
-    if not isinstance(raw, str) or len(raw.encode("utf-8")) > MAX_PAYLOAD_BYTES:
+    try:
+        bounded = isinstance(raw, str) and len(raw.encode("utf-8")) <= MAX_PAYLOAD_BYTES
+    except UnicodeError:
+        bounded = False
+    if not bounded:
         raise ValueError("Invalid bounded native observation")
     payloads = []
     stages: dict[str, int | None] = {}
@@ -266,7 +326,7 @@ def parse_snapshot(raw: str, profile: ObservationProfile, *, schemas: tuple[int,
             # Unrecognized localized profiler output is unknown, never zero.
     if len(payloads) != 1:
         raise ValueError("Missing or ambiguous native observation envelope")
-    result = profile.decode(payloads[0])
+    result = profile.decode(payloads[0], strict_snapshot=True)
     if not isinstance(result, dict) or type(result.get("schema")) is not int or result["schema"] not in schemas:
         raise ValueError("Unsupported native observation envelope")
     for name, value in stages.items():

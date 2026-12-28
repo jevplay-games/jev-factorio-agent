@@ -4,12 +4,17 @@ from __future__ import annotations
 import json
 import math
 import os
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from ..planning.catalog import Catalog
 from ..state import GameSnapshot
 from ..telemetry import Trace
 from ..iteration_timing import native_io, request_size, decode_native
+
+
+if TYPE_CHECKING:
+    from .observed_factory import ObservedFactory
 
 
 class SessionRcon:
@@ -244,34 +249,30 @@ class FleBackend:
         if self.profile_observations or self.consolidated_observations:
             from ..observation import profile_backend
             with profile_backend(self):
-                if self._has_coherent_observation():
-                    return self._observe_coherent()
+                native = self._coherent_observer()
+                if native is not None:
+                    return self._observe_coherent(native)
                 return self._observe_legacy()
         return self._observe_legacy()
 
-    def _has_coherent_observation(self) -> bool:
+    def _coherent_observer(self) -> ObservedFactory | None:
         from .observed_factory import ObservedFactory
+        if not self.consolidated_observations:
+            return None
         native = self._factory
         while native is not None:
             if isinstance(native, ObservedFactory):
-                return (self.consolidated_observations
-                        and getattr(native, 'coherent_observation_version', None) == 2)
+                return native if getattr(native, 'coherent_observation_version', None) == 2 else None
             native = getattr(native, 'native', None)
-        return False
+        return None
 
-    def _observe_coherent(self) -> GameSnapshot:
+    def _observe_coherent(self, native: ObservedFactory) -> GameSnapshot:
         from . import has_adapter
         from .craft_jobs import CraftJobFactory
-        from .observed_factory import ObservedFactory
-
-        native = self._factory
-        while not isinstance(native, ObservedFactory):
-            native = native.native
-        # The inner decoder replaces these fields before outer decorators and
-        # verification finish. Retain their exact objects and absence on failure;
-        # observation profile diagnostics still describe the attempted read.
+        # Restore the decoder's published state if a wrapper or final check fails.
         fields = ((self, ('_resources', '_drill', '_bootstrap_output_pending')),
-                  (native, ('_coherent_identity', '_coherent_tick', '_coherent_drill')))
+                  (native, ('_coherent_identity', '_coherent_tick', '_coherent_drill',
+                            '_coherent_player_index')))
         missing = object()
         prior = [(obj, name, vars(obj).get(name, missing))
                  for obj, names in fields for name in names]
@@ -285,6 +286,8 @@ class FleBackend:
             if (has_adapter(self._factory, CraftJobFactory)
                     and getattr(snapshot, '_atomic_inventory_verified', None) != identity):
                 raise ValueError('Atomic inventory provider did not validate this snapshot')
+            if snapshot._coherent_player_index is not None:
+                native._coherent_player_index = snapshot._coherent_player_index
             accepted = True
             return snapshot
         finally:
@@ -366,14 +369,10 @@ class FleBackend:
 
         tools = self._tools
         self._error = ""
-        if action != "idle" and self._has_coherent_observation():
-            from .observed_factory import ObservedFactory
-            native = self._factory
-            while native is not None:
-                if isinstance(native, ObservedFactory):
-                    native._discovery_epoch += 1
-                    break
-                native = getattr(native, "native", None)
+        if action != "idle":
+            native = self._coherent_observer()
+            if native is not None:
+                native._discovery_epoch += 1
         try:
             if action == "idle":
                 return "Waiting for production"

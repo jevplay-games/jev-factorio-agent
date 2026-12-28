@@ -11,7 +11,7 @@ from jev_factorio.observation import ObservationProfile
 from jev_factorio.wait_record_codec import Encoder, MARKER, MAX_REFERENCE_ROWS, encode_line
 
 
-def captures():
+def captures(*, mismatch_at=None):
     # Deterministic clock samples exercise a real nested observation profile.
     wall = iter(range(0, 1000, 10))
     cpu = iter(range(0, 1000, 2))
@@ -35,11 +35,13 @@ def captures():
             'phases': [
                 {'stage': 'observe', 'status': 'started', 'at_utc': observe.isoformat(),
                  'seconds': None, 'error_code': None},
-                {'stage': 'observe', 'status': 'returned', 'at_utc': recorded.isoformat(),
+                {'stage': 'observe', 'status': 'returned', 'at_utc': observe.isoformat(),
                  'seconds': index % 4 + 1, 'error_code': None},
             ],
             'outcome': 'new decision' if index == 15 else 'waiting',
         }
+        if index == mismatch_at:
+            row['phases'][1]['at_utc'] = row['recorded_at_utc']
         prepared = encoder.prepare(row, wait=index not in (0, 15))
         line = encode_line(prepared)
         encoder.commit(prepared, len(line))
@@ -97,3 +99,12 @@ def test_latency_report_rejects_missing_or_changed_anchor(tmp_path, compressed, 
     path = tmp_path / ('damaged.jsonl.gz' if compressed else 'damaged.jsonl')
     with pytest.raises(ValueError, match='Invalid latency record'):
         analyze(write_capture(path, b''.join(lines), compressed))
+
+
+def test_latency_report_rejects_mismatched_completion_in_compact_wait(tmp_path):
+    _, lines, deltas = captures(mismatch_at=1)
+    assert deltas[1]
+    path = tmp_path / 'mismatched.jsonl'
+    path.write_bytes(b''.join(lines[:2]))
+    with pytest.raises(ValueError, match='^Invalid latency record at line 2$'):
+        analyze(path)

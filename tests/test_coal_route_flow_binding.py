@@ -57,12 +57,14 @@ def test_recent_positive_flow_remains_valid_during_depletion_or_backpressure(con
     assert network_effect(state)
 
 
-def test_old_positive_samples_do_not_satisfy_network_effect():
+@pytest.mark.parametrize('last_positive_tick', [2, 3])
+def test_old_positive_samples_do_not_satisfy_network_effect(last_positive_tick):
     state = full()
     row, route = branch(state)
     for flow in (row['flow'], route['flow']):
         flow['first_tick'] = 0
-        flow['last_positive_tick'] = 0
+        # Three samples need three distinct ticks, including the baseline at most once.
+        flow['last_positive_tick'] = last_positive_tick
         flow['last_tick'] = state.tick + 601
     state.tick += 601
     state.factory['coal_supply']['tick'] = state.tick

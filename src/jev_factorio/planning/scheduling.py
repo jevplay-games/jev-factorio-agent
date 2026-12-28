@@ -75,6 +75,11 @@ def _refill_ticks(snapshot, catalog, item: str, amount: int, ledger: SupplyLedge
     return min(MAX_LEAD_TICKS, math.ceil(total))
 
 
+def _refill_lead(snapshot, catalog, item, amount, measured, ledger):
+    estimate = _refill_ticks(snapshot, catalog, item, amount, ledger) if amount > 0 else 0
+    return max((value for value in (estimate, measured) if value is not None), default=None)
+
+
 def research_schedule(snapshot, catalog, *, early: bool = False) -> list[dict]:
     """Refill deadlines; opt-in lead-time reserves stay stack/remaining bounded."""
     factory = snapshot.factory
@@ -96,31 +101,34 @@ def research_schedule(snapshot, catalog, *, early: bool = False) -> list[dict]:
             continue
         available = lab.get('input', {}).get(item, 0)
         remaining = max(0, math.ceil(tech['count'] * (1 - progress) * each))
-        amount = max(0, math.ceil(min(20, remaining) - available))
-        coverage = available / each * energy / speed if energy else None
-        lead = _refill_ticks(snapshot, catalog, item, amount, ledger) if amount else 0
-        measured = measured_lead(snapshot, item)
+
         target = min(20, remaining)
-        if getattr(snapshot, '_lead_time_supply', False):
-            known = [value for value in (lead, measured) if value is not None]
-            lead = max(known) if known else None
+        initial_amount = max(0, math.ceil(target - available))
+        coverage = available / each * energy / speed if energy else None
+        lead_time_supply = getattr(snapshot, '_lead_time_supply', False)
+        measured = measured_lead(snapshot, item) if lead_time_supply else None
+        lead = _refill_lead(snapshot, catalog, item, initial_amount, measured, ledger)
+        if lead_time_supply:
             if energy and lead is not None:
                 # Cover the next measured/estimated refill opportunity, not a rocket-sized BOM.
                 stack = catalog.stack_sizes.get(item, 200)
                 stack = stack if type(stack) is int and stack > 0 else 200
                 target = min(200, stack, remaining,
                              max(target, math.ceil((lead + SAFETY_TICKS) * speed / energy * each)))
-            amount = max(0, math.ceil(target - available))
+        amount = max(0, math.ceil(target - available))
         due = bool(amount and (early or available <= min(5, remaining)
                    or (coverage is not None and lead is not None and coverage <= lead + SAFETY_TICKS)))
+        # Keep the trigger that requested the reserve, but time the actual refill.
+        if amount != initial_amount:
+            lead = _refill_lead(snapshot, catalog, item, amount, measured, ledger)
         rows.append({'item': item, 'amount': amount, 'remaining': remaining,
                      'available': available, 'coverage_ticks': coverage, 'lead_ticks': lead,
-                     'due': due, 'deadline_tick': snapshot.tick + max(0, math.floor(coverage - (lead or 0) - SAFETY_TICKS))
-                     if coverage is not None else None,
+                     'due': due, 'deadline_tick': snapshot.tick + max(0, math.floor(coverage - lead - SAFETY_TICKS))
+                     if coverage is not None and lead is not None else None,
                      'basis': 'catalog-and-policy-estimate', 'speed_assumed': 'research_speed' not in lab,
                      **({'target': target, 'measured_lead_ticks': measured,
                          'quantity_basis': 'lead_time_coverage_with_stack_and_remaining_caps'}
-                        if getattr(snapshot, '_lead_time_supply', False) else {})})
+                        if lead_time_supply else {})})
     return sorted(rows, key=lambda row: (row['deadline_tick'] if row['deadline_tick'] is not None
                                          else snapshot.tick, row['item']))
 
