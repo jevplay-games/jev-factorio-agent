@@ -21,6 +21,43 @@ def _hash(value):
             and all(char in '0123456789abcdef' for char in value))
 
 
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('duplicate JSON field')
+        result[key] = value
+    return result
+
+
+def _finite_float(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError('nonfinite JSON number')
+    return number
+
+
+def _reject_constant(value):
+    raise ValueError('nonfinite JSON constant')
+
+
+def _same_json(left, right):
+    """Compare JSON values without Python's bool/int/float coercions."""
+    if type(left) is not type(right):
+        return False
+    if type(left) is dict:
+        return (all(type(key) is str for key in left)
+                and all(type(key) is str for key in right)
+                and left.keys() == right.keys()
+                and all(_same_json(value, right[key]) for key, value in left.items()))
+    if type(left) is list:
+        return (len(left) == len(right)
+                and all(_same_json(a, b) for a, b in zip(left, right)))
+    if type(left) is float:
+        return math.isfinite(left) and math.isfinite(right) and left == right
+    return type(left) in (str, int, bool, type(None)) and left == right
+
+
 def _deny(reason, snapshot):
     return {'schema': 'jev.coal-current-goal-admission.v1',
             'eligible': False, 'reason': reason,
@@ -97,7 +134,7 @@ def evaluate(snapshot, memory=None, catalog=None, projection=None) -> dict:
                 or not _hash(response_hash)
                 or hashlib.sha256(response.encode('utf-8')).hexdigest() != response_hash
                 or not isinstance(proof, dict)
-                or proof != native.native_admission
+                or not _same_json(proof, native.native_admission)
                 or proof.get('qualified') is not True
                 or proof.get('mutation_authorized') is not False
                 or proof.get('time_to_completion_claimed') is not False
@@ -143,7 +180,8 @@ def evaluate(snapshot, memory=None, catalog=None, projection=None) -> dict:
                 or setup['total_setup_ticks_estimate'] <= 0):
             return _deny('native_current_goal_proof_unqualified', snapshot)
 
-        payload = json.loads(response)
+        payload = json.loads(response, object_pairs_hook=_unique_object,
+                             parse_float=_finite_float, parse_constant=_reject_constant)
         epoch = payload.get('epoch') if isinstance(payload, dict) else None
         graph = native.graph
         runtime = snapshot.factory.get('acceptance_runtime')
@@ -152,7 +190,7 @@ def evaluate(snapshot, memory=None, catalog=None, projection=None) -> dict:
                 or payload.get('schema') != 'jev.coal-native-economics.v7'
                 or payload.get('query_status') != 'observed'
                 or payload.get('reason') != 'bounded_native_projection'
-                or payload.get('coal_admission') != proof
+                or not _same_json(payload.get('coal_admission'), proof)
                 or digest(payload) != native.raw_sha256
                 or not isinstance(epoch, dict)
                 or set(epoch) != {'session_id', 'tick', 'actor_index', 'actor_unit',

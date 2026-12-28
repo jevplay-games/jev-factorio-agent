@@ -247,6 +247,48 @@ class FairActions:
             raise RuntimeError("Native walking changed position without reaching the interaction target")
         raise NativePathNotFound("No native route to any reachable interaction approach")
 
+    def harvest_bound_wood(self, name: str, surface_index: int, position: Any,
+                           quantity: int) -> int:
+        """Mine one wood yield from the authorized tree site, retaining its entity."""
+        from fle.env import Position
+
+        if not isinstance(name, str) or not name:
+            raise ValueError("Tree name must be nonempty")
+        if type(surface_index) is not int or surface_index <= 0:
+            raise ValueError("Surface index must be a positive integer")
+        if type(quantity) is not int or quantity != 1:
+            raise ValueError("Bound wood mining requires quantity one")
+        target = self.position(position)
+        expected = {"name": name, "surface_index": surface_index, "position": target}
+        encoded = json.dumps(json.dumps(expected, allow_nan=False))
+        self._note("mining_batches_started")
+        approach = decode_native(self.command(
+            "local expected=helpers.json_to_table(" + encoded + "); "
+            "local player=storage.fair.actor(); "
+            "assert(player.surface.index==expected.surface_index, 'Mining surface changed'); "
+            "local approach=storage.fair.mine_approach(expected.position, 'wood'); "
+            "local retained=storage.fair.mining_target; "
+            "local entity=retained and retained.entity; "
+            "assert(retained and retained.token==approach.identity and entity and entity.valid "
+            "and entity.minable and entity.type=='tree' and entity.name==expected.name "
+            "and entity.surface.index==expected.surface_index "
+            "and entity.position.x==expected.position.x and entity.position.y==expected.position.y, "
+            "'Mining site changed'); "
+            "player.update_selected_entity(entity.position); "
+            "assert(player.selected==entity, 'Mining target is obscured by another entity'); "
+            "rcon.print(helpers.table_to_json(approach))"
+        ))
+        if not approach["reachable"]:
+            self.move_to(Position(**approach["position"]))
+        self._note("mining_starts")
+        self.call("begin_mine", target, "wood", 1, approach["identity"])
+        result = self.wait()
+        gained = result["gained"]
+        self._note("mined_items", gained)
+        if gained < 1:
+            raise RuntimeError("Mining target yielded no wood")
+        return gained
+
     def harvest(self, resource: str, position: Any, quantity: int) -> int:
         from fle.env import Position
 

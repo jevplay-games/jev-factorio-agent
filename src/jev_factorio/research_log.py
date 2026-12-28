@@ -36,6 +36,7 @@ RESEARCH_ROOT_FD_ENV = "JEV_RESEARCH_ROOT_FD"
 _HASH = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _EVENT_TYPE = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
 _UTC = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z\Z")
+_SURROGATE_PAIR = re.compile(r"[\ud800-\udbff][\udc00-\udfff]")
 _SENSITIVE = re.compile(
     r"password|secret|api[_-]?key|authorization|cookie|credential|private[_-]?key"
     r"|access[_-]?token|refresh[_-]?token|(?:^|[_-])token(?:$|[_-])", re.I
@@ -61,6 +62,7 @@ _OPTIONAL_CONFIGURATION_FIELDS = _TREATMENT_FIELDS | {
     "reevaluate_blocked_once", "exact_checkpoint_sha256", "blocked_source_revision",
     "profile_latency", "persist_recoverable_blocks", "persistent_idle_observations",
     "initialize_persistent_campaign", "two_stage_decisions",
+    "async_decisions", "async_decision_timeout_seconds",
 }
 
 
@@ -140,6 +142,9 @@ class RunConfiguration:
     # None means this setting was inapplicable or absent in a historical run.
     persistent_idle_observations: int | None = None
     two_stage_decisions: bool = False
+    async_decisions: bool = False
+    # None also preserves the unknown deadline of historical manifests.
+    async_decision_timeout_seconds: float | None = None
 
 
 def canonical_bytes(value: object) -> bytes:
@@ -153,8 +158,17 @@ def digest(value: object) -> str:
     return "sha256:" + hashlib.sha256(canonical_bytes(value)).hexdigest()
 
 
+def _validate_json_string(value: str) -> None:
+    # JSON decoding combines adjacent escaped surrogates into one scalar.
+    if _SURROGATE_PAIR.search(value):
+        raise ValueError("Evidence contains an ambiguous Unicode surrogate pair")
+
+
 def _json_value(value: object) -> None:
-    if value is None or type(value) in (str, bool, int):
+    if type(value) is str:
+        _validate_json_string(value)
+        return
+    if value is None or type(value) in (bool, int):
         return
     if type(value) is float and math.isfinite(value):
         return
@@ -163,7 +177,8 @@ def _json_value(value: object) -> None:
             _json_value(item)
         return
     if type(value) is dict and all(type(key) is str for key in value):
-        for item in value.values():
+        for key, item in value.items():
+            _validate_json_string(key)
             _json_value(item)
         return
     raise ValueError("Evidence must contain only finite JSON values and string keys")
@@ -431,6 +446,26 @@ def _configuration(configuration: dict) -> None:
                  else configuration[key])
         if type(value) is not bool:
             raise ValueError("Invalid run configuration flag")
+    async_fields = {"async_decisions", "async_decision_timeout_seconds"}
+    present_async_fields = async_fields & configuration.keys()
+    if present_async_fields and present_async_fields != async_fields:
+        raise ValueError("Async configuration fields must be recorded together")
+    async_decisions = configuration.get("async_decisions", False)
+    deadline = configuration.get("async_decision_timeout_seconds")
+    if type(async_decisions) is not bool:
+        raise ValueError("Invalid async decision flag")
+    if async_decisions:
+        if (type(deadline) not in (int, float) or not 0 < deadline <= 30
+                or not math.isfinite(deadline)):
+            raise ValueError("Invalid async decision deadline")
+        if (configuration["controller"] != "hierarchical"
+                or not configuration["checkpoint_enabled"]
+                or configuration["policy"] not in ("jev", "hybrid")
+                or configuration.get("reconcile_only", False)
+                or configuration.get("two_stage_decisions", False)):
+            raise ValueError("Invalid async decision configuration")
+    elif deadline is not None:
+        raise ValueError("Async decision deadline requires async decisions")
     until_complete = configuration.get("until_complete", False)
     reconcile_only = configuration.get("reconcile_only", False)
     reevaluate_blocked_once = configuration.get("reevaluate_blocked_once", False)
@@ -939,9 +974,9 @@ class ResearchLog:
             raise ValueError("Invalid run outcome")
         _optional_text(error_type)
         with self._lock:
-            self._append("run_finished", {"outcome": outcome, "error_type": error_type})
-            self._finished = True
             try:
+                self._append("run_finished", {"outcome": outcome, "error_type": error_type})
+                self._finished = True
                 integrity = {
                     "schema": INTEGRITY_SCHEMA, "schema_version": 1, "run_id": self.run_id,
                     "manifest_hash": self._manifest_hash, "event_count": self._sequence,
@@ -953,19 +988,31 @@ class ResearchLog:
                     _write_document_at(self._directory_fd, "integrity.json", integrity)
             except BaseException:
                 self._failed = True
+                try:
+                    self.close()
+                except BaseException:
+                    pass
                 raise
-            finally:
+            else:
                 self.close()
 
     def close(self) -> None:
         with self._lock:
             self._closed = True
-            if self._stream is not None:
-                self._stream.close()
-                self._stream = None
-            if self._directory_fd is not None:
-                os.close(self._directory_fd)
-                self._directory_fd = None
+            stream, self._stream = self._stream, None
+            directory_fd, self._directory_fd = self._directory_fd, None
+            try:
+                if stream is not None:
+                    stream.close()
+            except BaseException:
+                if directory_fd is not None:
+                    try:
+                        os.close(directory_fd)
+                    except BaseException:
+                        pass
+                raise
+            if directory_fd is not None:
+                os.close(directory_fd)
 
     def __enter__(self) -> ResearchLog:
         return self

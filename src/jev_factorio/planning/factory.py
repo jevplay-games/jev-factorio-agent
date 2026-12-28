@@ -30,6 +30,8 @@ class FactoryPlanner:
         self.materials = None
         self._active_native_research_trigger = None
         self._recipe_cycle_prefix = ()
+        self._recipe_index_active = False
+        self._recipe_index = None
 
     def _visit(self, key, path):
         self.expansions += 1
@@ -84,12 +86,18 @@ class FactoryPlanner:
         )
 
     def _recipe(self, item, path):
-        recipe = self.catalog.recipe_for(item)
-        if not self.catalog.enabled(recipe, self.researched):
+        if self._recipe_index_active:
+            if self._recipe_index is None:
+                self._recipe_index = self.catalog._product_index()
+            recipe = self.catalog._select_recipe(item, self._recipe_index.get(item, ()))
+        else:
+            recipe = self.catalog.recipe_for(item)
+        if not recipe["enabled"]:
             unlocks = self.catalog.unlocks(recipe["name"])
-            if not unlocks:
-                raise ValueError(f"No native technology unlocks {recipe['name']}")
-            return recipe, self._research(unlocks[0], path, required_recipe=recipe["name"])
+            if not (set(unlocks) & set(self.researched)):
+                if not unlocks:
+                    raise ValueError(f"No native technology unlocks {recipe['name']}")
+                return recipe, self._research(unlocks[0], path, required_recipe=recipe["name"])
         return recipe, None
 
     def _fair_resource_identity(self, item: str, target: int) -> str | None:
@@ -629,6 +637,14 @@ class FactoryPlanner:
                           identity=identity)
 
     def plan(self) -> Plan | None:
+        previous = self._recipe_index_active, self._recipe_index
+        self._recipe_index_active, self._recipe_index = True, None
+        try:
+            return self._plan_target()
+        finally:
+            self._recipe_index_active, self._recipe_index = previous
+
+    def _plan_target(self) -> Plan | None:
         if not self.factory:
             raise ValueError("Native factory telemetry is unavailable")
         if self.factory.get("player_connected") is not True:

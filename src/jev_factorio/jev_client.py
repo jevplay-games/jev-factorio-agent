@@ -13,6 +13,7 @@ import json
 import math
 import os
 import time
+from copy import deepcopy
 from collections.abc import Mapping
 from urllib.parse import urlsplit, urlunsplit
 
@@ -35,6 +36,7 @@ from .provider_health import (
     ProviderPayloadError,
     _register_builtin_provider_health_terminal,
 )
+from .timing_attribution import elapsed_clocks, sample_clocks
 
 API_URL = "https://api.typesafe.ai/v1/systemone"
 GATEWAY_URL = "https://ai-gateway.vercel.sh/v1/systemone"  # confirm path against Gateway docs
@@ -223,7 +225,7 @@ class AsyncJevClient(AsyncProviderClient):
         def build_result(body, payload_sha256):
             return _validated_async_result(
                 identity, body.get("answers"), body.get("usage"), requested_model,
-                body.get("model"), payload_sha256, questions, self.answer_quantum,
+                body.get("model"), payload_sha256, payload["questions"], self.answer_quantum,
             )
 
         posted = await self.post_json(
@@ -279,7 +281,7 @@ class AsyncCloudflareJevClient(AsyncProviderClient):
                     identity, "Provider rejected application request")
             return _validated_async_result(
                 identity, result.get("answers"), result.get("usage"), requested_model,
-                result.get("model"), payload_sha256, questions,
+                result.get("model"), payload_sha256, payload["input"]["questions"],
                 getattr(self, "answer_quantum", 0),
             )
 
@@ -322,6 +324,10 @@ class AsyncMockJevClient:
     async def evaluate(self, state: dict, questions: dict, *, identity: RequestIdentity,
                        deadline: float | None = None,
                        decision_lease=None) -> AsyncProviderResult:
+        if decision_lease is not None:
+            snapshot = self.prepare_decision_payload(state, questions)
+            payload_sha256 = request_payload_sha256(snapshot)
+            decision_lease.assert_transport_payload(identity, snapshot, payload_sha256)
         if deadline is not None:
             if (not isinstance(deadline, (int, float)) or isinstance(deadline, bool)
                     or not math.isfinite(deadline)):
@@ -332,17 +338,19 @@ class AsyncMockJevClient:
                 if decision_lease is not None:
                     decision_lease.record_failure(error, NOT_SENT)
                 raise error
-        snapshot = self.prepare_decision_payload(state, questions)
+        if decision_lease is None:
+            snapshot = self.prepare_decision_payload(state, questions)
+            payload_sha256 = request_payload_sha256(snapshot)
         if decision_lease is not None:
             decision_lease.mark_may_have_been_sent()
         answers = MockJevClient().evaluate(snapshot["state"], snapshot["questions"])
         if decision_lease is None:
             return make_result(identity, answers, None, self.model, self.model,
-                               request_payload_sha256(snapshot))
+                               payload_sha256)
         try:
             result = _validated_async_result(
                 identity, answers, None, self.model, self.model,
-                request_payload_sha256(snapshot), questions, 0,
+                payload_sha256, snapshot["questions"], 0,
             )
         except AsyncProviderPayloadError as error:
             if decision_lease is not None:
@@ -445,23 +453,38 @@ class AsyncTracedClient:
                 model_call_id = trace.model_call_id
                 provider_identity = self._identity_payload(identity)
                 requested_model = getattr(self._client, "model", None)
-                trace.emit("model_request", {
+                request_payload = {
                     "state": state,
                     "questions": questions,
                     "requested_model": requested_model,
                     "is_mock": getattr(self._client, "is_mock", False),
                     "dispatch": "prepared",
                     "provider_identity": provider_identity,
-                })
+                }
+                if trace.profile_latency and trace._iteration_timing is not None:
+                    request_payload["previous_iteration_timing"] = deepcopy(trace._iteration_timing)
+                trace.emit("model_request", request_payload)
                 if not self._context_matches(identity, model_call_id):
                     from .research_log import ResearchLogError
 
                     trace._failed = True
                     raise ResearchLogError(
                         "Causal context changed before an async provider request")
+                details = {}
+                if trace.profile_latency:
+                    inter_request = trace._finish_inter_request_timing()
+                    if inter_request is not None:
+                        details["inter_request_timing"] = inter_request
                 try:
-                    result = await self._evaluate(
-                        state, questions, identity, deadline, decision_lease)
+                    call_start = sample_clocks() if trace.profile_latency else None
+                    try:
+                        result = await self._evaluate(
+                            state, questions, identity, deadline, decision_lease)
+                    finally:
+                        if call_start is not None:
+                            details["client_evaluate_timing"] = elapsed_clocks(
+                                call_start, sample_clocks(),
+                                'clock_samples_around_client_evaluate_call')
                     if not self._context_matches(identity, model_call_id):
                         from .research_log import ResearchLogError
 
@@ -480,6 +503,7 @@ class AsyncTracedClient:
                         "usage": _mutable_provider_json(result.usage),
                         "request_payload_sha256": result.request_payload_sha256,
                         "provider_identity": provider_identity,
+                        **details,
                     })
                 except BaseException as error:
                     if not self._context_matches(identity, model_call_id):
@@ -491,8 +515,13 @@ class AsyncTracedClient:
                     trace.error("model_response", error,
                                 requested_model=requested_model,
                                 provider_identity=provider_identity,
-                                delivery_phase=getattr(error, "delivery_phase", None))
+                                delivery_phase=getattr(error, "delivery_phase", None),
+                                **details)
+                    if trace.profile_latency and not trace._failed:
+                        trace._start_inter_request_timing()
                     raise
+                if trace.profile_latency:
+                    trace._start_inter_request_timing()
                 return result
             finally:
                 trace._release_async_provider_call(reservation)

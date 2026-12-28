@@ -4,6 +4,26 @@ from __future__ import annotations
 from .request_order import RequestOrderError, reconstruct_request
 
 
+def _same_json_value(left, right):
+    """Compare JSON values without Python's bool/int/float coercion."""
+    pending = [(left, right)]
+    while pending:
+        left, right = pending.pop()
+        if type(left) is not type(right):
+            return False
+        if isinstance(left, dict):
+            if left.keys() != right.keys():
+                return False
+            pending.extend((left[key], right[key]) for key in left)
+        elif isinstance(left, list):
+            if len(left) != len(right):
+                return False
+            pending.extend(zip(left, right))
+        elif left != right:
+            return False
+    return True
+
+
 def audit_producer(events: list[dict], report) -> None:
     observations, models, actions, plans, frames = {}, {}, {}, {}, {}
     plan_step_unknown = set()
@@ -315,7 +335,11 @@ def audit_producer(events: list[dict], report) -> None:
                     if isinstance(action, str) and (trace, action) in actions:
                         actions[trace, action]["preparation_valid"] = False
                 elif (steps[index].get("action") != payload.get("action")
-                      or (steps[index].get("parameters") or {}) != payload.get("parameters")):
+                      or not _same_json_value(
+                          {} if steps[index].get("parameters") is None
+                          else steps[index]["parameters"], payload.get("parameters"))
+                      or (steps[index].get("parameters") is not None
+                          and type(steps[index]["parameters"]) is not dict)):
                     issue("plan_step_mismatch", "Prepared action differs from the captured plan step")
                     if isinstance(action, str) and (trace, action) in actions:
                         actions[trace, action]["preparation_valid"] = False

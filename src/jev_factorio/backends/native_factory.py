@@ -122,6 +122,22 @@ class NativeFactory:
 
         raw = self.command("rcon.print(helpers.table_to_json(storage.campaign.observe()))")
         factory = decode_native(raw)
+        if not isinstance(factory, dict):
+            raise ValueError("Invalid native factory observation")
+        tick = factory.get("tick")
+        if type(tick) is not int or tick < 0 or tick < snapshot.tick:
+            raise ValueError("Invalid or regressing native factory tick")
+        surface = None
+        if "acceptance_runtime" in factory:
+            runtime = factory["acceptance_runtime"]
+            if (not isinstance(runtime, dict)
+                    or not isinstance(runtime.get("session_id"), str)
+                    or not runtime["session_id"]
+                    or runtime["session_id"] != snapshot.session_id
+                    or type(runtime.get("surface_index")) is not int
+                    or runtime["surface_index"] <= 0):
+                raise ValueError("Invalid native factory session or surface")
+            surface = runtime["surface_index"]
         if self.backend._drill is not None:
             drop = self.backend._drill.drop_position
             for role, entity in factory["entities"].items():
@@ -163,7 +179,8 @@ class NativeFactory:
                     and math.isfinite(horizontal) and math.isfinite(vertical)
                     and isinstance(name, str) and name.strip()
                     and (resource == "wood" or name == resource)
-                    and type(surface_index) is int and surface_index > 0):
+                    and type(surface_index) is int and surface_index > 0
+                    and (surface is None or surface_index == surface)):
                 location = Position(x=float(horizontal), y=float(vertical))
                 self.backend._resources[resource] = location
                 snapshot.nearby_resources[resource] = math.hypot(
