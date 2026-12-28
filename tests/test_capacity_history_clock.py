@@ -112,6 +112,7 @@ def test_controller_rejects_invalid_tick_and_requires_fresh_window(tmp_path, tic
     with pytest.raises(ValueError, match='Invalid observation tick'):
         loop._observe()
     assert not loop._capacity_history.rows and not loop._capacity_history.latest
+    assert loop._capacity_history.session is None and loop._capacity_history.last_tick == -1
     for i in range(3, 6):
         state.tick = 10 + i * 600
         state.factory['entities'][ROLE]['products_finished'] = 100 + i
