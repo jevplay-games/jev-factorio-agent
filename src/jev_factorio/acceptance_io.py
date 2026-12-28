@@ -150,7 +150,9 @@ def records(raw: bytes) -> list[dict]:
 
 
 def write_new(path: Path, raw: bytes, *, staging_dir: Path | None = None) -> None:
-    descriptor, temporary = tempfile.mkstemp(prefix='.acceptance-', dir=staging_dir or path.parent)
+    # Follow directory symlinks before mkstemp normalizes any '..' components.
+    directory = (staging_dir or path.parent).resolve(strict=True)
+    descriptor, temporary = tempfile.mkstemp(prefix='.acceptance-', dir=directory)
     try:
         try:
             stream = os.fdopen(descriptor, 'wb')

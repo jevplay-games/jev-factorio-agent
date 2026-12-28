@@ -116,6 +116,22 @@ def test_failed_completion_marker_rejects_capture(tmp_path, monkeypatch):
         acceptance_capture.verify(args['output'])
 
 
+def test_capture_through_symlink_then_parent(tmp_path):
+    args, _ = source_files(tmp_path / 'inputs', span=1800)
+    private = tmp_path / 'private'
+    (private / 'current').mkdir(parents=True)
+    (private / 'captures').mkdir()
+    latest = tmp_path / 'latest'
+    latest.symlink_to(private / 'current', target_is_directory=True)
+    args['output'] = latest / '..' / 'captures' / 'trial-01'
+
+    acceptance_capture.capture(**args, environ={})
+
+    actual = private / 'captures' / 'trial-01'
+    assert acceptance_capture.verify(actual) == acceptance_capture.verify(args['output'])
+    assert not (tmp_path / 'captures').exists()
+
+
 def test_successful_capture_has_exact_checksums(tmp_path):
     args, _ = source_files(tmp_path / 'inputs', span=1800)
     acceptance_capture.capture(**args, environ={})
