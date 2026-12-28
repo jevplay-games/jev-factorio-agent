@@ -97,8 +97,12 @@ def _names(value: Any, limit: int = MAX_TECHNOLOGIES) -> list[str]:
 
 
 def _count(value: Any) -> int | float | None:
-    if type(value) in (int, float) and math.isfinite(value) and value >= 0:
-        return value
+    try:
+        if type(value) in (int, float) and math.isfinite(value) and value >= 0:
+            return value
+    except OverflowError:
+        # Integers too large for float conversion are unknown, not progress.
+        pass
     return None
 
 

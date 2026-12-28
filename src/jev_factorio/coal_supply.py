@@ -448,7 +448,8 @@ def flow_complete(snapshot) -> bool:
             f = row["flow"]; route = route_for(row, snapshot)
             if (not current(row, snapshot) or not row["power"]["energized"] or row["reason"] == "no_power"
                     or row["state"] not in {"ready", "depleted"} or not f or not route
-                    or f["route_layout"] != route["layout"] or not route["topology"]
+                    or route["state"] != "ready" or not route["topology"]
+                    or not binds_solid_flow(route, snapshot)
                     or f["last_tick"] - f["first_tick"] < 120 or f["positive_samples"] < 3
                     or snapshot.tick - f["last_positive_tick"] > solid.MAX_FLOW_IDLE_TICKS
                     or f["delivered_lower"] < 3 or f["burned_lower_joules"] <= 0):
