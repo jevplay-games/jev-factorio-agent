@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 from ..mining_outposts import COMMAND, validate
 from ..telemetry import Trace, phase
+from .observed_factory import invalidate_discovery
 
 
 class MiningOutpostFactory:
@@ -27,6 +28,7 @@ class MiningOutpostFactory:
                 return self.native.execute(action, parameters)
             return self.native.execute(action, parameters, trace=trace)
         validate(parameters)
+        invalidate_discovery(self.native)
         with phase('entity_lookup', trace):
             target = decode_native(self.native.call('prepare_mining_outpost', parameters))
         with phase('approach', trace):

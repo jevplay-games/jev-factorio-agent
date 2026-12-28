@@ -12,6 +12,7 @@ import json
 import math
 import os
 import shutil
+import stat
 import tempfile
 import time
 from pathlib import Path
@@ -107,13 +108,31 @@ def _invalid_json_constant(value):
 
 
 def read_json(path: Path, *, maximum_bytes: int = 1048576) -> dict | None:
-    if path.is_symlink():
-        raise SafetyStateError("Safety state must not be a symlink")
     try:
-        if path.stat().st_size > maximum_bytes:
+        inspected = path.lstat()
+        if stat.S_ISLNK(inspected.st_mode):
+            raise SafetyStateError("Safety state must not be a symlink")
+        if not stat.S_ISREG(inspected.st_mode):
+            raise SafetyStateError("Safety state must be a regular file")
+        if inspected.st_size > maximum_bytes:
             raise SafetyStateError("Safety state exceeds its size bound")
-        with path.open("rb") as stream:
-            payload = stream.read(maximum_bytes + 1)
+        flags = (os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+                 | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+        try:
+            fd = os.open(path, flags)
+        except OSError as error:
+            if error.errno == errno.ELOOP:
+                raise SafetyStateError("Safety state must not be a symlink") from error
+            raise
+        try:
+            opened = os.fstat(fd)
+            if (not stat.S_ISREG(opened.st_mode)
+                    or (opened.st_dev, opened.st_ino) != (inspected.st_dev, inspected.st_ino)):
+                raise SafetyStateError("Safety state changed during opening")
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                payload = stream.read(maximum_bytes + 1)
+        finally:
+            os.close(fd)
         if len(payload) > maximum_bytes:
             raise SafetyStateError("Safety state exceeds its size bound")
         data = json.loads(payload.decode("utf-8"), object_pairs_hook=_unique_json_object,
