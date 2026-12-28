@@ -412,6 +412,7 @@ class AsyncDecisionArchive:
                 })
                 or (disposition == "selected"
                     and (wal_state, wal_phase) != ("consumed", "response_received"))
+                or (disposition == "cancelled_before_send" and wal_phase == "response_received")
                 or (disposition == "selected"
                     and (type(selected_plan_id) is not str or not selected_plan_id
                          or not _is_hash(selected_plan_sha256)))
@@ -464,6 +465,8 @@ class AsyncDecisionArchive:
                 or (value.get("disposition") == "selected"
                     and (value.get("wal_state"), value.get("wal_phase"))
                     != ("consumed", "response_received"))
+                or (value.get("disposition") == "cancelled_before_send"
+                    and value.get("wal_phase") == "response_received")
                 or (value.get("disposition") == "selected"
                     and (type(value.get("selected_plan_id")) is not str
                          or not value["selected_plan_id"]
