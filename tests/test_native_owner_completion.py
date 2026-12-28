@@ -247,6 +247,12 @@ def test_funding_hold_between_verified_actions_and_release(tmp_path, kind):
         unchanged(path, raw, value, allowed=paid == total)
 
     if kind == 'coal':
+        for corridors in (value['solid_commitments'], {}):
+            absent = dict(value, coal_commitments={}, solid_commitments=corridors)
+            raw = save(path, absent)
+            load_checkpoint_bytes(raw, absent['session_id'], absent['target'], checkpoint_path=path)
+            unchanged(path, raw, absent, allowed=not corridors)
+
         source = next(iter(value['solid_commitments'].values()))['source']
         original = source['unit_number']
         source['unit_number'] = 999999
@@ -350,6 +356,9 @@ def test_successor_project_holds_and_qualified_receipts(tmp_path, status):
     ('qualification', {'last_progress_tick': 36299}),
     ('qualification', {'positive_samples': 600, 'produced': 600}),
     ('use', {'quantity': 2}),
+    ('use', {'quantity': 7}),
+    ('use', {'recipe': 'copper-cable', 'outputs': {'copper-cable': 6}}),
+    ('use', {'quantity': 201, 'requested': 101, 'finished': 101, 'outputs': {'iron-gear-wheel': 101}}),
     ('use', {'completed_tick': 108001}),
     ('qualification', {'source_unit': 999}),
     ('qualification', {'input_layout': 'another-layout'}),
@@ -442,3 +451,28 @@ def test_successor_cable_yield_and_sampling_limits(tmp_path, progress, completed
                           completed_tick=completed)
     path = tmp_path / 'successor.json'
     unchanged(path, save(path, value), value, allowed=allowed)
+
+
+@pytest.mark.parametrize('gap, allowed', [(1799, False), (1800, True), (1740, True)])
+def test_maximum_gap_must_fit_one_progress_interval(tmp_path, gap, allowed):
+    from test_acceptance_regression_gates import successor_boundary, GROWTH
+
+    value, _ = successor_boundary()
+    value['status'] = 'completed'
+    proof = value['successor_receipts'][GROWTH]['qualification']
+    proof.update(positive_samples=20, max_observation_gap=gap)
+    path = tmp_path / 'successor.json'
+    unchanged(path, save(path, value), value, allowed=allowed)
+
+
+def test_maximum_gap_can_occur_only_in_the_tail(tmp_path):
+    from test_acceptance_regression_gates import successor_boundary, GROWTH
+
+    value, _ = successor_boundary()
+    value['status'] = 'completed'
+    receipt = value['successor_receipts'][GROWTH]
+    receipt['use']['completed_tick'] = 38099
+    receipt['qualification'].update(positive_samples=600, produced=600,
+                                    max_observation_gap=1799, last_tick=38099)
+    path = tmp_path / 'successor.json'
+    unchanged(path, save(path, value), value, allowed=True)

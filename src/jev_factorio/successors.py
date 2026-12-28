@@ -5,8 +5,15 @@ import math
 
 ROLES = {'growth:iron-plate': 'iron-ore', 'growth:copper-plate': 'copper-ore'}
 PHASES = {'reserved', 'output_building', 'output_commissioning', 'input_building', 'producing', 'preferred'}
-USE_YIELDS = {'iron-gear-wheel': 1, 'copper-cable': 2, 'electronic-circuit': 1,
-              'automation-science-pack': 1, 'logistic-science-pack': 1}
+# Only direct plate inputs can be attributed by successors.lua. Logistic
+# science uses intermediate products and cannot witness either plate.
+# Recipe -> (plate, debit per batch, output per batch).
+USE_RECIPES = {
+    'iron-gear-wheel': ('iron-plate', 2, 1),
+    'copper-cable': ('copper-plate', 1, 2),
+    'electronic-circuit': ('iron-plate', 1, 1),
+    'automation-science-pack': ('copper-plate', 1, 1),
+}
 MARKER = 'successor_project'
 MAX_PROJECT_TICKS = 216000
 TRIAL_LIMIT = 200
@@ -35,27 +42,55 @@ def _valid_window(proof: dict, completed_tick: int) -> bool:
             or completed_tick > proof['last_progress_tick'] + 1800):
         return False
 
-    # Both spans end on sample boundaries. The reported maximum must
-    # occur in one span, leaving enough intervals for all positive samples.
-    def fits(span, minimum):
-        return max(minimum, (span + gap - 1) // gap) <= span // 60
+    def fits(span: int, intervals: int) -> bool:
+        # Each progress interval needs at least one observation. Spread
+        # the available observations evenly to maximize coverage before
+        # any one interval hits its 1800-tick deadline.
+        count = span // 60
+        if count < intervals:
+            return False
+        per_interval, extra = divmod(count, intervals)
+        capacity = min(1800, per_interval * gap)
+        return span <= intervals * capacity + extra * min(gap, 1800 - capacity)
 
-    return (fits(progress - gap, samples - 1) and fits(tail, 0)
-            or fits(progress, samples) and fits(tail - gap, 0))
+    if not fits(progress, samples) or (tail and not fits(tail, 1)):
+        return False
+    # Pin the maximum to one actual observation. The rest of that
+    # interval must be empty or admit more observations before reset.
+    def contains_maximum(duration: int) -> bool:
+        return duration == gap or fits(duration - gap, 1)
+
+    if contains_maximum(tail):
+        return True
+    longest = min(1800, progress - 60 * (samples - 1))
+    for duration in range(gap, longest + 1):
+        if contains_maximum(duration) and fits(progress - duration, samples - 1):
+            return True
+    return False
 
 
-def validate_proofs(use: dict, proof: dict, *, source_unit: int, started_tick: int,
+def _valid_craft(role: str, use: dict) -> bool:
+    recipe = use.get('recipe')
+    if not text(recipe) or recipe not in USE_RECIPES:
+        return False
+    plate, debit, output = USE_RECIPES[recipe]
+    batches = use['finished']
+    return (role == 'growth:' + plate
+            and integer(use.get('quantity'), 3, min(TRIAL_LIMIT, debit * batches))
+            and isinstance(use.get('outputs'), dict)
+            and integer(use['outputs'].get(recipe), 1)
+            and use['outputs'] == {recipe: output * batches})
+
+
+def validate_proofs(use: dict, proof: dict, *, role: str, source_unit: int, started_tick: int,
                     tick: int, required: bool) -> None:
     """Check downstream use and production evidence for a single source."""
-    if use and (not text(use.get('job_id')) or use.get('recipe') not in USE_YIELDS
-                or not integer(use.get('quantity'), 3, TRIAL_LIMIT * 200)
+    if use and (not text(use.get('job_id'))
                 or use.get('source_unit') != source_unit or type(use.get('source_unit')) is not int
                 or not text(use.get('input_layout')) or not integer(use.get('completed_tick'))
                 or not started_tick <= use['completed_tick'] <= tick
                 or not integer(use.get('requested'), 1, 200) or type(use.get('finished')) is not int
-                or use['finished'] != use['requested'] or not isinstance(use.get('outputs'), dict)
-                or not integer(use['outputs'].get(use['recipe']), 1)
-                or use['outputs'] != {use['recipe']: USE_YIELDS[use['recipe']] * use['finished']}):
+                or use['finished'] != use['requested'] or not _valid_craft(role, use)):
         raise ValueError('Invalid downstream craft witness')
     if proof and (not use or any(not integer(proof.get(key)) for key in
             ('first_tick', 'last_tick', 'positive_samples', 'produced', 'source_unit', 'last_progress_tick', 'max_observation_gap'))
@@ -102,7 +137,7 @@ def sources(snapshot) -> dict:
                 raise ValueError('Successor owned producer changed')
         elif row['paid'] or row['phase'] != 'reserved':
             raise ValueError('Unpaid successor cannot progress')
-        validate_proofs(row['use'], row['qualification'], source_unit=row['source_unit'],
+        validate_proofs(row['use'], row['qualification'], role=role, source_unit=row['source_unit'],
                         started_tick=row['started_tick'], tick=snapshot.tick,
                         required=row['phase'] == 'preferred')
     return data['sources']

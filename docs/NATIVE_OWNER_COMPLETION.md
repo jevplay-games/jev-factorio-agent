@@ -31,13 +31,17 @@ be released or reconciled. Funding can clear after the first paid component.
 Each retained connector must be complete with no pending cell. The preflight
 checks solid routes, coal sources, mining outposts, input routes and output
 buffers for missing parts. Each coal source must have exactly one corridor
-matching its paid chest, destination, item and planned steps.
+matching its paid chest, destination, item and planned steps. In a coal
+treatment, each retained dedicated corridor also requires its complete
+source bundle.
 
 Successor projects must be qualified with complete input and output receipts.
 Any retained growth input must match its project's source unit, layout and
-paid parts. The preflight checks the craft job's exact recipe yield and
-compares the production window with the project start, craft completion and
-checkpoint ticks. It applies the same sampling and progress bounds as live
+paid parts. The preflight checks the craft job's exact recipe yield. Only
+plates consumed directly by the recipe count toward the claim, up to the
+batch debit and the 200-plate trial limit. The preflight compares the
+production window with the project start, craft completion and checkpoint
+ticks. It applies the same sampling and progress bounds as live
 observations. Fully built ownership receipts may remain. These checks establish construction
 from saved parts and cannot verify live material flow. The preflight does
 not authorize a child, a retry, or a state change.

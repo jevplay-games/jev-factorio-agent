@@ -30,7 +30,14 @@ def _check_construction(memory: CampaignMemory) -> None:
     solid = getattr(memory, 'solid_commitments', {})
     if any(solid_routes.remaining(saved) for saved in solid.values()):
         raise CompletionRefused("Solid route construction remains unfinished")
-    for saved in getattr(memory, 'coal_commitments', {}).values():
+    coal = getattr(memory, 'coal_commitments', {})
+    targets = getattr(memory, 'coal_targets', ())
+    for route in solid.values():
+        target = route['target']['role']
+        if (target in targets and route['source']['role'] == coal_supply.role(target, 'chest')
+                and target not in coal):
+            raise CompletionRefused("Coal corridor lacks its source bundle")
+    for saved in coal.values():
         if (saved['parts'].keys() != coal_supply.PARTS.keys()
                 or coal_supply.matching_corridor(saved, solid) is None):
             raise CompletionRefused("Coal source or corridor construction remains unfinished")
@@ -60,7 +67,7 @@ def _check_construction(memory: CampaignMemory) -> None:
         }:
             raise CompletionRefused("Growth input differs from successor receipts")
         successors.validate_proofs(
-            receipt['use'], receipt['qualification'], source_unit=project['source_unit'],
+            receipt['use'], receipt['qualification'], role=source, source_unit=project['source_unit'],
             started_tick=project['started_tick'], tick=memory.last_tick, required=True,
         )
         if receipt['use']['input_layout'] != receipt['input_layout']:
