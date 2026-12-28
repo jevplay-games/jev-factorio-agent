@@ -36,6 +36,10 @@ An external owner may create exactly one private, exclusive, file-and-directory
 fsynced `step-NNNN-grant.json` after review. Its JSON must contain exactly the
 request identity fields plus `"decision": "continue"`; request-only fields
 `phase`, `verified`, `actor_idle`, and `automatic_continuation` are excluded.
+Duplicate JSON keys and values of the wrong JSON type are rejected. Key order
+and whitespace may vary in the initially reviewed grant. After the final
+checkpoint and native checks, the gate requires the same private grant bytes
+still to be present; the acceptance digest records those validated bytes.
 The grant is cooperative authority from the existing owner, not cryptographic
 authentication against a malicious same-user process. No grant, a stale or
 malformed grant, or a 120-second timeout ends the process without starting a
