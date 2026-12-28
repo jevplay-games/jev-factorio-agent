@@ -50,7 +50,49 @@ def test_stream_failure_survives_close(tmp_path, monkeypatch, phase):
         safety.atomic_json(target, {'new': True})
     assert raised.value is primary
     assert target.read_text() == 'old'
-    assert list(tmp_path.glob('.safety-*')) == []
+    if os.name == 'posix':
+        assert list(tmp_path.glob('.safety-*')) == []
+
+
+@pytest.mark.parametrize('phase', ['write', 'file_sync'])
+def test_stream_failure_with_sharing_denial_retains_temporary(tmp_path, monkeypatch, phase):
+    target = tmp_path / 'state.json'
+    target.write_text('old')
+    primary = OSError('primary')
+    descriptors, closed, denied = [], [], []
+    mkstemp, fdopen, close = safety.tempfile.mkstemp, os.fdopen, os.close
+
+    def make_temp(*args, **kwargs):
+        fd, path = mkstemp(*args, **kwargs)
+        descriptors.append(fd)
+        return fd, path
+
+    def deny_unlink(path):
+        os.fstat(descriptors[0])  # The raw handle still blocks deletion.
+        denied.append(path)
+        raise PermissionError('sharing denial')
+
+    def record_close(fd):
+        if fd in descriptors:
+            closed.append(fd)
+        close(fd)
+
+    monkeypatch.setattr(safety.tempfile, 'mkstemp', make_temp)
+    monkeypatch.setattr(safety.os, 'fdopen', lambda fd, mode, **kwargs: FaultStream(
+        fdopen(fd, mode, **kwargs), primary if phase == 'write' else None))
+    if phase == 'file_sync':
+        monkeypatch.setattr(safety.os, 'fsync', lambda fd: (_ for _ in ()).throw(primary))
+    monkeypatch.setattr(safety.os, 'unlink', deny_unlink)
+    monkeypatch.setattr(safety.os, 'close', record_close)
+    with pytest.raises(OSError) as raised:
+        safety.atomic_json(target, {'new': True})
+    assert raised.value is primary
+    assert target.read_text() == 'old'
+    assert len(denied) == 1
+    assert Path(denied[0]).exists()
+    assert closed == descriptors
+    with pytest.raises(OSError):
+        os.fstat(descriptors[0])
 
 
 def test_replace_failure_survives_unlink(tmp_path, monkeypatch):
@@ -232,6 +274,7 @@ def test_identity_failure_closes_raw_descriptor(tmp_path, monkeypatch):
         fstat(descriptors[0])
 
 
+@pytest.mark.skipif(os.name != 'posix', reason='substitution requires unlinking an open file')
 def test_replace_failure_keeps_substituted_temporary(tmp_path, monkeypatch):
     target = tmp_path / 'state.json'
     target.write_text('old')
@@ -312,3 +355,69 @@ def test_raw_close_failure_is_reported(tmp_path, monkeypatch):
     with pytest.raises(OSError) as raised:
         safety.atomic_json(tmp_path / 'state.json', {'new': True})
     assert raised.value is failure
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='directory sync is POSIX only')
+def test_directory_sync_with_one_descriptor_available(tmp_path, monkeypatch):
+    import errno
+
+    target = tmp_path / 'state.json'
+    mkstemp, open_file, close = safety.tempfile.mkstemp, os.open, os.close
+    owned = []
+    events = []
+
+    def make_temp(*args, **kwargs):
+        fd, path = mkstemp(*args, **kwargs)
+        owned.append(fd)
+        return fd, path
+
+    def limited_open(path, flags, *args, **kwargs):
+        if flags & os.O_DIRECTORY:
+            events.append('directory open')
+            if owned:
+                raise OSError(errno.EMFILE, 'descriptor limit')
+        return open_file(path, flags, *args, **kwargs)
+
+    def record_close(fd):
+        if owned and fd == owned[0]:
+            events.append('file close')
+            owned.clear()
+        close(fd)
+
+    monkeypatch.setattr(safety.tempfile, 'mkstemp', make_temp)
+    monkeypatch.setattr(safety.os, 'open', limited_open)
+    monkeypatch.setattr(safety.os, 'close', record_close)
+    safety.atomic_json(target, {'new': True})
+    assert events == ['file close', 'directory open']
+    assert safety.read_json(target) == {'new': True}
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='directory sync is POSIX only')
+@pytest.mark.parametrize('sync_fails', [False, True])
+def test_file_close_failure_still_syncs_directory(tmp_path, monkeypatch, sync_fails):
+    target = tmp_path / 'state.json'
+    close_error, sync_error = OSError('file close'), OSError('directory sync')
+    close, fsync = os.close, os.fsync
+    events = []
+
+    def fail_file_close(fd):
+        is_file = stat.S_ISREG(os.fstat(fd).st_mode)
+        close(fd)
+        if is_file:
+            events.append('file close')
+            raise close_error
+
+    def record_sync(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            events.append('directory sync')
+            if sync_fails:
+                raise sync_error
+        fsync(fd)
+
+    monkeypatch.setattr(safety.os, 'close', fail_file_close)
+    monkeypatch.setattr(safety.os, 'fsync', record_sync)
+    with pytest.raises(OSError) as raised:
+        safety.atomic_json(target, {'new': True})
+    assert raised.value is close_error
+    assert events == ['file close', 'directory sync']
+    assert safety.read_json(target) == {'new': True}

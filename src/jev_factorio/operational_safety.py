@@ -113,6 +113,18 @@ def atomic_json(path: Path, value: dict) -> None:
         with span("operational_replace"):
             os.replace(temporary, path)
         temporary = None
+        if fd is not None:
+            owned_fd, fd = fd, None
+            try:
+                os.close(owned_fd)
+            except BaseException:
+                # The rename already happened, so sync its directory even if
+                # closing the file failed. The close error remains primary.
+                try:
+                    _directory_sync(path.parent)
+                except BaseException:
+                    pass
+                raise
         _directory_sync(path.parent)
     except BaseException:
         failed = True
