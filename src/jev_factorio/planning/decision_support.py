@@ -13,6 +13,7 @@ from dataclasses import asdict, replace
 
 from .scheduling import (RAW_TICKS_PER_ITEM, SAFETY_TICKS, SERVICE_TICKS,
                          TRAVEL_TICKS_PER_TILE, research_schedule)
+from ..factory_contract import matches_planned_gather
 from ..production_sites import sources as production_site_sources
 from ..input_routes import sources as input_route_sources
 from ..mining_outposts import (PARTS as OUTPOST_PARTS,
@@ -237,7 +238,7 @@ def _local_target_gather_completion_evidence(snapshot, plan, gather_start):
     if (not isinstance(item, str) or not item or type(target) is not int or target < 1
             or step.action != 'factory_gather' or step.effect != 'inventory'
             or step.item != item
-            or set(parameters) != {'resource', 'quantity'}
+            or not matches_planned_gather(parameters, snapshot.factory)
             or parameters.get('resource') != item
             or type(quantity) is not int or not 1 <= quantity <= 200
             or step.costs not in (None, {})
@@ -1154,7 +1155,7 @@ def _utility_power_prerequisite_start_evidence(
                 and gather_start['resource_inventory_now'] == snapshot.inventory.get(resource, 0)
                 and type(parameters.get('quantity')) is int
                 and 1 <= parameters['quantity'] <= 50
-                and set(parameters) == {'resource', 'quantity'}
+                and matches_planned_gather(parameters, factory)
                 and parameters.get('resource') == resource
                 and step.effect == 'inventory' and step.item == resource
                 and type(step.threshold) is int
@@ -3327,6 +3328,15 @@ def qualified_craft_demand(plan, facts, row):
         return False
 
 
+def _planned_gather_site(factory, parameters):
+    resource = parameters.get('resource')
+    if resource == 'wood' and not matches_planned_gather(parameters, factory):
+        return {}
+    targets = factory.get('fair_resource_targets')
+    site = targets.get(resource) if isinstance(targets, dict) else None
+    return site if isinstance(site, dict) else {}
+
+
 def candidate_evidence(snapshot, catalog, plans) -> dict:
     """Describe the admitted frontier without inventing downstream output."""
     entities = snapshot.factory.get('entities', {})
@@ -3385,7 +3395,7 @@ def candidate_evidence(snapshot, catalog, plans) -> dict:
             passive = step.action in {'factory_wait', 'idle'}
             target = None
             if step.action == 'factory_gather':
-                evidence = snapshot.factory.get('fair_resource_targets', {}).get(item, {})
+                evidence = _planned_gather_site(snapshot.factory, parameters)
                 target = _position(evidence.get('position'))
             elif step.action == 'factory_place' and placement_start is not None:
                 target = _position(placement_start['site_position'])
@@ -3524,7 +3534,7 @@ def candidate_evidence(snapshot, catalog, plans) -> dict:
         if len(plan.steps) == 1 and plan.steps[0].action == 'factory_gather':
             step = plan.steps[0]
             resource = (step.parameters or {}).get('resource')
-            site = snapshot.factory.get('fair_resource_targets', {}).get(resource, {})
+            site = _planned_gather_site(snapshot.factory, step.parameters or {})
             gather_start = {
                 'observed_tick': snapshot.tick,
                 'session_id': snapshot.session_id,

@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 
 import requests
 
+from .factory_contract import matches_planned_gather
 from .skills import Plan
 from .provider_health import ProviderBlocked
 
@@ -1086,6 +1087,8 @@ def _qualified_power_child(step, row, evidence, tick, facts=None):
         gather = witnesses['gather_start_evidence']
         quantity = parameters.get('quantity')
         if (type(quantity) is not int or not 1 <= quantity <= 50
+                or (isinstance(facts, dict)
+                    and not matches_planned_gather(parameters, facts.get('factory')))
                 or gather.get('session_id') != evidence.get('session_id')
                 or gather.get('resource_in_current_observation') is not True
                 or gather.get('fair_target_identity_observed') is not True
@@ -2252,7 +2255,7 @@ def question_batch(state: dict, plans: list[Plan], max_bytes: int = 32000,
                     target_step.action == 'factory_gather'
                     and target_step.effect == 'inventory'
                     and target_step.item == target
-                    and set(gather_parameters) == {'resource', 'quantity'}
+                    and matches_planned_gather(gather_parameters, target_factory)
                     and gather_parameters.get('resource') == target
                     and type(gather_parameters.get('quantity')) is int
                     and 1 <= gather_parameters['quantity'] <= 200

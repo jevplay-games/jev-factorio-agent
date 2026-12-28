@@ -146,7 +146,10 @@ def test_wood_remains_one_native_tree_interaction():
         "name": "tree-01", "surface_index": 1, "position": {"x": 2, "y": 1}
     }
     step = ReadyWorkPlanner(data, state, "rocket_launch")._need("wood", 20).steps[0]
-    assert step.parameters == {"resource": "wood", "quantity": 1}
+    assert step.parameters == {
+        "resource": "wood", "quantity": 1,
+        "site": state.factory["fair_resource_targets"]["wood"],
+    }
 
 
 def test_missing_native_resource_identity_cannot_authorize_speculative_gather():

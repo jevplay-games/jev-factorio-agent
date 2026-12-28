@@ -63,6 +63,19 @@ def canonical_resource_site(site: object, resource: str) -> dict | None:
             "position": dict(zip(("x", "y"), coordinates))}
 
 
+def matches_planned_gather(parameters: dict, factory: dict | None) -> bool:
+    """Check planner fields and tree identity before any execution receipt is added."""
+    if parameters.get("resource") != "wood":
+        return set(parameters) == COMMAND_FIELDS["factory_gather"]
+    if (set(parameters) != {"resource", "quantity", "site"}
+            or type(parameters["quantity"]) is not int or parameters["quantity"] != 1):
+        return False
+    targets = factory.get("fair_resource_targets") if isinstance(factory, dict) else None
+    observed = targets.get("wood") if isinstance(targets, dict) else None
+    site = canonical_resource_site(parameters["site"], "wood")
+    return site is not None and site == canonical_resource_site(observed, "wood")
+
+
 def validate_command(action: str, parameters: dict) -> None:
     if action == coal_supply.COMMAND:
         coal_supply.validate(parameters)
@@ -271,12 +284,8 @@ def allowed(action: str, parameters: dict, snapshot: GameSnapshot) -> bool:
         if not isinstance(headroom, dict):
             return False
         resource = parameters["resource"]
-        if resource == "wood":
-            site = canonical_resource_site(parameters.get("site"), resource)
-            targets = factory.get("fair_resource_targets")
-            observed = targets.get(resource) if isinstance(targets, dict) else None
-            if site is None or site != canonical_resource_site(observed, resource):
-                return False
+        if resource == "wood" and not matches_planned_gather(parameters, factory):
+            return False
         if resource in headroom:
             count = headroom[resource]
             if type(count) is not int or not parameters["quantity"] <= count <= 2**32 - 1:
