@@ -247,8 +247,22 @@ def audit_producer(events: list[dict], report) -> None:
             elif call["request"]["payload"].get("decision_id") != decision:
                 issue("model_decision_conflict", "Model response belongs to another decision")
             else:
-                call["result"] = event
-                call["report"]["response"] = event
+                request = call["request"]
+                valid = observation_valid
+                for name, request_id, response_id in (
+                    ("observation", request["payload"].get("observation_id"), observation),
+                    ("session", request.get("session_id"), event.get("session_id")),
+                ):
+                    if request_id is None or response_id is None:
+                        issue(f"unknown_model_{name}",
+                              f"Model request and response lack known {name} continuity", "gap")
+                    elif request_id != response_id:
+                        issue(f"model_{name}_conflict",
+                              f"Model response belongs to another {name}")
+                        valid = False
+                if valid:
+                    call["result"] = event
+                    call["report"]["response"] = event
         elif kind == "decision":
             if frame["selection"] is not None:
                 issue("duplicate_decision", "Decision identity has multiple selections")
