@@ -10,9 +10,10 @@ import os
 from pathlib import Path
 import re
 
-from .acceptance_io import MAX_JSON, MAX_LOG, canonical, hash_file, load_json, records, sha256, stable_read, write_new
+from .acceptance_io import MAX_JSON, MAX_LOG, MAX_RECORDS, canonical, hash_file, load_json, records, sha256, stable_read, write_new
 from .dev_preflight import checkpoint_read
 from .research_log import Redactor
+from .wait_record_codec import iter_stream
 
 SCHEMA = 'jev-factorio.acceptance-capture.v1'
 FILES = {'capture-manifest.json', 'trial.json', 'preflight.json', 'initial-checkpoint.json',
@@ -81,7 +82,8 @@ def project_record(row: dict, redactor: Redactor, counts: Counter) -> dict:
     if unsupported:
         raise ValueError('Experimental solid-route evidence requires a qualified acceptance schema')
     result = {key: deepcopy(row[key]) for key in RECORD_FIELDS if key in row}
-    counts.update('top:' + k for k in row.keys() - RECORD_FIELDS - {'state', 'after_state', 'decision'})
+    counts.update('top:' + redactor.text(k)
+                  for k in sorted(row.keys() - RECORD_FIELDS - {'state', 'after_state', 'decision'}))
     for label in ('state', 'after_state'):
         state = row.get(label)
         if not isinstance(state, dict): raise ValueError('Missing before/after observation')
@@ -89,7 +91,7 @@ def project_record(row: dict, redactor: Redactor, counts: Counter) -> dict:
         factory = state.get('factory', {})
         if not isinstance(factory, dict): raise ValueError('Invalid factory observation')
         value['factory'] = {key: deepcopy(factory[key]) for key in FACTORY_FIELDS if key in factory}
-        counts.update('factory:' + k for k in factory.keys() - FACTORY_FIELDS)
+        counts.update('factory:' + redactor.text(k) for k in sorted(factory.keys() - FACTORY_FIELDS))
         result[label] = value
     decision = row.get('decision') or {}
     result['decision'] = {k: deepcopy(decision[k]) for k in ('plan_id', 'source') if k in decision}
@@ -133,19 +135,33 @@ def capture(*, gameplay: Path, initial_checkpoint: Path, final_checkpoint: Path,
             or preflight.get('production_vm_uuid') != trial['production_vm_uuid']):
         raise ValueError('Preflight is not bound to this trial boundary')
     raw = stable_read(gameplay, MAX_LOG)
-    rows = records(raw)
+    if not raw or not raw.endswith(b'\n'):
+        raise ValueError('Expected a bounded complete JSONL stream')
     redactor = Redactor(dict(os.environ if environ is None else environ))
     dropped = Counter()
-    projected = [project_record(row, redactor, dropped) for row in rows]
+    rows = iter_stream(io.BytesIO(raw), 'gameplay', max_line=MAX_JSON, max_records=MAX_RECORDS)
+    projected = io.BytesIO()
+    count = 0
+    while True:
+        try:
+            row = next(rows)
+        except StopIteration:
+            break
+        except ValueError as error:
+            raise ValueError('Invalid, oversized, or unreconstructable gameplay JSONL') from error
+        line = canonical(project_record(row, redactor, dropped))
+        if projected.tell() + len(line) > MAX_LOG:
+            raise ValueError('Projected gameplay exceeds capture budget')
+        projected.write(line)
+        count += 1
     # Checkpoints remain private evidence. Preserve their entire validated schema,
     # including history/ownership, while redacting recognizable secrets defensively.
     initial_safe, final_safe = redactor.clean(initial), redactor.clean(final)
-    payload = b''.join(canonical(row) for row in projected)
-    if len(payload) > MAX_LOG: raise ValueError('Projected gameplay exceeds capture budget')
+    payload = projected.getvalue()
     content = {'trial.json': canonical(redactor.clean(trial)), 'preflight.json': canonical(redactor.clean(preflight)),
         'initial-checkpoint.json': canonical(initial_safe), 'final-checkpoint.json': canonical(final_safe),
         'gameplay.jsonl.gz': gzip.compress(payload, mtime=0)}
-    manifest = {'schema': SCHEMA, 'records': len(projected),
+    manifest = {'schema': SCHEMA, 'records': count,
         'decompressed_bytes': len(payload), 'decompressed_sha256': sha256(payload),
         'source_gameplay_sha256': sha256(raw), 'source_initial_checkpoint_sha256': initial_hash,
         'source_final_checkpoint_sha256': final_hash, 'source_preflight_sha256': sha256(probe_raw),

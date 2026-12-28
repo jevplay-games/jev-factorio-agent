@@ -35,7 +35,9 @@ launcher verifies the full installer prepared/result evidence and pins this
 file through `JEV_NATIVE_BOOTSTRAP_OUTPUT_WITNESS` and
 `JEV_NATIVE_BOOTSTRAP_OUTPUT_WITNESS_SHA256`. The original native attachment
 receipt is retained. The source reads and checks this witness; it does not
-substitute that file for signature verification.
+substitute that file for signature verification. Both the pinned witness and the
+atomic sidecar reject duplicate JSON keys at any depth, nonfinite numbers and
+JSON nesting deeper than 128 containers before publishing an observation.
 
 The atomic observation appends a read sidecar in the same native command. It
 binds current full normal-quality output and separately typed iron-ore actor

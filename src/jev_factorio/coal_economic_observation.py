@@ -327,17 +327,23 @@ def _decode(raw, expected_epoch, expected_bundle, unit_qualification, expected_c
         expected_connectors = {}
     if expected_routes is None:
         expected_routes = {}
+    require(isinstance(expected_connectors, dict) and len(expected_connectors) <= 128,
+            'invalid_connector_binding')
     require(isinstance(expected_routes, dict) and len(expected_routes) <= 128,
             'invalid_connector_binding')
     native_routes = unique_rows(raw['connector_routes'], 'id', 0, 128)
     require(set(native_routes) == set(expected_routes), 'connector_route_binding_mismatch')
     route_fields = ('id source target source_unit target_unit kind fluid actor_unit session_id '
                     'surface_index force_index state owned paid cell_count')
+    route_roles = {}
     for receipt, expected in expected_routes.items():
         row = native_routes[receipt]
         fields(row, route_fields)
-        require(isinstance(expected, dict) and set(expected) == set(route_fields.split())
-                and row == expected and row['state'] == 'complete' and row['owned'] is True,
+        require(isinstance(expected, dict) and set(expected) == set(route_fields.split()),
+                'connector_route_binding_mismatch')
+        for field in ('actor_unit', 'surface_index', 'force_index'):
+            integer(row[field], 1); integer(expected[field], 1)
+        require(row == expected and row['state'] == 'complete' and row['owned'] is True,
                 'connector_route_binding_mismatch')
         require(row['session_id'] == epoch.session_id and row['actor_unit'] == actor_unit
                 and row['surface_index'] == epoch.surface_index
@@ -351,12 +357,10 @@ def _decode(raw, expected_epoch, expected_bundle, unit_qualification, expected_c
                 and registry[row['source']]['unit'] == row['source_unit']
                 and registry[row['target']]['unit'] == row['target_unit'],
                 'connector_endpoint_changed')
-        require(sum(role.startswith(f'connector:{receipt}:') for role in expected_connectors)
-                == row['cell_count'], 'connector_route_cell_mismatch')
-    require(isinstance(expected_connectors, dict) and len(expected_connectors) <= 128,
-            'invalid_connector_binding')
+        for index in range(1, row['cell_count'] + 1):
+            route_roles[f'connector:{receipt}:{index}'] = row['kind']
     connector_roles = {role for role in registry if role.startswith('connector:')}
-    require(connector_roles == set(expected_connectors), 'connector_binding_mismatch')
+    require(connector_roles == set(expected_connectors) == set(route_roles), 'connector_binding_mismatch')
     for role, expected in expected_connectors.items():
         require(isinstance(expected, dict) and set(expected) == {'unit', 'name', 'position'},
                 'invalid_connector_binding')
@@ -369,7 +373,7 @@ def _decode(raw, expected_epoch, expected_bundle, unit_qualification, expected_c
         require(row['unit'] == integer(expected['unit'], 1)
                 and row['name'] == expected['name']
                 and row['position'] == expected['position']
-                and row['name'] in {'pipe', 'small-electric-pole'},
+                and row['name'] == route_roles[role],
                 'connector_payment_changed')
         point(expected['position'])
     witnesses = unique_rows(raw['buffer_witnesses'], 'name', 2, 2)
