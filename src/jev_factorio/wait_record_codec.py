@@ -210,12 +210,12 @@ def _measure_patch(node: Any, base: Any, anchor: Any, budget: list[int],
         if set(node) != {"k", "v"}:
             raise ValueError("Malformed inline wait delta")
         _validate_json(node["v"])
-        return _measure_value(node["v"], budget)
+        return _measure_value(node["v"], budget, depth)
     if kind == "r":
         if set(node) != {"k", "p", "h"} or type(node["p"]) is not list:
             raise ValueError("Malformed wait delta reference")
         ref = _at_path(anchor, node["p"])
-        measured = _measure_value(ref, budget)
+        measured = _measure_value(ref, budget, depth)
         if type(node["h"]) is not str or digest(ref) != node["h"]:
             raise ValueError("Wait delta reference hash mismatch")
         return measured
