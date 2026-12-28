@@ -221,9 +221,9 @@ class AgentLoop:
         returns or propagates cancellation. This method preserves the normal
         step/deadline/retry/terminal/owner-gate decisions while using
         ``asyncio.sleep`` between steps. Existing synchronous ``run`` remains
-        unchanged. Async tick and final wait delays must round to nonnegative
-        signed 64-bit nanoseconds; unrepresentable delays raise ValueError
-        before the step (for the tick) or before the wait (for other delays).
+        unchanged. When recording timing, the final wait delay must round to
+        nonnegative signed 64-bit nanoseconds; unrepresentable delays raise
+        ValueError before the wait.
         """
         if getattr(self, "async_decisions", False) is not True:
             raise ValueError("run_async requires explicitly enabled async decisions")
@@ -246,7 +246,6 @@ class AgentLoop:
         if steps is None and duration_seconds is None and not until_complete:
             raise ValueError("A step or duration limit is required")
 
-        _async_sleep_nanoseconds(self.tick_seconds)
         deadline = _duration_deadline(duration_seconds)
         completed = 0
         while until_complete or steps is None or completed < steps:
@@ -296,9 +295,10 @@ class AgentLoop:
                     break
             if deadline is not None:
                 delay = min(delay, max(0, deadline - time.monotonic()))
-            requested_ns = _async_sleep_nanoseconds(delay)
-            if isinstance(pending, dict) and pending["requested_sleep_ns"] + requested_ns > 2**63 - 1:
-                raise ValueError("async sleep total must fit in signed 64-bit nanoseconds")
+            if isinstance(pending, dict):
+                requested_ns = _async_sleep_nanoseconds(delay)
+                if pending["requested_sleep_ns"] + requested_ns > 2**63 - 1:
+                    raise ValueError("async sleep total must fit in signed 64-bit nanoseconds")
             failed = False
             try:
                 await _async_interruptible_sleep(delay)

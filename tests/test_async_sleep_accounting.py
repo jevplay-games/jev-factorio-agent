@@ -188,12 +188,52 @@ def test_disabling_profiling_does_not_change_previous_iteration(controlled):
     check_gap(final(loop), 1, 0, 3_000_000_000)
 
 
-def test_oversized_tick_rejected_before_step(controlled):
-    loop = Controller()
+@pytest.mark.parametrize('profile', [True, False])
+@pytest.mark.parametrize('exit_mode', ['zero_steps', 'terminal', 'step_terminal', 'owner_gate'])
+def test_oversized_tick_allows_no_wait_exits(controlled, profile, exit_mode):
+    loop = Controller(['terminal'] if exit_mode == 'step_terminal' else [])
+    loop.profile_latency = profile
     loop.tick_seconds = 10_000_000_000
-    with pytest.raises(ValueError, match='signed 64-bit nanoseconds'):
-        asyncio.run(loop.run_async(steps=1))
-    assert not loop.previous and not controlled
+    if exit_mode == 'zero_steps':
+        asyncio.run(loop.run_async(steps=0))
+    elif exit_mode == 'terminal':
+        loop.terminal = True
+        asyncio.run(loop.run_async(until_complete=True))
+    elif exit_mode == 'step_terminal':
+        asyncio.run(loop.run_async(until_complete=True))
+    else:
+        asyncio.run(loop.run_async(steps=2, after_step=lambda *args: False))
+    assert not controlled
+    assert len(loop.previous) == (exit_mode in ('step_terminal', 'owner_gate'))
+
+
+@pytest.mark.parametrize('profile', [True, False])
+def test_oversized_tick_uses_deadline_clipped_wait(controlled, monkeypatch, profile):
+    now = [100.0]
+    monkeypatch.setattr(loop_module, 'time', SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(scheduling, 'poll_delay', lambda loop: loop.tick_seconds)
+    async def sleep(delay):
+        controlled.append(delay)
+        now[0] += delay
+    monkeypatch.setattr(loop_module, '_async_interruptible_sleep', sleep)
+    loop = Controller()
+    loop.profile_latency = profile
+    loop.tick_seconds = 10_000_000_000
+    asyncio.run(loop.run_async(steps=2, duration_seconds=1))
+    assert len(loop.previous) == 1
+    assert controlled == [1]
+    if profile:
+        check_gap(final(loop), 1, 0, 1_000_000_000)
+
+
+def test_unprofiled_oversized_wait_is_not_rejected(controlled, monkeypatch):
+    loop = Controller()
+    loop.profile_latency = False
+    loop.tick_seconds = 10_000_000_000
+    monkeypatch.setattr(scheduling, 'poll_delay', lambda loop: loop.tick_seconds)
+    asyncio.run(loop.run_async(steps=1))
+    assert controlled == [10_000_000_000]
+    assert not hasattr(loop, '_timing_pending')
 
 
 def test_oversized_dynamic_delay_rejected_before_sleep(controlled):
