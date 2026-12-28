@@ -5,11 +5,18 @@ import math
 import re
 from collections import Counter
 
+from .. import mining_outposts
 from .scheduling import SERVICE_TICKS, TRAVEL_TICKS_PER_TILE, research_schedule
 
 MAX_EXTRA_TICKS = 900
 MAX_LEG_TILES = 8
 MAX_DEADLINE_ENTITIES = 64
+
+OUTPOST_SUPPORT = {
+    mining_outposts.role(resource, part): (prototype, part == 'drill')
+    for resource in mining_outposts.RESOURCES
+    for part, prototype in mining_outposts.PARTS.items()
+}
 
 
 def native_support(role, name):
@@ -21,12 +28,16 @@ def native_support(role, name):
              'utility:pumpjack': ('pumpjack', False),
              'utility:landing-pad': ('cargo-landing-pad', False),
              'bootstrap-output:iron-ore': ('wooden-chest', False)}
+    if role.startswith('outpost:'):
+        expected, fuel = OUTPOST_SUPPORT.get(role, (None, None))
+        return fuel if name == expected else None
     if role in fixed:
         expected, fuel = fixed[role]
         return fuel if name == expected else None
     if re.fullmatch(r'stock:[0-9]+', role):
         return False if name in {'wooden-chest', 'iron-chest', 'steel-chest'} else None
-    patterns = ((r'output-chest:[0-9]+', 'wooden-chest', False),
+    patterns = ((r'buffer:[^:\s]+:[^:\s]+', 'storage-tank', False),
+                (r'output-chest:[0-9]+', 'wooden-chest', False),
                 (r'output-arm:[0-9]+', 'burner-inserter', True),
                 (r'input:[0-9]+:inserter', 'burner-inserter', True),
                 (r'input:[0-9]+:drill', 'burner-mining-drill', True),
@@ -134,7 +145,8 @@ class ServiceBudget:
                 reserved = (role in {'utility:water', 'utility:engine', 'utility:lab', 'utility:boiler',
                                      'utility:pumpjack', 'utility:landing-pad'}
                             or role.startswith(('output-chest:', 'output-arm:', 'input:', 'coal:',
-                                                'solid:', 'stock:', 'bootstrap-output:')))
+                                                'solid:', 'stock:', 'bootstrap-output:',
+                                                'outpost:', 'buffer:')))
                 if support is None and reserved:
                     self.other_emergency = True
                     break

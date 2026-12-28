@@ -177,6 +177,7 @@ def test_ready_work_emergency_preserves_selected_extraction(role, row, diagnosti
     ('stock:124', 'iron-chest'),
     ('stock:125', 'steel-chest'),
     ('bootstrap-output:iron-ore', 'wooden-chest'),
+    ('buffer:advanced-oil-processing:heavy-oil', 'storage-tank'),
 ])
 def test_native_registered_support_roles_and_mismatched_prototypes(role, name):
     state, planner, first, optional, cell = fixture('lab')
@@ -208,4 +209,38 @@ def test_blank_outside_role_cannot_authorize_grouping(role):
     state, planner, first, optional, cell = fixture('lab')
     state.factory['entities'][role] = machine('stone-furnace', crafting=False)
     assert not ServiceBudget(planner, first.steps[0], cell).admit(optional)
+    assert service_visit(planner, first) == first
+
+
+@pytest.mark.parametrize('resource', ['iron-ore', 'copper-ore'])
+@pytest.mark.parametrize('kind', ['lab', 'output'])
+def test_outpost_grouping_requires_matching_parts_and_drill_fuel(resource, kind):
+    state, planner, first, optional, cell = fixture(kind)
+    chest = machine('wooden-chest')
+    drill = machine('burner-mining-drill', crafting=False, fuel={'coal': 2})
+    state.factory['entities'].update({
+        f'outpost:{resource}:chest': chest,
+        f'outpost:{resource}:drill': drill,
+    })
+    assert ServiceBudget(planner, first.steps[0], cell).admit(optional)
+    assert len(service_visit(planner, first).steps) > 1
+
+    for fuel in ({}, {'coal': 1}, {'coal': '2'}):
+        drill['fuel'] = fuel
+        assert service_visit(planner, first) == first
+    drill['fuel'] = {'coal': 2}
+    for part in (chest, drill):
+        original = part['name']
+        part.update(name='stone-furnace', crafting=False)
+        assert service_visit(planner, first) == first
+        part['name'] = original
+
+
+@pytest.mark.parametrize('role', [
+    'outpost:coal:drill', 'outpost:iron-ore:arm',
+    'buffer::water', 'buffer:recipe:', 'buffer:recipe:water:extra',
+])
+def test_invalid_native_role_cannot_fall_back_to_catalog(role):
+    state, planner, first, _, _ = fixture('lab')
+    state.factory['entities'][role] = machine('stone-furnace', crafting=False)
     assert service_visit(planner, first) == first
