@@ -31,6 +31,10 @@ query bounds and cache counts before publishing the result. Craft-job inventory
 must match this same snapshot exactly; a decorator cannot overwrite it with a
 conflicting count. Receipts and all existing capability fields are preserved and
 still pass through the controller's ownership/receipt/action validators.
+The FLE backend publishes discovery, drill, pending-journal and native identity
+state only as part of an accepted complete read: decorator or final verification
+failure restores their exact previous values, including absent first-use fields.
+Attempted-read profiling remains available after a rejection.
 
 An isolated base-only Factorio 2.0.77 diagnostic on 2026-09-28 exposed its
 empty-sequence encoding: a bootstrap with no placed drills or chests emits
