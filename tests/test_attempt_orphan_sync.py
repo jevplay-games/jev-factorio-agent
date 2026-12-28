@@ -56,9 +56,21 @@ def test_complete_orphan_retry_syncs_before_publication_and_reload(tmp_path, mon
     restored._blocked_recovery_archive_index.close()
     events = []
     real_dir_sync = archive._sync_directory
+    real_open = os.open
+    opened = {}
+    segment_modes = []
+
+    def tracked_open(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        opened[fd] = flags
+        if os.path.basename(path).startswith('segment-'):
+            segment_modes.append(flags & (os.O_WRONLY | os.O_RDWR))
+        return fd
 
     def fsync(fd):
         if stat.S_ISREG(os.fstat(fd).st_mode):
+            if opened[fd] & (os.O_WRONLY | os.O_RDWR) != os.O_RDWR:
+                raise OSError('file sync requires write access')
             assert restored.blocked_recovery_archive == prior
             assert restored.blocked_recovery['attempts'] == history
             events.append('file')
@@ -71,11 +83,14 @@ def test_complete_orphan_retry_syncs_before_publication_and_reload(tmp_path, mon
             events.append('directory')
         return real_dir_sync(path)
 
+    monkeypatch.setattr(archive.os, 'open', tracked_open)
     monkeypatch.setattr(archive.os, 'fsync', fsync)
     monkeypatch.setattr(archive, '_sync_directory', sync_dir)
     index = archive.archive_full_tail(checkpoint, restored)
     try:
         assert events == ['file', 'directory']
+        assert os.O_RDONLY in segment_modes
+        assert os.O_RDWR in segment_modes
         assert restored.blocked_recovery_archive['entry_count'] == 2048
         assert restored.blocked_recovery['attempts'] == []
         monkeypatch.setattr(archive.os, 'fsync', real_fsync)

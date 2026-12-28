@@ -96,7 +96,7 @@ def _ensure_directory(checkpoint: Path) -> Path:
 
 def _read_regular(path: Path, *, max_bytes: int = MAX_SEGMENT_BYTES,
                   sync_expected: bytes | None = None) -> tuple[bytes, tuple]:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = (os.O_RDWR if sync_expected is not None else os.O_RDONLY) | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path, flags)
     try:
         before = os.fstat(fd)
