@@ -1,5 +1,6 @@
 """Gameplay host telemetry rejects malformed proc fixtures without disrupting records."""
 import json
+import os
 
 import pytest
 
@@ -69,3 +70,17 @@ def test_missing_all_evidence_does_not_interrupt_observation(tmp_path):
     assert sample['memory'] is None
     assert all(value is None for value in sample['pressure'].values())
     json.dumps(sample, allow_nan=False)
+
+
+def test_missing_nonblocking_flag_makes_all_evidence_unavailable(proc, monkeypatch):
+    def unexpected_open(*args, **kwargs):
+        pytest.fail('unsupported nonblocking reads must not open files')
+
+    with monkeypatch.context() as patch:
+        patch.delattr(os, 'O_NONBLOCK', raising=False)
+        patch.setattr(os, 'open', unexpected_open)
+        sample = host_pressure(proc)
+    assert sample['available'] is False
+    assert sample['reason'] == 'host_counters_unavailable'
+    assert sample['memory'] is None
+    assert all(value is None for value in sample['pressure'].values())

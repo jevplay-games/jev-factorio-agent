@@ -28,9 +28,12 @@ MEM_COUNTERS = {'MemTotal', 'MemAvailable', 'SwapTotal', 'SwapFree'}
 
 def _text(path: Path) -> str | None:
     """Only bounded regular files; no symlink/file device/FIFO payloads."""
+    nonblock = getattr(os, 'O_NONBLOCK', None)
+    if nonblock is None:
+        return None
     descriptor = None
     try:
-        descriptor = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | os.O_NONBLOCK)
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | nonblock)
         if not stat.S_ISREG(os.fstat(descriptor).st_mode):
             return None
         with os.fdopen(descriptor, 'rb') as stream:
