@@ -178,7 +178,7 @@ def capture(*, gameplay: Path, initial_checkpoint: Path, final_checkpoint: Path,
     output.mkdir(mode=0o700)  # Never merge with or replace a previous capture.
     for name, value in content.items(): write_new(output / name, value)
     sums = ''.join(sha256(content[name]) + '  ' + name + '\n' for name in sorted(content))
-    write_new(output / 'SHA256SUMS', sums.encode())  # Completion marker written last.
+    write_new(output / 'SHA256SUMS', sums.encode())
     return manifest
 
 
@@ -186,7 +186,7 @@ def verify(directory: Path) -> dict:
     if directory.is_symlink(): raise ValueError('Capture directory cannot be a symlink')
     if {p.name for p in directory.iterdir()} != FILES | {'SHA256SUMS'}:
         raise ValueError('Unexpected or missing capture files')
-    checksum_bytes = stable_read(directory / 'SHA256SUMS')
+    checksum_bytes = stable_read(directory / 'SHA256SUMS', marker_cleanup=True)
     entries = {}
     for line in checksum_bytes.decode().splitlines():
         match = re.fullmatch(r'([0-9a-f]{64})  ([a-zA-Z0-9._-]+)', line)
@@ -212,7 +212,7 @@ def verify(directory: Path) -> dict:
         raise ValueError('Capture record count mismatch')
     result = {name[:-5]: load_json(value) for name, value in content.items() if name.endswith('.json')}
     validate_trial(result['trial'])
-    if stable_read(directory / 'SHA256SUMS') != checksum_bytes:
+    if stable_read(directory / 'SHA256SUMS', marker_cleanup=True) != checksum_bytes:
         raise ValueError('Capture checksum file changed during verification')
     result.update(rows=rows, bundle_sha256=sha256(checksum_bytes))
     return result

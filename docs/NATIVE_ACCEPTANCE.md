@@ -157,6 +157,8 @@ python -m jev_factorio.acceptance_capture \
 
 The output is a new mode-0700 directory with mode-0600 files. Existing output is
 never merged or overwritten. `SHA256SUMS` is written last as a completion marker.
+Publication requires Linux with mounted procfs and a filesystem supporting
+`O_TMPFILE` and hard links; unsupported filesystems fail rather than overwrite.
 The bundle contains the descriptor, preflight, complete validated initial/final
 checkpoint projections, gzip gameplay and a versioned manifest. It hashes the
 supplied initial save without copying it into the bundle. Save hashing is **not**

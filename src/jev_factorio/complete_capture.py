@@ -876,7 +876,7 @@ def capture(*, gameplay: Path, trial_path: Path, initial_checkpoint: Path,
 def verify(directory: Path) -> dict:
     if directory.is_symlink() or {p.name for p in directory.iterdir()} != FILES | {'SHA256SUMS'}:
         raise ValueError('Incomplete complete-capture directory')
-    sums = stable_read(directory / 'SHA256SUMS').decode().splitlines()
+    sums = stable_read(directory / 'SHA256SUMS', marker_cleanup=True).decode().splitlines()
     expected = {line[66:]: line[:64] for line in sums if len(line) >= 67 and line[64:66] == '  '}
     if len(sums) != len(FILES) or set(expected) != FILES:
         raise ValueError('Invalid checksum manifest')

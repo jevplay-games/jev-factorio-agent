@@ -153,7 +153,7 @@ def test_cross_checkpoint_history_and_paid_coal_ownership_cannot_regress():
         checked_checkpoint_progress(initial, {**final, 'last_tick': 99})
 
 
-def test_complete_capture_roundtrip_retains_coal_and_rejects_tamper(tmp_path):
+def test_complete_capture_roundtrip_retains_coal_and_rejects_tamper(tmp_path, monkeypatch):
     rows, trial, initial, final = evidence()
     trial['schema'] = TRIAL_SCHEMA_V2
     trial['coal_targets'] = [trial['solid_intents'][0]['target'], trial['solid_intents'][1]['target']]
@@ -219,11 +219,14 @@ def test_complete_capture_roundtrip_retains_coal_and_rejects_tamper(tmp_path):
                 initial_checkpoint=paths['initial'], final_checkpoint=paths['final'],
                 save=save, preflight_path=preflight, output=output)
     paths['final'].write_bytes(canonical(final))
+    from test_publish_complete_acceptance_files import observe_marker_publication
+    observed = observe_marker_publication(monkeypatch, verify)
     manifest = capture(gameplay=gameplay, trial_path=paths['trial'],
                        initial_checkpoint=paths['initial'], final_checkpoint=paths['final'],
                        save=save, preflight_path=preflight, output=output)
     assert manifest['native_acceptance'] == 'not_accepted'
     checked = verify(output)
+    assert observed == [checked]
     assert checked['rows'][0]['coal_kit_evidence']['funding']['receipt'] == 'paid-kit'
     embedded = output / 'final-checkpoint.json'
     embedded.write_bytes(canonical(broken_final))
