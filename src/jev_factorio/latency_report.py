@@ -21,7 +21,7 @@ from .observation import LABELS
 from .performance import (CHECKPOINT_STATUSES, CHECKPOINT_TIMINGS,
                           CHECKPOINT_IO_OPERATIONS, _validate_call_table)
 from .iteration_timing import validate_timing, CLOCKS
-from .telemetry import STAGES, validate_phase
+from .telemetry import MAX_PHASE_EVENTS, STAGES, validate_phase
 
 MAX_LINE = 8 * 1024 * 1024
 MAX_RECORDS = 100_000
@@ -213,9 +213,27 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                 phases = row.get('phases', [])
                 if not isinstance(phases, list) or len(phases) > 1024:
                     raise ValueError('Invalid phase count')
+                # Older controllers kept the last 64 individual events. Only
+                # an unmarked full window can have lost starts to that policy.
+                legacy_tail = 'phases_truncated' not in row and len(phases) == MAX_PHASE_EVENTS
+                if 'phases_truncated' in row:
+                    if type(row['phases_truncated']) is not bool or len(phases) > MAX_PHASE_EVENTS:
+                        raise ValueError('Invalid phase retention metadata')
+                    if row['phases_truncated']:
+                        counts['phase:truncated_records'] += 1
+                starts = defaultdict(int)
                 for phase in phases:
                     validate_phase(phase)
-                    if phase['status'] != 'started':
+                    key = (phase['stage'], phase['at_utc'])
+                    if phase['status'] == 'started':
+                        starts[key] += 1
+                    else:
+                        if not starts[key]:
+                            if legacy_tail:
+                                counts['phase:legacy_unmatched_completions'] += 1
+                                continue
+                            raise ValueError('Unmatched diagnostic phase completion')
+                        starts[key] -= 1
                         samples['phase_inclusive:' + phase['stage']].append(round(phase['seconds'] * 1e9))
                     if phase['stage'] == 'observe' and phase['status'] == 'started' and phase_start is None:
                         phase_start = timestamp(phase['at_utc'])

@@ -14,7 +14,7 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 
-from .acceptance_capture import RECORD_FIELDS, STATE_FIELDS, FACTORY_FIELDS, DENIED
+from .acceptance_capture import RECORD_FIELDS, STATE_FIELDS, FACTORY_FIELDS, DENIED, validate_phase_retention
 from .acceptance_io import MAX_JSON, MAX_LOG, canonical, hash_file, load_json, records, sha256, stable_read, write_new
 from .integration_evidence import (TRIAL_SCHEMA_V2, TRIAL_SCHEMA_V3,
                                    valid_input_validation_failure, validate_trial)
@@ -716,6 +716,7 @@ def project_record(row: dict, redactor: Redactor, omissions: Counter,
                    solid_intents: list[dict] | None = None) -> dict:
     if not isinstance(row, dict):
         raise ValueError('Invalid gameplay record')
+    validate_phase_retention(row)
     unknown = set(row) - TOP_FIELDS - {'state', 'after_state', 'decision'}
     if any(any(word in key.lower() for word in CRITICAL) for key in unknown):
         raise ValueError('Unknown treatment or ownership evidence field')
