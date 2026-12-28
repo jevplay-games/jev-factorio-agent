@@ -803,3 +803,127 @@ def test_new_partial_receipt_requires_pending_gather_reconciliation(bill_deferra
     assert not _partial_gather_reconciled(receipt, record, fresh, plan, 0, pending, {**attempt, 'id': 'other'})
     assert not _partial_gather_reconciled(receipt, record, [*fresh, {'kind': 'plan_committed'}],
                                           plan, 0, pending, attempt)
+
+
+@pytest.mark.parametrize('selected', [True, False])
+@pytest.mark.parametrize('resource', ['iron-ore', 'coal'])
+def test_ranked_remainder_requires_matching_progress(bill_deferral, selected, resource):
+    from test_bill_craft_defer import frontier
+    from jev_factorio.planning.factory import FactoryPlanner
+
+    record, craft = bill_deferral
+    state, data, (gather, _) = frontier()
+    identity = FactoryPlanner(data, state, gather.goal)._fair_resource_identity(resource, 4)
+    assert identity
+    step = replace(gather.steps[0], item=resource, threshold=4,
+                   parameters={'resource': resource, 'quantity': 4})
+    base = replace(gather, id='factory:factory_gather:' + identity, steps=(step,),
+                   materials={'fuel_service': resource == 'coal'})
+    record['state']['inventory'][resource] = 1
+    remainder = replace(base, id=base.id + ':remainder-quantity:3', steps=(
+        replace(step, parameters={'resource': resource, 'quantity': 3}),))
+    definition = remainder.to_dict() if selected else craft
+    d = record['planning_diagnostics']
+    ids = [remainder.id, craft['id']]
+    d.update(generated_plan_ids=ids, eligible_plan_ids=ids, ranked_plan_ids=ids,
+             deferred_plan_ids=[], defer_reason=None,
+             candidate_frontier=[dict(id=remainder.id, sha256=fingerprint(remainder.to_dict())),
+                                 *d['candidate_frontier']])
+    budgets = {base.id: 2}
+    record['history'] = []
+    assert not _ordinary_frontier_matches(record, definition, budgets, {}, {}, None)
+    record['history'] = [dict(kind='gather_partial_progress', session_id=state.session_id,
+        tick=state.tick, started_tick=0, attempt_id='partial', step_index=0,
+        observed_inventory=1, plan=base.to_dict())]
+    assert _ordinary_frontier_matches(record, definition, budgets, {}, {}, None)
+    record['history'][0]['plan']['id'] += '-other'
+    assert not _ordinary_frontier_matches(record, definition, budgets, {}, {}, None)
+
+
+@pytest.mark.parametrize('part', ['source', 'corridor'])
+def test_coal_kit_alternative_requires_construction_budget(bill_deferral, part):
+    from test_coal_kit_funding import Backend, TARGETS, coal, funding
+    from jev_factorio.planning import solid_funding
+    from jev_factorio.planning.coal_supply import source_project
+
+    record, craft = bill_deferral
+    state = Backend().state
+    record['state'] = state.for_jev()
+    kit = funding.project_key(TARGETS)
+    d = record['planning_diagnostics']
+    ids = [craft['id'], kit]
+    d.update(observed_tick=state.tick, generated_plan_ids=ids, eligible_plan_ids=ids,
+             deferred_plan_ids=[], defer_reason=None, ranked_plan_ids=ids.copy())
+    d['candidate_frontier'].append(dict(id=kit, sha256='a' * 64))
+    stub = dict(source={'role': coal.role('beta', 'chest')},
+                target=coal.sources(state)['beta']['target'], item='coal')
+    key = (source_project('alpha', 'chest') if part == 'source'
+           else solid_funding.project_key(stub) + ':send')
+    assert _ordinary_frontier_matches(record, craft, {key: 1}, {}, {}, None)
+    assert not _ordinary_frontier_matches(record, craft, {key: 2}, {}, {}, None)
+    d['candidate_frontier'].pop()
+    d['ranked_plan_ids'].pop()
+    assert not _ordinary_frontier_matches(record, craft, {key: 2}, {}, {}, None)
+
+
+@pytest.mark.parametrize('part', ['receive', 'send', f'belt:{MAX_BELTS}'])
+def test_solid_rejection_covers_construction_count(ordinary_frontier, part):
+    initial, record, final = deepcopy(ordinary_frontier)
+    project = 'solid-project:' + 'a' * 64
+    kit = project + ':kit'
+    d = record['planning_diagnostics']
+    d['generated_plan_ids'][-1] = kit
+    rejection = d['failure_budget_rejections'][0]
+    rejection.update(plan_id=kit, failures=2)
+    for counts in (initial['failures'], record['failure_budgets'], final['failures']):
+        counts[kit] = 2
+        counts[project + ':' + part] = 3
+    assert 'solid_funding_ordinary_frontier_unproven' in funding_history_issues(initial, [record], final)
+    rejection['failures'] = 3
+    assert not funding_history_issues(initial, [record], final)
+
+
+@pytest.mark.parametrize('position', [None, [0], [True, 0], {'x': 0}])
+def test_deferral_requires_known_travel_origin(bill_deferral, position):
+    record, craft = bill_deferral
+    record['state']['player_position'] = position
+    assert not _ordinary_frontier_matches(record, craft, {}, {}, {}, None)
+
+
+@pytest.mark.parametrize('early', [True, False])
+def test_capital_completion_at_compilation(tmp_path, early):
+    from test_capital_investments import scenario, offer, capital
+
+    initial, record, final, base, _ = _capture_deferral(tmp_path, 'commit')
+    spec = offer(*scenario()).materials[capital.MARKER]['spec']
+    machine = record['state']['factory']['entities'][spec['role']]
+    initial['capital_investment'] = dict(spec=spec, stage='verify', started_tick=0,
+        deadline_tick=7200, unit_number=machine['unit_number'], products_baseline=1)
+    machine['products_finished'] = 2 if early else 1
+    record['after_state']['factory']['entities'][spec['role']]['products_finished'] = 2
+    event = dict(kind='capital_completed', key=spec['key'], tick=record['state']['tick'],
+                 unit_number=machine['unit_number'], recipe=spec['recipe'], products_finished=2,
+                 output=machine['output'][spec['item']])
+    events = final['history']
+    index = next(i for i, e in enumerate(events) if e['kind'] == 'plan_committed')
+    events.insert(index if early else index + 1, event)
+    final['history'] = events[-64:]
+    record['history'] = final['history'][-8:]
+    d = record['planning_diagnostics']
+    if early:
+        for field in ('generated_plan_ids', 'eligible_plan_ids', 'deferred_plan_ids'):
+            d[field][0] = base
+    else:
+        # With capital still locked at selection the gather cannot be deferred.
+        assert 'solid_funding_ordinary_frontier_unproven' in funding_history_issues(initial, [record], final)
+        d.update(deferred_plan_ids=[], defer_reason=None)
+        d['ranked_plan_ids'].append(d['eligible_plan_ids'][0])
+        d['candidate_frontier'].append(dict(id=d['eligible_plan_ids'][0], sha256='a' * 64))
+    assert not funding_history_issues(initial, [record], final)
+    if early:
+        machine['products_finished'] = 1
+        issue = 'solid_funding_capital_completion_unproven'
+        assert issue in funding_history_issues(initial, [record], final)
+        machine['products_finished'] = 2
+        event['unit_number'] += 1
+        assert issue in funding_history_issues(initial, [record], final)
