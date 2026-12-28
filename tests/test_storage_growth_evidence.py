@@ -642,3 +642,52 @@ def test_deeper_supplied_path_can_pass_through_link_under_other_target(tmp_path)
     after = snapshot(roots)
     after["at"] = before["at"] + 1
     assert all(row["comparable"] for row in growth(before, after)["roots"].values())
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX symlink semantics")
+@pytest.mark.parametrize("side", [0, 1])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("path,target", [
+    ("/current/..", "/archive"),
+    ("/current/../logs", "/archive/logs"),
+    ("/current/data/../../..", "/archive"),
+    ("/current/../srv/data", "/archive/data"),
+])
+def test_inferred_parent_steps_rejected(samples, side, reverse, path, target):
+    _, before, after = samples
+    rows = (before, after)[side]["roots"]
+    data, other = ("other", "controller") if reverse else ("controller", "other")
+    rows[data].update(path="/current/data", resolved_path="/srv/data")
+    rows[other].update(path=path, resolved_path=target)
+    with pytest.raises(ValueError):
+        growth(before, after)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX symlink semantics")
+@pytest.mark.parametrize("path,target", [
+    ("/current/../logs", "/logs"),
+    ("/current/link/..", "/archive"),
+])
+def test_inferred_parent_preserves_disjoint_roots(samples, path, target):
+    _, before, after = samples
+    for sample in (before, after):
+        sample["roots"]["controller"].update(path="/current/data", resolved_path="/srv/data")
+        sample["roots"]["other"].update(path=path, resolved_path=target)
+    assert all(row["comparable"] for row in growth(before, after)["roots"].values())
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX symlink semantics")
+@pytest.mark.parametrize("reverse", [False, True])
+def test_inferred_parent_through_nested_aliases(samples, reverse):
+    _, before, after = samples
+    for sample in (before, after):
+        rows = sample["roots"]
+        rows["controller"].update(path="/srv/link/../logs", resolved_path="/archive/logs")
+        rows["other"].update(path="/current/link/data", resolved_path="/archive/nested/data")
+        rows["cache"] = dict(rows["other"], path="/current/cache", resolved_path="/srv/cache")
+        if reverse:
+            sample["roots"] = dict(reversed(rows.items()))
+    assert growth(before, after)["roots"]["controller"]["comparable"]
+    after["roots"]["controller"]["resolved_path"] = "/wrong/logs"
+    with pytest.raises(ValueError, match="resolved"):
+        growth(before, after)

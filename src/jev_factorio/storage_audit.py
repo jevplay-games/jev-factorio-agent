@@ -126,6 +126,32 @@ def _reduce_known_parents(path: Path, directories: set[Path]) -> Path:
     return Path(*parts)
 
 
+def _validate_destinations(paths: list[Path], targets: list[Path], canonical: set[Path]) -> None:
+    """Propagate scan-time destinations without consulting the current filesystem."""
+    known = {path: path for path in canonical}
+    facts = list(zip(paths, targets))
+    # A non-link leaf fixes its parent's destination, even through a link.
+    facts.extend((path.parent, target.parent) for path, target in zip(paths, targets)
+                 if path.name not in ("", ".."))
+
+    # A shorter alias can expose a new spelling of a longer one. Revisit
+    # paths until all such prefixes are known, independent of row order.
+    while True:
+        previous_size = len(known)
+        for path, target in facts:
+            prefix = Path(path.anchor)
+            for part in path.parts[1:]:
+                prefix = known.get(prefix, prefix)
+                if part == ".." and prefix in canonical:
+                    prefix = prefix.parent
+                else:
+                    prefix = prefix / part
+            if known.setdefault(prefix, target) != target:
+                raise ValueError("Conflicting resolved inventory root paths")
+        if len(known) == previous_size:
+            return
+
+
 def _validate_sample(sample: dict) -> None:
     """Reject malformed evidence before comparing any roots."""
     if not isinstance(sample, dict) or type(sample.get("schema")) is not int or sample["schema"] != 1:
@@ -201,7 +227,6 @@ def _validate_sample(sample: dict) -> None:
     if len(set(reduced)) != len(reduced) or any(
             _overlaps_named_root(path, set(reduced) - {path}) for path in reduced):
         raise ValueError("Overlapping inventory root paths")
-    parent_targets: dict[Path, Path] = {}
     for path, own_target in zip(reduced, resolved):
         other_targets = targets - {own_target}
         if (path in resolved_parents or path in other_targets
@@ -210,12 +235,8 @@ def _validate_sample(sample: dict) -> None:
         # With a canonical parent, the final non-symlink root must resolve to itself.
         if os.name == "posix" and path.parent in canonical and path != own_target:
             raise ValueError("Invalid resolved inventory root path")
-        # An ordinary non-symlink leaf identifies where its parent resolved,
-        # even when siblings reach that parent through an intermediate link.
-        if os.name == "posix" and path.name not in ("", ".."):
-            parent = parent_targets.setdefault(path.parent, own_target.parent)
-            if parent != own_target.parent:
-                raise ValueError("Conflicting resolved inventory root parents")
+    if os.name == "posix" and resolved:
+        _validate_destinations(reduced, resolved, canonical)
     limit_reached = False
     for name in sorted(roots):
         row = roots[name]
