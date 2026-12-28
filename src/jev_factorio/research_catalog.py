@@ -328,7 +328,8 @@ class Tree:
                 tiers.append({"pack": pack, "title": pack_title(pack),
                               "done": sum(1 for t in members if t in researched), "total": len(members)})
         available = sorted(t for t in self.path if t not in researched
-                           and all(p in researched for p in self.techs[t]["prerequisites"] if p in self.techs))
+                           and all(p in self.catalog["technologies"] and p in researched
+                                   for p in self.techs[t]["prerequisites"]))
         milestones = []
         for row in self.milestones:
             row = {k: v for k, v in row.items() if k != "depth"}
@@ -338,7 +339,8 @@ class Tree:
             milestones.append(row)
         now = None
         if current is None and allow_trigger:
-            triggers = [name for name in available if self.techs[name]["trigger"] is not None]
+            triggers = [name for name in available
+                        if self.techs[name]["trigger"] and self.techs[name]["trigger"].get("type")]
             if triggers:
                 current = min(triggers, key=lambda name: (self._depth[name], name))
                 progress = None  # Eligibility does not establish trigger progress.
