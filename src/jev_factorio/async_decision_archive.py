@@ -386,7 +386,7 @@ class AsyncDecisionArchive:
         paths = []
         with os.scandir(self.directory) as entries:
             for entry in entries:
-                if entry.name.endswith(".json"):
+                if os.path.normcase(entry.name).endswith(".json"):
                     paths.append(self.directory / entry.name)
                     if len(paths) > MAX_ARCHIVE_RECORDS:
                         raise AsyncDecisionArchiveError("Async decision archive exceeds its record bound")

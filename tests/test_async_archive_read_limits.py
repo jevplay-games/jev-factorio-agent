@@ -1,5 +1,6 @@
 """Bounds and nonblocking reads for retained async archive evidence."""
 import os
+import ntpath
 from pathlib import Path
 import subprocess
 import sys
@@ -11,6 +12,28 @@ from jev_factorio.async_decision_archive import (
     AsyncDecisionArchive, AsyncDecisionArchiveBusy, AsyncDecisionArchiveError,
 )
 from test_async_controller_checkpoint import _record
+
+
+def test_records_rejects_mixed_case_extension_with_windows_matching(tmp_path, monkeypatch):
+    archive = AsyncDecisionArchive(tmp_path / "archive")
+    (archive.directory / f'{"a" * 64}.JSON').write_text("evidence")
+    monkeypatch.setattr(archive_module.os.path, "normcase", ntpath.normcase)
+    with pytest.raises(AsyncDecisionArchiveError, match="unsafe record name"):
+        archive.records()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires a Windows filesystem")
+def test_records_rejects_case_only_extension_rename_on_windows(tmp_path):
+    archive = AsyncDecisionArchive(tmp_path / "archive")
+    record = _record()
+    archive.store(record)
+    path = archive.directory / f'{record["archive_id"]}.json'
+    temporary = archive.directory / "rename.tmp"
+    path.rename(temporary)
+    temporary.rename(path.with_suffix(".JSON"))
+    assert path.exists()
+    with pytest.raises(AsyncDecisionArchiveError, match="unsafe record name"):
+        archive.records()
 
 
 def test_records_stops_enumerating_after_limit(tmp_path, monkeypatch):
