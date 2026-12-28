@@ -27,6 +27,9 @@ healthy window. Duplicate ticks do not manufacture samples. Duplicate entity
 aliases across all recipe and capacity roles invalidate the affected window,
 including aliases beyond the 64 sampled roles. Fresh revalidation also rejects
 same-tick aliases; recovery requires a new productive window.
+Ticks must be nonnegative integers, excluding booleans; an invalid or missing
+tick discards continuity and attached evidence. Fresh valid observations must
+then build a full new window.
 
 The initial measurement policy supports only enabled deterministic solid recipes
 with one output of exactly one unit. It avoids assuming how a multi-product or

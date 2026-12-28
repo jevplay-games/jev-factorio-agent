@@ -169,7 +169,8 @@ def observe_atomic(native: Any, snapshot: GameSnapshot) -> GameSnapshot:
     if snapshot.session_id and snapshot.session_id != session:
         raise ValueError('Atomic snapshot session changed')
     tick = _integer(result.get('tick'), 'tick')
-    if tick < max(snapshot.tick, getattr(native, '_coherent_tick', 0)):
+    if (tick < getattr(native, '_coherent_tick', 0)
+            or (snapshot.tick is not None and tick < snapshot.tick)):
         raise ValueError('Atomic observation tick regressed')
     position = _position(result.get('position'))
     inventory = _inventory(result.get('inventory'))

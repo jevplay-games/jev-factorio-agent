@@ -37,6 +37,7 @@ from .blocked_persistence import DEFAULT_IDLE_OBSERVATIONS, IDLE_DELAY_SECONDS, 
 from .judgments import DEFAULT_MAX_REQUEST_BYTES, Decision, select_plan
 from .loop import AgentLoop
 from .memory import CampaignMemory, retain_latest_craft
+from .planning.capacity_evidence import CapacityHistory, observation_tick, valid_tick
 from .planning.goals import GOALS, completed, goal_order
 from .skills import Plan, compile_plans
 from .state import GameSnapshot
@@ -589,7 +590,6 @@ class HierarchicalLoop(AgentLoop):
         self._provider_health_circuit = (
             self._provider_health_circuits[0] if self._provider_health_circuits else None)
         from .performance import PerformanceCounters
-        from .planning.capacity_evidence import CapacityHistory
         self._performance = PerformanceCounters()
         self._capacity_history = CapacityHistory()
         from .planning.fuel_history import FuelHistory
@@ -3182,7 +3182,14 @@ class HierarchicalLoop(AgentLoop):
         self._reevaluate_blocked_once = False
 
     def _observe_snapshot(self) -> GameSnapshot:
-        snapshot = self._trace.observe(self.backend, self._trace.observation_phase)
+        try:
+            snapshot = self._trace.observe(self.backend, self._trace.observation_phase)
+        except BaseException:
+            self._capacity_history.reset()
+            raise
+        if not valid_tick(observation_tick(snapshot)):
+            self._capacity_history.observe(snapshot, self.catalog)
+            raise ValueError("Invalid observation tick")
         if 'solid_routes' in snapshot.factory and not getattr(self, '_solid_routes_enabled', False):
             raise ValueError('Existing solid-route runtime requires its explicit controller capability')
         if 'successors' in snapshot.factory and not getattr(self, '_successors_enabled', False):
@@ -3193,8 +3200,6 @@ class HierarchicalLoop(AgentLoop):
             raise ValueError("Hierarchical control requires identified backend/session telemetry")
         if self.policy != "deterministic" and getattr(self.jev, "is_mock", False) and snapshot.world_kind != "mock":
             raise ValueError("A mock model cannot control or benchmark a live backend")
-        if type(snapshot.tick) is not int or snapshot.tick < 0:
-            raise ValueError("Invalid observation tick")
         # Validate serialized facts rather than allowing NaN into conditions.
         json.dumps(snapshot.for_jev(), allow_nan=False)
         if self.memory is None:

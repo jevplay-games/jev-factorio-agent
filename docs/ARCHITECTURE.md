@@ -71,6 +71,8 @@ a cent per call.
 1. **Observe**: backend returns a `GameSnapshot` (position, inventory,
    nearby resources, placed entities, power, alerts). Raw entity dumps are
    filtered here - Jev's context is 32k tokens, so the snapshot is compact.
+   Backends must supply a nonnegative integer tick for hierarchical decisions.
+   An omitted tick stays unknown (`None`). An explicit zero is valid.
 2. **Describe**: `questions.py` builds typed questions. Crucially, hard
    game rules filter the candidate-action list *before* Jev sees it -
    Jev always picks a winner even when no option fits, so impossible

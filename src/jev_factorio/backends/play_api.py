@@ -28,7 +28,7 @@ class PlayApiBackend:
     def observe(self) -> GameSnapshot:
         raw = json.loads((self.out_dir / "agent-gamestate.json").read_text())
         # TODO: map the mod's JSON schema onto GameSnapshot fields.
-        return GameSnapshot(tick=raw.get("tick", 0))
+        return GameSnapshot(tick=raw.get("tick"))
 
     def act(self, action: str) -> str:
         cmd = self._to_agent_command(action)
