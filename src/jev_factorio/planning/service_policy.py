@@ -72,7 +72,7 @@ class ServiceBudget:
         self.unknown_deadline = False
         try:
             self.science = research_schedule(self.snapshot, planner.catalog)
-        except (ValueError, KeyError, TypeError, ArithmeticError):
+        except (ValueError, KeyError, TypeError, AttributeError, ArithmeticError):
             self.science = []
             self.unknown_deadline = True
         if self.snapshot.factory.get('research') and not self.science:
@@ -86,15 +86,29 @@ class ServiceBudget:
         self.other_emergency = len(self.entities) > MAX_DEADLINE_ENTITIES
         # Do not sort or scan an unbounded role set just to reject extra service.
         if not self.other_emergency:
-            for role, machine in sorted(self.entities.items()):
-                burner = planner.catalog.machines.get(machine.get('name'), {}).get('burner')
-                if role not in cell and (role == 'utility:boiler' or burner and machine.get('crafting')):
+            for role, machine in self.entities.items():
+                if not isinstance(role, str):
+                    self.other_emergency = True
+                    break
+                if role in cell:
+                    continue
+                if not isinstance(machine, dict) or not isinstance(machine.get('name'), str):
+                    self.other_emergency = True
+                    break
+                name = machine['name']
+                prototype = planner.catalog.machines.get(name)
+                if role != 'utility:boiler' and not isinstance(prototype, dict):
+                    self.other_emergency = True
+                    break
+                burner = prototype.get('burner') if isinstance(prototype, dict) else False
+                if role == 'utility:boiler' or burner and machine.get('crafting'):
                     # Native empty fuel inventories omit coal; absence is zero,
                     # while malformed measurements cannot establish safe slack.
                     fuel_inventory = machine.get('fuel', {})
                     fuel = fuel_inventory.get('coal', 0) if isinstance(fuel_inventory, dict) else None
                     if not finite_number(fuel) or fuel < 2:
                         self.other_emergency = True
+                        break
 
     def admit(self, step) -> bool:
         target = position(self.entities.get(step.parameters['role'], {}).get('position'))

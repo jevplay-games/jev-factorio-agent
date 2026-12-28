@@ -22,6 +22,8 @@ research-refill deadline; missing active-research timing also prevents extension
 An observed low-fuel emergency in another active burner/boiler prevents extensions.
 A bounded emergency scan handles at most 64 entity roles; a larger factory falls
 back to the original action rather than assuming uninspected roles are healthy.
+Uninspectable outside-cell roles, entity records, or machine prototypes likewise
+withhold optional transfers; the selected transfer and its receipt are preserved.
 
 All optional deliveries are limited to the intersection of actual carried stock
 and the reservation-aware supply ledger. Nothing picked up during the visit, or
