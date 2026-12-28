@@ -767,3 +767,153 @@ def test_identity_bound_insert_rejects_replaced_entity_before_payment(fair_runti
         local receipt=storage.fair.insert("burner-mining-drill",{x=0,y=0},"coal",3,19)
         assert(receipt.quantity==3 and quantities.coal==5)
     ''')
+
+
+def _bound_wood_runtime(fair_runtime, monkeypatch):
+    """Run the emitted RCON Lua against the installed production fair asset."""
+    import json
+    import sys
+    import types
+    from dataclasses import dataclass
+
+    from jev_factorio.backends.fair_actions import FairActions
+
+    @dataclass
+    class Position:
+        x: float
+        y: float
+
+    fle = types.ModuleType("fle")
+    env = types.ModuleType("fle.env")
+    env.Position = Position
+    monkeypatch.setitem(sys.modules, "fle", fle)
+    monkeypatch.setitem(sys.modules, "fle.env", env)
+    runtime = fair_runtime
+    def decode(value):
+        result = json.loads(value)
+        return runtime.table_from(result, recursive=True) if isinstance(result, (dict, list)) else result
+
+    runtime.globals().json_decode = decode
+    runtime.globals().json_encode = lambda value: json.dumps(value, default=lambda table: dict(table.items()))
+    runtime.execute('''
+        helpers = {json_to_table = json_decode, table_to_json = json_encode}
+        rcon = {print = function(value) response = value end}
+        resource.name = "tree-01"; resource.type = "tree"; resource.surface = surface
+        resource.unit_number = nil
+        surface.find_non_colliding_position = function(_, position) return position end
+    ''')
+    fair = object.__new__(FairActions)
+    commands, walks, mines = [], [], []
+
+    def command(script):
+        commands.append(script)
+        runtime.execute(script)
+        return runtime.globals().response
+
+    def move(position):
+        walks.append(position)
+        runtime.execute("reachable = true")
+
+    def wait():
+        mines.append(True)
+        runtime.execute("quantities.wood = (quantities.wood or 0) + 1; handlers[1]{}")
+        return {"gained": 1}
+
+    monkeypatch.setattr(fair, "command", command)
+    monkeypatch.setattr(fair, "move_to", move)
+    monkeypatch.setattr(fair, "wait", wait)
+    return fair, Position, commands, walks, mines
+
+
+@pytest.mark.parametrize("control", ["neighbor", "obscured", "missing", "invalid", "surface", "name"])
+def test_bound_wood_rejects_before_walk_or_mine(fair_runtime, monkeypatch, control):
+    fair, Position, commands, walks, mines = _bound_wood_runtime(fair_runtime, monkeypatch)
+    changes = {
+        "neighbor": "resource.position.x = 2.5",
+        "obscured": "player.update_selected_entity = function() player.selected = {} end",
+        "missing": "surface.find_entities_filtered = function() return {} end",
+        "invalid": "resource.valid = false",
+        "surface": "surface.index = 2",
+        "name": 'resource.name = "tree-02"',
+    }
+    fair_runtime.execute(changes[control])
+    with pytest.raises(pytest.importorskip("lupa.lua54").LuaError):
+        fair.harvest_bound_wood("tree-01", 1, Position(2, 0), 1)
+    assert not walks and not mines
+    assert fair_runtime.eval("storage.fair.job == nil")
+    assert fair_runtime.eval("not player.walking_state.walking and not player.mining_state.mining")
+    assert fair_runtime.eval("quantities.wood or 0") == 0
+    assert len(commands) == 1
+
+
+@pytest.mark.parametrize("reachable", [True, False])
+def test_bound_wood_mines_retained_tree(fair_runtime, monkeypatch, reachable):
+    fair, Position, commands, walks, mines = _bound_wood_runtime(fair_runtime, monkeypatch)
+    fair_runtime.globals().reachable = reachable
+    assert fair.harvest_bound_wood("tree-01", 1, Position(2, 0), 1) == 1
+    assert len(walks) == (0 if reachable else 1)
+    assert mines == [True]
+    assert len(commands) == 2
+    assert fair_runtime.eval("storage.fair.job.entity == resource")
+
+
+def test_bound_wood_rejects_same_site_replacement_during_walk(fair_runtime, monkeypatch):
+    fair, Position, commands, walks, mines = _bound_wood_runtime(fair_runtime, monkeypatch)
+    fair_runtime.execute("reachable = false")
+
+    def replace(position):
+        walks.append(position)
+        fair_runtime.execute('''
+            resource.valid = false
+            resource = {valid=true,minable=true,name="tree-01",type="tree",surface=surface,
+                        position={x=2,y=0}}
+            reachable = true
+        ''')
+
+    monkeypatch.setattr(fair, "move_to", replace)
+    with pytest.raises(pytest.importorskip("lupa.lua54").LuaError):
+        fair.harvest_bound_wood("tree-01", 1, Position(2, 0), 1)
+    assert len(walks) == 1 and not mines
+    assert fair_runtime.eval("not player.mining_state.mining and (quantities.wood or 0) == 0")
+
+
+@pytest.mark.parametrize("name,surface,quantity", [("", 1, 1), ("tree-01", 0, 1),
+                                                       ("tree-01", True, 1), ("tree-01", 1, 2)])
+def test_bound_wood_invalid_input_has_no_native_command(fair_runtime, monkeypatch, name, surface, quantity):
+    fair, Position, commands, walks, mines = _bound_wood_runtime(fair_runtime, monkeypatch)
+    with pytest.raises(ValueError):
+        fair.harvest_bound_wood(name, surface, Position(2, 0), quantity)
+    assert not commands and not walks and not mines
+
+
+@pytest.mark.parametrize("change", [
+    'player.character = {valid=true,unit_number=10}',
+    'reachable = false',
+    'player.update_selected_entity = function() player.selected = {} end',
+    '''resource = {valid=true,minable=true,name="tree-01",type="tree",surface=surface,
+                   position={x=2,y=0}}''',
+])
+def test_bound_wood_rechecks_actor_reach_selection_and_identity_after_walk(fair_runtime, monkeypatch, change):
+    fair, Position, commands, walks, mines = _bound_wood_runtime(fair_runtime, monkeypatch)
+    fair_runtime.execute("reachable = false")
+
+    def move(position):
+        walks.append(position)
+        fair_runtime.execute("reachable = true")
+        fair_runtime.execute(change)
+
+    monkeypatch.setattr(fair, "move_to", move)
+    with pytest.raises(pytest.importorskip("lupa.lua54").LuaError):
+        fair.harvest_bound_wood("tree-01", 1, Position(2, 0), 1)
+    assert len(walks) == 1 and not mines
+    assert fair_runtime.eval("not player.mining_state.mining and (quantities.wood or 0) == 0")
+
+
+def test_bound_wood_accepts_equivalent_replacement_before_token(fair_runtime, monkeypatch):
+    fair, Position, commands, walks, mines = _bound_wood_runtime(fair_runtime, monkeypatch)
+    fair_runtime.execute('''
+        resource = {valid=true,minable=true,name="tree-01",type="tree",surface=surface,
+                    position={x=2,y=0}}
+    ''')
+    assert fair.harvest_bound_wood("tree-01", 1, Position(2, 0), 1) == 1
+    assert not walks and mines == [True]
