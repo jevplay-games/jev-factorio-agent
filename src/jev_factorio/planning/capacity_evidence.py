@@ -11,6 +11,8 @@ import weakref
 from collections import Counter, deque
 from copy import deepcopy
 
+from ..state import GameSnapshot
+
 MAX_PRODUCERS = 64
 MAX_SAMPLES = 32
 SAMPLE_TICKS = 120
@@ -22,8 +24,15 @@ def finite(value) -> bool:
     return type(value) in {int, float} and math.isfinite(value)
 
 
-def _valid_tick(value) -> bool:
+def valid_tick(value) -> bool:
     return type(value) is int and value >= 0
+
+
+def observation_tick(snapshot: GameSnapshot) -> object:
+    # A deleted GameSnapshot field otherwise falls back to the class default of zero.
+    if isinstance(snapshot, GameSnapshot) and 'tick' not in vars(snapshot):
+        return None
+    return getattr(snapshot, 'tick', None)
 
 
 def _sample(snapshot, catalog, role: str, machine: dict) -> dict | None:
@@ -99,8 +108,8 @@ class CapacityHistory:
         if self.proof is not None:
             self.proof.current = False
         self.proof = _ProofValidity()
-        tick = getattr(snapshot, 'tick', None)
-        if not _valid_tick(tick):
+        tick = observation_tick(snapshot)
+        if not valid_tick(tick):
             self.rows.clear()
             self.latest.clear()
             self.session, self.last_tick = None, -1
@@ -189,8 +198,8 @@ class CapacityHistory:
 def capacity_evidence(snapshot, catalog, role: str) -> dict | None:
     """Recheck freshness and live identity before accepting an optional investment."""
     data = getattr(snapshot, '_capacity_evidence', None)
-    tick = getattr(snapshot, 'tick', None)
-    if (not _valid_tick(tick) or not isinstance(data, dict) or not _valid_tick(data.get('tick'))
+    tick = observation_tick(snapshot)
+    if (not valid_tick(tick) or not isinstance(data, dict) or not valid_tick(data.get('tick'))
             or data.get('schema') != 1 or data.get('session_id') != snapshot.session_id
             or data.get('tick') != tick):
         return None

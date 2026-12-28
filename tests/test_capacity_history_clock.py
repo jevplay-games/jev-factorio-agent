@@ -1,5 +1,4 @@
 """Invalid observation clocks cannot authorize capacity investments."""
-from types import SimpleNamespace
 
 import pytest
 
@@ -75,10 +74,38 @@ def test_fractional_sequence_never_builds_a_window():
         assert capacity_evidence(state, data, ROLE) is None
 
 
+@pytest.mark.parametrize('missing', [True, False])
+def test_only_explicit_zero_starts_a_window(missing):
+    data, state = fixture()
+    history = CapacityHistory()
+    state.tick = 0
+    if missing:
+        del state.tick
+    history.observe(state, data)
+    for i in (1, 2):
+        state.tick = i * 600
+        state.factory['entities'][ROLE]['products_finished'] = 100 + i
+        history.observe(state, data)
+    evidence = capacity_evidence(state, data, ROLE)
+    if missing:
+        assert evidence is None
+    else:
+        assert evidence['first_tick'] == 0
+
+
+def test_missing_tick_cannot_match_evidence_at_zero():
+    data, state = fixture()
+    warm(data, state)
+    state.tick = state._capacity_evidence['tick'] = 0
+    assert capacity_evidence(state, data, ROLE) is not None
+    del state.tick
+    assert capacity_evidence(state, data, ROLE) is None
+
+
 def test_missing_tick_interrupts_history():
     data, state = fixture()
     history = warm(data, state)
-    state = SimpleNamespace(**{k: v for k, v in vars(state).items() if k != 'tick'})
+    del state.tick
     history.observe(state, data)
     assert not history.rows and not history.latest
     assert capacity_evidence(state, data, ROLE) is None
@@ -103,7 +130,10 @@ def test_invalid_tick_invalidates_proof_on_prior_snapshot_copy(tick):
     assert capacity_evidence(saved, data, ROLE) is None
 
 
-@pytest.mark.parametrize('tick', INVALID_TICKS)
+MISSING = object()
+
+
+@pytest.mark.parametrize('tick', [*INVALID_TICKS, pytest.param(MISSING, id='missing')])
 def test_controller_rejects_invalid_tick_and_requires_fresh_window(tmp_path, tick):
     from copy import deepcopy
     from jev_factorio.controller import HierarchicalLoop
@@ -119,13 +149,21 @@ def test_controller_rejects_invalid_tick_and_requires_fresh_window(tmp_path, tic
 
     loop = HierarchicalLoop(Backend(), policy='deterministic', factory_scheduling='ready-work',
                             checkpoint=str(tmp_path / 'state.json'))
+    if tick is MISSING:
+        del state.tick
+        with pytest.raises(ValueError, match='Invalid observation tick'):
+            loop._observe()
+        assert not loop._capacity_history.rows
     for i in range(3):
         state.tick = 10 + i * 600
         state.factory['entities'][ROLE]['products_finished'] = 100 + i
         current = loop._observe()
     assert candidate(data, current).steps[0].action == 'factory_place'
 
-    state.tick = tick
+    if tick is MISSING:
+        del state.tick
+    else:
+        state.tick = tick
     with pytest.raises(ValueError, match='Invalid observation tick'):
         loop._observe()
     assert not loop._capacity_history.rows and not loop._capacity_history.latest
