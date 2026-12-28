@@ -120,7 +120,7 @@ def test_partial_coverage_lookahead_only_collects_paid_nearby_next_science():
                                      {'x': float('nan'), 'y': 0}, {'x': True, 'y': 0}, {}])
 def test_unknown_or_distant_next_science_is_not_safe_lookahead(position):
     state, data = lookahead()
-    state.factory['entities']['recipe:green'] = machine(recipe='green', output={'green': 5}, position=position)
+    state.factory['entities']['recipe:green'] = machine(recipe='green', unit_number=21, output={'green': 5}, position=position)
     assert future_research_demands(state, data) == []
 
 
@@ -274,7 +274,7 @@ def test_collection_only_gate_cannot_add_service_or_speculative_frontier(monkeyp
     from jev_factorio.planning.factory import FactoryPlanner
     state, data = lookahead()
     state.inventory = {'iron-plate': 100, 'coal': 50}
-    state.factory['entities']['recipe:green'] = machine(recipe='green', output={'green': 5})
+    state.factory['entities']['recipe:green'] = machine(recipe='green', unit_number=21, output={'green': 5})
     planner = ReadyWorkPlanner(data, state, 'rocket_launch')
     wait = planner._wait('research_progress', 'study', .1, timeout=3600, identity='waiting')
     monkeypatch.setattr(FactoryPlanner, 'plan', lambda self: wait)
