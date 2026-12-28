@@ -37,6 +37,45 @@ EFFECTS = {
 }
 
 
+def canonical_resource_site(site: object, resource: str) -> dict | None:
+    """Return the bounded native site identity or refuse malformed evidence."""
+    if not isinstance(site, dict) or set(site) != {"name", "surface_index", "position"}:
+        return None
+    name, surface, position = site["name"], site["surface_index"], site["position"]
+    if (not isinstance(name, str) or not name.strip() or len(name) > 128
+            or (resource != "wood" and name != resource)
+            or type(surface) is not int or not 1 <= surface <= 2**32 - 1
+            or not isinstance(position, dict) or set(position) != {"x", "y"}):
+        return None
+    coordinates = []
+    for axis in ("x", "y"):
+        value = position[axis]
+        if type(value) not in {int, float}:
+            return None
+        try:
+            value = float(value)
+        except (OverflowError, ValueError):
+            return None
+        if not math.isfinite(value):
+            return None
+        coordinates.append(value if value else 0.0)
+    return {"name": name, "surface_index": surface,
+            "position": dict(zip(("x", "y"), coordinates))}
+
+
+def matches_planned_gather(parameters: dict, factory: dict | None) -> bool:
+    """Check planner fields and tree identity before any execution receipt is added."""
+    if parameters.get("resource") != "wood":
+        return set(parameters) == COMMAND_FIELDS["factory_gather"]
+    if (set(parameters) != {"resource", "quantity", "site"}
+            or type(parameters["quantity"]) is not int or parameters["quantity"] != 1):
+        return False
+    targets = factory.get("fair_resource_targets") if isinstance(factory, dict) else None
+    observed = targets.get("wood") if isinstance(targets, dict) else None
+    site = canonical_resource_site(parameters["site"], "wood")
+    return site is not None and site == canonical_resource_site(observed, "wood")
+
+
 def validate_command(action: str, parameters: dict) -> None:
     if action == coal_supply.COMMAND:
         coal_supply.validate(parameters)
@@ -66,9 +105,15 @@ def validate_command(action: str, parameters: dict) -> None:
                 or not parameters['receipt'].isascii()
                 or not all(33 <= ord(char) <= 126 for char in parameters['receipt'])):
             raise ValueError('Journaled gather requires a bounded coal receipt')
+    elif action == 'factory_gather' and fields == {'resource', 'quantity', 'site'}:
+        if (parameters['resource'] != 'wood' or parameters['quantity'] != 1
+                or canonical_resource_site(parameters['site'], 'wood') is None):
+            raise ValueError('Bound gather requires one wood and a valid native site')
     elif fields != COMMAND_FIELDS[action]:
         raise ValueError("Factory command fields do not match its contract")
     for key, value in parameters.items():
+        if key == "site":
+            continue
         if key == "radius":
             if type(value) is not int or not 1 <= value <= 32:
                 raise ValueError("Exploration radius must be in [1, 32]")
@@ -239,6 +284,8 @@ def allowed(action: str, parameters: dict, snapshot: GameSnapshot) -> bool:
         if not isinstance(headroom, dict):
             return False
         resource = parameters["resource"]
+        if resource == "wood" and not matches_planned_gather(parameters, factory):
+            return False
         if resource in headroom:
             count = headroom[resource]
             if type(count) is not int or not parameters["quantity"] <= count <= 2**32 - 1:

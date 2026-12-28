@@ -455,7 +455,17 @@ class NativeFactory:
             return f"Generated normal map terrain to radius {parameters['radius']} chunks"
         if action == "factory_gather":
             resource = parameters["resource"]
+            if resource == "wood" and "site" not in parameters:
+                raise ValueError("Legacy wood gather requires replanning")
             position = self.backend._resources[resource]
+            if resource == "wood":
+                site = parameters.get("site")
+                expected = site["position"]
+                if position.x != expected["x"] or position.y != expected["y"]:
+                    raise ValueError("Cached wood coordinate conflicts with authorized site")
+                harvested = self.backend._fair.harvest_bound_wood(
+                    site["name"], site["surface_index"], position, parameters["quantity"])
+                return f"Harvested {harvested} wood"
             receipt = parameters.get("receipt")
             if receipt is not None:
                 attachment = getattr(self.backend, '_native_attachment', None)

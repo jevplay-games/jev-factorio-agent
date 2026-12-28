@@ -94,6 +94,24 @@ a cent per call.
    inventory changed). Failures go into `alerts`, which the next Jev call
    sees as state.
 
+### Native wood gathering
+
+A wood plan records the discovered tree name, surface and exact position in its
+step as well as its existing failure identity. Fresh discovery must still match
+that site before dispatch. Fresh wood headroom is checked only when available;
+without a wood capacity reading, admission cannot establish inventory space.
+Native admission checks the same tree site and selection before walking, then
+retains the selected entity
+through mining; a same-site replacement is eligible before selection, but not
+after the native token is issued. One dispatch mines at most one tree, including
+trees without a unit number. Discovery remains limited to generated terrain.
+
+Older checkpoint steps without a site can still be loaded and pending attempts
+remain subject to normal reconciliation. An unbound step cannot initiate a new
+wood dispatch and must be replanned. Coal, ore and stone retain their existing
+gather contracts and coal journal lifecycle; their site binding remains separate
+work. This contract does not replace session, actor, reach or native checks.
+
 ### Native item transfers
 
 For ordinary factory roles, `NativeFactory` approaches the entity and calls the
