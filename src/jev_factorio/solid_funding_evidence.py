@@ -529,6 +529,9 @@ def _ordinary_frontier_matches(record: dict, definition: dict, budgets: dict,
                    for value in research_ids)
             or len(set(research_ids)) != len(research_ids)):
         return False
+    if research_ids and set(research_ids) != {
+            value for value in generated if 'factory:factory_gather:' in value}:
+        return False
 
     # A changed receipt has no recorded effective tick. Every connection
     # under that prefix must still agree on whether the floor applied.
@@ -657,9 +660,9 @@ def _ordinary_frontier_matches(record: dict, definition: dict, budgets: dict,
     if last not in discarded:
         if fuel_failure_budget.acquisition_failures(selected, budgets) >= 2:
             return False
-        if (coal_funding.MARKER in (selected.materials or {}) and len(selected.steps) == 1
-                and coal_funding.failure_count(selected, budgets) >= 2):
-            return False
+    if (coal_funding.MARKER in (selected.materials or {}) and len(selected.steps) == 1
+            and coal_funding.failure_count(selected, budgets) >= 2):
+        return False
     remaining = Counter(value for i, value in enumerate(eligible) if i not in discarded)
     if 'defer_reason' not in diagnostics:
         return False

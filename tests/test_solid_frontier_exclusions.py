@@ -1020,6 +1020,17 @@ def test_background_partial_gather_keeps_base_id(tmp_path, monkeypatch, mode):
         else:
             assert 'solid_funding_ordinary_frontier_unproven' in funding_history_issues(initial, rows, final)
         diagnostics['independent_research_gather_ids'] = ids
+        # A different independent gather cannot be relabelled as a remainder,
+        # even if a matching partial receipt would otherwise validate it.
+        wrong_other = 'factory:factory_gather:iron-ore:target:40:site:other:remainder-quantity:39'
+        for field in ('generated_plan_ids', 'eligible_plan_ids', 'ranked_plan_ids'):
+            diagnostics[field].append(wrong_other)
+        diagnostics['candidate_frontier'].append(dict(id=wrong_other, sha256='a' * 64))
+        with monkeypatch.context() as patch:
+            patch.setattr('jev_factorio.solid_funding_evidence._gather_identity_matches', lambda *a, **k: True)
+            assert 'solid_funding_ordinary_frontier_unproven' in funding_history_issues(initial, rows, final)
+        for field in ('generated_plan_ids', 'eligible_plan_ids', 'ranked_plan_ids', 'candidate_frontier'):
+            diagnostics[field].pop()
         record['state']['factory']['research'] = ''
         assert 'solid_funding_ordinary_frontier_unproven' in funding_history_issues(initial, rows, final)
         record['state']['factory']['research'] = 'study'
@@ -1141,13 +1152,13 @@ def test_selected_coal_kit_counts_ordinary_failures(tmp_path, mode, kit_failures
     loop.memory.failures = final['failures']
     assert loop._plan_failure_count(plan) == 2
     assert funding_history_issues(initial, [record], final) == ['solid_funding_ordinary_frontier_unproven']
-    # If a later copy supplied the budget and was discarded, the surviving
-    # selected definition cannot prove that copy's ordinary step.
+    # Dispatch independently checks the selected definition even if a later
+    # duplicate supplied the frontier budget and was discarded.
     diagnostics = record['planning_diagnostics']
     diagnostics['generated_plan_ids'].append(plan.id)
     diagnostics['eligible_plan_ids'].append(plan.id)
     diagnostics['duplicate_plan_ids'].append(plan.id)
-    assert not funding_history_issues(initial, [record], final)
+    assert funding_history_issues(initial, [record], final) == ['solid_funding_ordinary_frontier_unproven']
 
 
 def test_coal_kit_commit_and_continuation(tmp_path):
