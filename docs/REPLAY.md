@@ -94,10 +94,15 @@ The implementation builds its report in memory. Defaults are 8 MiB per JSONL
 record, 128 MiB per input, and 100,000 records. Larger captures require deliberate
 bounds via `--max-line-bytes`, `--max-input-bytes`, and `--max-events`. Exceeding a
 bound fails visibly; no suffix is silently discarded. Increase limits only when
-sufficient memory is available. For legacy records, the input byte limit also caps
-the sum of canonical reconstructed record sizes. The wait codec additionally limits
-individual records to 16 MiB and one million JSON values. Manifests are limited to the smaller of the
+sufficient memory is available. Manifests are limited to the smaller of the
 line limit and 1 MiB. Integers are limited to 128 literal characters.
+
+In legacy replay, the wait codec limits each reconstructed compact wait to
+16 MiB and one million JSON values. Full legacy records can exceed both limits
+if they fit within the configured line and input limits. In addition to limiting
+raw input bytes, `--max-input-bytes` caps the combined canonical JSON size of
+full records and reconstructed waits. If the codec rejects a full record as an
+anchor, replay keeps the record and clears the previous anchor.
 
 Python callers can use:
 
