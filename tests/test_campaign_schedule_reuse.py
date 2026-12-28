@@ -176,3 +176,21 @@ def test_conflicting_aliases_preserve_history_and_report_unavailable_supply():
     assert record['campaign_progress']['starved_science'] == ['red']
     assert record['campaign_progress']['supply_unavailable_reason'] is None
     assert record['research_supply']['schedule'][0]['item'] == 'red'
+
+
+@pytest.mark.parametrize('available, alias_available', [(100, 0), (0, 100)])
+def test_conflicting_lab_inputs_block_coverage_in_either_role(available, alias_available):
+    from jev_factorio.planning.demand import SupplyAliasConflict
+
+    state, catalog = scenario(available=available)
+    entities = state.factory['entities']
+    entities['alias:lab'] = dict(entities['utility:lab'], input={'red': alias_available})
+    loop = make_loop(state, catalog)
+    observed = loop._observe_snapshot()
+    record = loop._record(observed, 'observe', 'ok')
+
+    assert record['research_supply']['lookahead'] == {
+        'eligible': False, 'reason': SupplyAliasConflict.reason, 'supplies': None}
+    assert record['research_supply']['schedule'] is None
+    assert record['campaign_progress']['starved_science'] is None
+    assert record['campaign_progress']['supply_unavailable_reason'] == SupplyAliasConflict.reason

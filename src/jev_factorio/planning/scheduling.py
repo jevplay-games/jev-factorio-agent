@@ -27,7 +27,10 @@ def replenishment_ticks(snapshot, catalog, item: str, amount: int) -> int | None
     """
     if amount <= 0:
         return 0
-    ledger = SupplyLedger.capture(snapshot, catalog)
+    return _refill_ticks(snapshot, catalog, item, amount, SupplyLedger.capture(snapshot, catalog))
+
+
+def _refill_ticks(snapshot, catalog, item: str, amount: int, ledger: SupplyLedger) -> int | None:
     stock = dict(ledger.carried)
     for material, count in ledger.collectible.items():
         stock[material] = stock.get(material, 0) + count
@@ -82,6 +85,8 @@ def research_schedule(snapshot, catalog, *, early: bool = False) -> list[dict]:
     if (not tech or not lab or name in (snapshot.researched or []) or tech.get('trigger')
             or type(progress) not in {int, float} or not math.isfinite(progress) or not 0 <= progress <= 1):
         return []
+    # Even a fully stocked lab needs consistent supply evidence for lookahead.
+    ledger = SupplyLedger.capture(snapshot, catalog)
     energy = positive(tech.get('energy_ticks'))
     speed = positive(lab.get('research_speed'), 1)
     rows = []
@@ -93,7 +98,7 @@ def research_schedule(snapshot, catalog, *, early: bool = False) -> list[dict]:
         remaining = max(0, math.ceil(tech['count'] * (1 - progress) * each))
         amount = max(0, math.ceil(min(20, remaining) - available))
         coverage = available / each * energy / speed if energy else None
-        lead = replenishment_ticks(snapshot, catalog, item, amount) if amount else 0
+        lead = _refill_ticks(snapshot, catalog, item, amount, ledger) if amount else 0
         measured = measured_lead(snapshot, item)
         target = min(20, remaining)
         if getattr(snapshot, '_lead_time_supply', False):
