@@ -76,7 +76,8 @@ def _same_regular_entry(path: Path, descriptor_stat: os.stat_result) -> bool:
             and (entry.st_dev, entry.st_ino) == (descriptor_stat.st_dev, descriptor_stat.st_ino))
 
 
-def stable_read(path: Path, maximum: int = MAX_JSON, *, private: bool = False) -> bytes:
+def stable_read(path: Path, maximum: int = MAX_JSON, *, private: bool = False,
+                marker_cleanup: bool = False) -> bytes:
     """Reject symlink/nonregular endpoints and reads changed during collection."""
     descriptor = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
     with os.fdopen(descriptor, 'rb') as stream:
@@ -88,6 +89,30 @@ def stable_read(path: Path, maximum: int = MAX_JSON, *, private: bool = False) -
         raw = stream.read(maximum + 1)
         after = os.fstat(stream.fileno())
         same_entry = _same_regular_entry(path, after)
+        # A published marker can lose its staging link during this read. Only
+        # allow that transition after an identical, stable read of the same inode.
+        unchanged = ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns',
+                     'st_mode', 'st_uid', 'st_gid')
+        if (marker_cleanup and same_entry and before.st_nlink == 2 and after.st_nlink == 1
+                and before.st_ctime_ns != after.st_ctime_ns
+                and all(getattr(before, k) == getattr(after, k) for k in unchanged)
+                and len(raw) == before.st_size and len(raw) <= maximum):
+            # Bypass the buffered reader so the retry actually reads the inode.
+            os.lseek(stream.fileno(), 0, os.SEEK_SET)
+            chunks = []
+            remaining = maximum + 1
+            while remaining:
+                chunk = os.read(stream.fileno(), min(remaining, 1024 * 1024))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            retry = b''.join(chunks)
+            final = os.fstat(stream.fileno())
+            stable_keys = unchanged + ('st_ctime_ns', 'st_nlink')
+            if (retry == raw and _same_regular_entry(path, final)
+                    and all(getattr(after, k) == getattr(final, k) for k in stable_keys)):
+                return raw
     keys = ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns')
     if (not same_entry or len(raw) > maximum or len(raw) != before.st_size
             or any(getattr(before, k) != getattr(after, k) for k in keys)):

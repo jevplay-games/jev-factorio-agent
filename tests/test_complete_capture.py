@@ -216,15 +216,8 @@ def test_complete_capture_roundtrip_retains_coal_and_rejects_tamper(tmp_path, mo
                 initial_checkpoint=paths['initial'], final_checkpoint=paths['final'],
                 save=save, preflight_path=preflight, output=output)
     paths['final'].write_bytes(canonical(final))
-    from jev_factorio import acceptance_io
-    link = acceptance_io.os.link
-    observed = []
-    def verify_on_link(source, destination, *args, **kwargs):
-        result = link(source, destination, *args, **kwargs)
-        if destination.name == 'SHA256SUMS':
-            observed.append(verify(destination.parent))
-        return result
-    monkeypatch.setattr(acceptance_io.os, 'link', verify_on_link)
+    from test_publish_complete_acceptance_files import overlap_marker_cleanup
+    observed = overlap_marker_cleanup(monkeypatch, verify)
     manifest = capture(gameplay=gameplay, trial_path=paths['trial'],
                        initial_checkpoint=paths['initial'], final_checkpoint=paths['final'],
                        save=save, preflight_path=preflight, output=output)

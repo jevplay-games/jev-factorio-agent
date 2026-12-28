@@ -2,6 +2,7 @@
 import hashlib
 import os
 import stat
+import time
 
 import pytest
 
@@ -147,3 +148,72 @@ def test_marker_is_verifiable_at_publication_even_if_cleanup_fails(tmp_path, mon
         acceptance_capture.capture(**args, environ={})
     assert len(observed) == 1
     assert acceptance_capture.verify(args['output']) == observed[0]
+
+
+def overlap_marker_cleanup(monkeypatch, verifier):
+    """Run a verifier while the publisher removes the marker's staging link."""
+    link, unlink, fstat = os.link, os.unlink, os.fstat
+    observed = []
+    removed = []
+
+    def verify_on_link(source, destination, *args, **kwargs):
+        result = link(source, destination, *args, **kwargs)
+        if destination.name == 'SHA256SUMS':
+            marker = os.stat(destination)
+            calls = 0
+            def cleanup_during_read(fd):
+                nonlocal calls
+                current = fstat(fd)
+                if (current.st_dev, current.st_ino) == (marker.st_dev, marker.st_ino):
+                    calls += 1
+                    if calls == 2:
+                        time.sleep(0.01)  # Ensure the filesystem records a distinct ctime.
+                        unlink(source)
+                        removed.append(source)
+                        return fstat(fd)
+                return current
+            with monkeypatch.context() as patch:
+                patch.setattr(acceptance_io.os, 'fstat', cleanup_during_read)
+                observed.append(verifier(destination.parent))
+            assert calls >= 2 and removed
+        return result
+
+    def cleanup_once(path, *args, **kwargs):
+        if path in removed:
+            return
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(acceptance_io.os, 'link', verify_on_link)
+    monkeypatch.setattr(acceptance_io.os, 'unlink', cleanup_once)
+    return observed
+
+
+def test_acceptance_verifier_overlaps_marker_cleanup(tmp_path, monkeypatch):
+    args, _ = source_files(tmp_path / 'inputs', span=1800)
+    observed = overlap_marker_cleanup(monkeypatch, acceptance_capture.verify)
+    acceptance_capture.capture(**args, environ={})
+    assert observed == [acceptance_capture.verify(args['output'])]
+
+
+def test_marker_cleanup_retry_rejects_changed_content(tmp_path, monkeypatch):
+    marker = tmp_path / 'SHA256SUMS'
+    staging = tmp_path / 'staging'
+    marker.write_bytes(b'original')
+    os.link(marker, staging)
+    initial = marker.stat()
+    fstat = os.fstat
+    calls = 0
+
+    def change_during_read(fd):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            time.sleep(0.01)
+            marker.write_bytes(b'modified')
+            os.utime(marker, ns=(initial.st_atime_ns, initial.st_mtime_ns))
+            os.unlink(staging)
+        return fstat(fd)
+
+    monkeypatch.setattr(acceptance_io.os, 'fstat', change_during_read)
+    with pytest.raises(ValueError, match='Input changed'):
+        acceptance_io.stable_read(marker, marker_cleanup=True)
