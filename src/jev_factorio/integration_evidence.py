@@ -358,7 +358,7 @@ def _final_output_ownership_issues(final: dict, session: str, last_tick: int,
     factory = snapshot_data.get('factory', {}) if isinstance(snapshot_data, dict) else {}
     try:
         snapshot = SimpleNamespace(session_id=session, tick=last_tick, factory=factory)
-        observed = output_buffers.sources(snapshot)
+        observed = output_buffers.source_envelope_rows(snapshot)
         typed_final = load_checkpoint_data(final, session, 'rocket_launch')
         retained = output_buffers.expected_commitments(typed_final)
     except (ValueError, KeyError, TypeError, AttributeError):
@@ -370,6 +370,13 @@ def _final_output_ownership_issues(final: dict, session: str, last_tick: int,
             issues.add('final_output_evidence_log_mismatch')
     except (TypeError, ValueError):
         issues.add('final_output_evidence_log_mismatch')
+
+    # A bad pickup identity can also contradict the checkpoint's paid owner.
+    # Keep comparing the captured rows even when they cannot authorize pickup.
+    try:
+        output_buffers.validate_source_rows(observed)
+    except ValueError:
+        issues.add('invalid_final_composed_observation')
 
     supported_sources = output_buffers.SOURCES | output_buffers.SUCCESSOR_SOURCES
     for source, row in observed.items():

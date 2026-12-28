@@ -180,14 +180,24 @@ def validate(parameters: dict) -> None:
         raise ValueError("Invalid furnace-buffer command")
 
 
-def sources(snapshot) -> dict:
+def source_envelope_rows(snapshot) -> dict:
+    """Check envelope freshness only, so evidence can diagnose invalid rows."""
     data = snapshot.factory.get("output_buffers", {})
     if (not isinstance(data, dict) or type(data.get("protocol")) is not int
             or data["protocol"] != 1 or data.get("session_id") != snapshot.session_id
             or type(data.get("tick")) is not int or data["tick"] != snapshot.tick
             or not isinstance(data.get("sources"), dict) or len(data["sources"]) > (5 if "successors" in snapshot.factory else 3)):
         raise ValueError("Missing or stale furnace-buffer telemetry")
-    rows = data["sources"]
+    return data["sources"]
+
+
+def sources(snapshot) -> dict:
+    rows = source_envelope_rows(snapshot)
+    validate_source_rows(rows)
+    return rows
+
+
+def validate_source_rows(rows: dict) -> None:
     for source, row in rows.items():
         if not isinstance(row, dict) or not isinstance(row.get("parts"), dict):
             raise ValueError("Invalid furnace-buffer row")
@@ -204,7 +214,6 @@ def sources(snapshot) -> dict:
                 or not chest["role"]
                 or row.get("chest_role") != chest["role"]):
             raise ValueError("Inconsistent paid furnace-buffer identity")
-    return rows
 
 
 def current(row: dict, snapshot) -> bool:
