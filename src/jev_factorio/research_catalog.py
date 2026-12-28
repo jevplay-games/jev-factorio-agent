@@ -309,14 +309,15 @@ class Tree:
         for name in keys:
             rows.setdefault(name, {"key": name, "kind": "research", "title": self._label(name),
                                    "depth": self._depth[name]})
-        for pack in self.packs:
-            if self.catalog["science_packs"].get(pack, {}).get("from_start"):
+        for pack, info in self.catalog["science_packs"].items():
+            if info["from_start"]:
                 rows.setdefault(pack, {"key": pack, "kind": "research", "title": pack_title(pack),
                                        "start": True, "depth": -1})
         return sorted(rows.values(), key=lambda r: (r["depth"], r["key"]))
 
     def _label(self, name: str) -> str:
-        packs = [pack for pack, tech in self.unlocker.items() if tech == name]
+        packs = [pack for pack, tech in self.unlocker.items() if tech == name
+                 and not self.catalog["science_packs"].get(pack, {}).get("from_start")]
         locations = self.techs[name]["locations"] if name in self.techs else []
         return pack_title(packs[0]) if packs else title(locations[0]) if locations else title(name)
 

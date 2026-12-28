@@ -43,6 +43,10 @@ def test_explicit_false_and_multiple_starting_packs_and_unlocker():
         },
     }
     pending = milestones(raw, seen={"unlock-blue": 42})
+    assert [(m["key"], m["title"]) for m in pending] == [
+        ("a-red", "A red"), ("b-green", "B green"),
+        ("unlock-blue", "C blue"), ("rocket-silo", "Rocket silo"),
+    ]
     assert [(m["key"], m["state"], m["tick"]) for m in pending] == [
         ("a-red", "done", None), ("b-green", "done", None),
         ("unlock-blue", "pending", None), ("rocket-silo", "pending", None),
@@ -51,6 +55,42 @@ def test_explicit_false_and_multiple_starting_packs_and_unlocker():
     assert [(m["key"], m["state"], m["tick"]) for m in completed] == [
         ("a-red", "done", None), ("b-green", "done", None),
         ("unlock-blue", "done", 42), ("rocket-silo", "done", 99),
+    ]
+
+
+@pytest.mark.parametrize("locations, expected", [([], "Unlock starting"), (["mars"], "Mars")])
+def test_unlocking_only_starting_packs_uses_location_or_technology_label(locations, expected):
+    raw = {
+        "schema": rc.SCHEMA, "version": "1.1.110", "mods": {},
+        "technologies": {
+            "unlock-starting": {"ingredients": [{"name": "starting"}], "locations": locations,
+                                "essential": True},
+            "rocket-silo": {"prerequisites": ["unlock-starting"]},
+        },
+        "science_packs": {"starting": {"from_start": True, "unlocked_by": ["unlock-starting"]}},
+    }
+    rows = milestones(raw)
+    assert next(row["title"] for row in rows if row["key"] == "unlock-starting") == expected
+
+
+def test_starting_packs_outside_visible_enabled_technologies_are_milestones():
+    raw = {
+        "schema": rc.SCHEMA, "version": "1.1.110", "mods": {},
+        "technologies": {
+            "rocket-silo": {},
+            "hidden": {"hidden": True, "ingredients": [{"name": "hidden-pack"}]},
+            "disabled": {"enabled": False, "ingredients": [{"name": "disabled-pack"}]},
+        },
+        "science_packs": {
+            "hidden-pack": {"from_start": True}, "disabled-pack": {"from_start": True},
+            "unused-pack": {"from_start": True}, "not-starting": {"from_start": False},
+            "rocket-silo": {"from_start": True},
+        },
+    }
+    rows = milestones(raw, seen={"rocket-silo": 7})
+    assert [(m["key"], m["state"], m["tick"]) for m in rows] == [
+        ("disabled-pack", "done", None), ("hidden-pack", "done", None),
+        ("unused-pack", "done", None), ("rocket-silo", "pending", None),
     ]
 
 
