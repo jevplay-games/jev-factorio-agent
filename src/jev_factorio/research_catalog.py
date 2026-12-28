@@ -367,7 +367,10 @@ def read(path: Path) -> dict:
         state = raw.get("state")
         if catalog["state"] is not None and isinstance(state, dict):
             current = state.get("current")
-            if current is not None and (not isinstance(current, str) or current not in catalog["technologies"]):
+            researched = _names(state.get("researched", []))
+            if (any(name not in catalog["technologies"] for name in researched)
+                    or (current is not None and
+                        (not isinstance(current, str) or current not in catalog["technologies"]))):
                 catalog["state"] = None
         return catalog
 
