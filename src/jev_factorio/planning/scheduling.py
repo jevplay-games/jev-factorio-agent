@@ -343,8 +343,16 @@ def scheduled_research_wait(planner, plan):
     speed = positive(snapshot.factory.get('entities', {}).get('utility:lab', {}).get('research_speed'), 1)
     threshold = min(1, max(step.threshold, progress + interval * speed / (count * energy)))
     actual_interval = math.ceil((threshold - progress) * count * energy / speed)
+    # Observation is independent of the native progress predicate: a larger
+    # required progress threshold must not postpone a refill or heartbeat.
+    outstanding = [row for row in rows if row['amount']]
+    deadlines = [max(0, row['deadline_tick'] - snapshot.tick) for row in outstanding
+                 if row['deadline_tick'] is not None]
+    if any(row['due'] for row in outstanding):
+        deadlines.append(0)
+    wake_interval = min([interval, actual_interval, *deadlines])
     schedule = {'kind': 'research', 'technology': step.item, 'checked_tick': snapshot.tick,
-                'next_check_tick': snapshot.tick + actual_interval,
+                'next_check_tick': snapshot.tick + wake_interval,
                 'reason': 'native_progress_watch_with_refill_deadline', 'supplies': rows}
     return replace(plan, id=plan.id + ':scheduled', steps=(replace(step, threshold=threshold),),
                    materials={**(plan.materials or {}), 'scheduling': schedule})
@@ -364,4 +372,6 @@ def poll_delay(loop) -> float:
     if schedule.get('kind') != 'research' or type(next_tick) is not int:
         return base
     remaining = max(0, next_tick - memory.last_tick)
-    return max(base, min(15.0, remaining / 240))
+    if not remaining:
+        return base
+    return min(15.0, remaining / 240)

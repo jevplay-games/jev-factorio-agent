@@ -94,6 +94,14 @@ class VerifiedRun:
     sources: tuple[Path, Path]
 
 
+def _read_sidecar(path: Path, limit: int) -> bytes:
+    with path.open("rb") as stream:
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise EvidenceError(f"{path.name} exceeds the evidence size limit")
+    return data
+
+
 def read_run(path: Path, *, manifest_path: Path | None = None) -> VerifiedRun:
     """Validate the entire captured stream before returning any usable evidence.
 
@@ -103,7 +111,7 @@ def read_run(path: Path, *, manifest_path: Path | None = None) -> VerifiedRun:
     path = Path(path)
     events_path = path / "events.jsonl" if path.is_dir() else path
     manifest_path = Path(manifest_path) if manifest_path else events_path.parent / "manifest.json"
-    raw_manifest = manifest_path.read_bytes()
+    raw_manifest = _read_sidecar(manifest_path, MAX_LINE_BYTES)
     manifest = load_json(raw_manifest)
     if manifest.get("schema") == "jev-factorio.manifest.v1":
         return _read_core_run(events_path, manifest_path, raw_manifest, manifest)
@@ -203,7 +211,7 @@ def read_run(path: Path, *, manifest_path: Path | None = None) -> VerifiedRun:
     if not events:
         raise EvidenceError("Empty research event stream")
     # Detect ordinary concurrent edits/appends; this is not a malicious-writer lock.
-    if manifest_path.read_bytes() != raw_manifest:
+    if _read_sidecar(manifest_path, MAX_LINE_BYTES) != raw_manifest:
         raise EvidenceError("Manifest changed during evaluation")
     with events_path.open("rb") as stream:
         second_hash = hashlib.sha256()
@@ -228,13 +236,17 @@ def read_run(path: Path, *, manifest_path: Path | None = None) -> VerifiedRun:
 
 def _read_core_run(events_path: Path, manifest_path: Path, raw_manifest: bytes,
                    manifest: dict) -> VerifiedRun:
-    from .research_log import verify_run
+    from .research_log import MAX_RECORD_BYTES, verify_run
+
+    if len(raw_manifest) > MAX_RECORD_BYTES:
+        raise EvidenceError("manifest.json exceeds the core record size limit")
+    sidecar_limit = min(MAX_LINE_BYTES, MAX_RECORD_BYTES)
 
     if (events_path.name != "events.jsonl" or manifest_path.name != "manifest.json"
             or events_path.parent.resolve() != manifest_path.parent.resolve()):
         raise EvidenceError("Core evidence requires its original run-directory layout")
     seal_path = events_path.parent / "integrity.json"
-    raw_seal = seal_path.read_bytes() if seal_path.exists() else None
+    raw_seal = _read_sidecar(seal_path, sidecar_limit) if seal_path.exists() else None
     events = []
     source_hash = hashlib.sha256()
     with tempfile.TemporaryDirectory(prefix="jev-evaluation-") as temporary:
@@ -257,9 +269,9 @@ def _read_core_run(events_path: Path, manifest_path: Path, raw_manifest: bytes,
     with events_path.open("rb") as stream:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             second_hash.update(block)
-    if (manifest_path.read_bytes() != raw_manifest
+    if (_read_sidecar(manifest_path, sidecar_limit) != raw_manifest
             or second_hash.digest() != source_hash.digest()
-            or (seal_path.read_bytes() if seal_path.exists() else None) != raw_seal):
+            or (_read_sidecar(seal_path, sidecar_limit) if seal_path.exists() else None) != raw_seal):
         raise EvidenceError("Core evidence changed during evaluation; use a captured copy")
     if not events:
         raise EvidenceError("Empty core event stream")

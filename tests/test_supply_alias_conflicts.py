@@ -92,3 +92,13 @@ def test_capital_frontier_preserves_alias_blocker_during_research():
     loop.memory = CampaignMemory(state.session_id, loop.target, active_goal=loop.target)
     plans, reason = loop._work_candidates(state)
     assert not plans and 'alias' in reason
+
+
+@pytest.mark.parametrize('field', ['input', 'output'])
+@pytest.mark.parametrize('amount', [2**53 + 1, 10**1000])
+def test_alias_evidence_rejects_unrepresentable_quantities(field, amount):
+    state, data, entity = observations()
+    entity[field] = {'iron-ore': amount}
+    state.factory['entities'] = {'a': entity, 'z': deepcopy(entity)}
+    with pytest.raises(ValueError, match='Unrepresentable material quantity'):
+        SupplyLedger.capture(state, data)
