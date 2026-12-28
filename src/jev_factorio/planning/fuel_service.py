@@ -275,7 +275,8 @@ def service_plan(planner, primary: str, source: str | None, path, acquire):
                 reserve, reserve_basis = 0, 'science_or_power_deadline_defers_optional_reserve'
     target = min(MAX_COAL_TARGET, deficit + reserve)
     if capacity is not None:
-        target = min(target, capacity)
+        # Insertable capacity is additional space, not total usable stock.
+        target = min(target, spendable + capacity)
     reserve = max(0, target - deficit)
     if lead is not None:
         lead += (target - deficit) * RAW_TICKS_PER_ITEM
@@ -290,7 +291,7 @@ def service_plan(planner, primary: str, source: str | None, path, acquire):
         count = min(selected['deficit'], spendable)
         plan = planner._transfer(selected['role'], 'coal', count)
     else:
-        acquire_count = target if capacity is None else min(target, capacity)
+        acquire_count = target
         if acquire_count <= 0:
             raise ValueError('No observed inventory capacity for fuel acquisition')
         # _need compares against observed inventory. Include held coal in the
