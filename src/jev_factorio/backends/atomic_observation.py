@@ -276,7 +276,8 @@ def observe_atomic(native: Any, snapshot: GameSnapshot) -> GameSnapshot:
     if type(placed) is dict and not placed:
         placed = []
     if (not isinstance(placed, list) or len(placed) > 128
-            or any(name not in {'burner-mining-drill', 'wooden-chest'} for name in placed)):
+            or any(not isinstance(name, str)
+                   or name not in {'burner-mining-drill', 'wooden-chest'} for name in placed)):
         raise ValueError('Invalid atomic bootstrap entities')
     collected = _integer(bootstrap.get('iron_ore_collected'), 'bootstrap stock')
     drill_data = bootstrap.get('drill')
@@ -300,8 +301,12 @@ def observe_atomic(native: Any, snapshot: GameSnapshot) -> GameSnapshot:
             raise ValueError('Invalid atomic bootstrap membership')
     elif prior_drill is not None:
         raise ValueError('Atomic bootstrap drill missing')
+    elif 'burner-mining-drill' in placed:
+        raise ValueError('Atomic bootstrap drill missing')
     elif bootstrap['output_connected'] or collected:
         raise ValueError('Atomic bootstrap output without producer')
+    if collected and not bootstrap['output_connected']:
+        raise ValueError('Atomic bootstrap stock without connected output')
     if bootstrap['output_connected'] and 'wooden-chest' not in placed:
         raise ValueError('Atomic bootstrap chest missing')
     resources, nearby, targets = {}, {}, {}
