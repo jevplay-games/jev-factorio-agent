@@ -26,6 +26,17 @@ def _require(condition: bool, message: str) -> None:
         raise ValueError(message)
 
 
+def _json_equal(left: object, right: object) -> bool:
+    """Compare decoded JSON recursively without Python's bool/number coercion."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(_json_equal(left[k], right[k]) for k in left)
+    if isinstance(left, list):
+        return len(left) == len(right) and all(_json_equal(a, b) for a, b in zip(left, right))
+    return left == right
+
+
 def _digest(value: object) -> bool:
     return isinstance(value, str) and len(value) == 64 and all(c in '0123456789abcdef' for c in value)
 
@@ -159,7 +170,7 @@ def analyze(manifest_path: Path) -> dict:
         result = load_json(_read(root, chunk['owner_result'], MAX_JSON, chunk['owner_result_sha256']))
         _require(isinstance(result, dict) and set(result) == {'status', 'identity', 'before_sha256',
                  'after_sha256', 'span_sha256'} and result['status'] == 'verified'
-                 and result['identity'] == identity
+                 and _json_equal(result['identity'], identity)
                  and result['before_sha256'] == chunk['before_sha256']
                  and result['after_sha256'] == chunk['after_sha256']
                  and result['span_sha256'] == chunk['span_sha256'],
@@ -169,12 +180,13 @@ def analyze(manifest_path: Path) -> dict:
         for checkpoint in (before, after):
             _require(isinstance(checkpoint, dict) and checkpoint.get('session_id') == identity['session_id']
                      and checkpoint.get('status') == 'running'
-                     and checkpoint.get('stalled_decisions') == 0
+                     and type(checkpoint.get('stalled_decisions')) is int
+                     and checkpoint['stalled_decisions'] == 0
                      and isinstance(checkpoint.get('failures'), dict)
                      and not any(checkpoint.get(k) for k in ('pending', 'attempt', 'background_job',
                                                              'background_attempt', 'reservations')),
                      'Checkpoint identity or idle ownership failed')
-        _require(before['failures'] == after['failures'], 'Failure history changed within chunk')
+        _require(_json_equal(before['failures'], after['failures']), 'Failure history changed within chunk')
         previous_checkpoint = chunk['after_sha256']
         path = _path(root, chunk['gameplay'])
         raw = stable_read(path, MAX_LOG)
@@ -210,8 +222,8 @@ def analyze(manifest_path: Path) -> dict:
             seen_rows.add(row_hash)
             _row_identity(row, identity)
             if previous_configuration is not None:
-                _require(row['acceptance_configuration'] == previous_configuration
-                         and row['campaign_treatment'] == previous_treatment,
+                _require(_json_equal(row['acceptance_configuration'], previous_configuration)
+                         and _json_equal(row['campaign_treatment'], previous_treatment),
                          'Gameplay treatment changed across chunks')
             previous_configuration = row['acceptance_configuration']
             previous_treatment = row['campaign_treatment']
@@ -232,15 +244,17 @@ def analyze(manifest_path: Path) -> dict:
             _require(isinstance(factory, dict), 'Missing native factory observation')
             runtime = factory.get('acceptance_runtime')
             _require(isinstance(runtime, dict) and runtime.get('actor_unit') == identity['actor_unit']
+                     and type(runtime.get('actor_unit')) is int
                      and runtime.get('session_id') == identity['session_id']
-                     and runtime.get('speed') == 1 and runtime.get('tick_paused') is False,
+                     and type(runtime.get('speed')) in (int, float) and runtime['speed'] == 1 and runtime.get('tick_paused') is False,
                      'Native actor/runtime identity drift')
             consumed = _counts(factory.get('consumed'))
             research = _progress(state)
             lab = factory.get('entities', {}).get('utility:lab')
             _require(isinstance(lab, dict) and lab.get('name') == 'lab'
                      and type(lab.get('unit_number')) is int and lab['unit_number'] > 0
-                     and factory.get('force_entity_counts', {}).get('lab') == 1,
+                     and type(factory.get('force_entity_counts', {}).get('lab')) is int
+                     and factory['force_entity_counts']['lab'] == 1,
                      'Exclusive owned lab not observed')
             _require(lab_unit is None or lab_unit == lab['unit_number'], 'Owned lab identity drift')
             lab_unit = lab['unit_number']
@@ -269,20 +283,21 @@ def analyze(manifest_path: Path) -> dict:
             _require(isinstance(receipts, dict), 'Missing native receipt ledger')
             for receipt_id, receipt in receipts.items():
                 _require(isinstance(receipt_id, str) and isinstance(receipt, dict), 'Malformed native receipt')
-                _require(receipt_id not in seen_receipts or seen_receipts[receipt_id] == receipt,
+                _require(receipt_id not in seen_receipts or _json_equal(seen_receipts[receipt_id], receipt),
                          'Native receipt identity rewritten')
                 if receipt_id not in seen_receipts and records > 0 and receipt.get('role') == 'utility:lab' \
                         and receipt.get('item') in SCIENCE and receipt.get('extracting') is False:
                     quantity = receipt.get('quantity')
                     _require(type(quantity) is int and quantity > 0 and type(receipt.get('tick')) is int
                              and previous_tick < receipt['tick'] <= tick
-                             and receipt.get('unit_number') == lab_unit, 'Unbound lab delivery receipt')
+                             and type(receipt.get('unit_number')) is int
+                             and receipt['unit_number'] == lab_unit, 'Unbound lab delivery receipt')
                     lab_delivered += quantity
                 seen_receipts[receipt_id] = receipt
             previous_time, previous_tick, previous_counter, previous_research = now, tick, consumed, research
             records += 1
         _require(type(before.get('last_tick')) is int and before['last_tick'] <= first_chunk_tick
-                 and after.get('last_tick') == last_chunk_tick, 'Checkpoint/gameplay tick boundary mismatch')
+                 and type(after.get('last_tick')) is int and after['last_tick'] == last_chunk_tick, 'Checkpoint/gameplay tick boundary mismatch')
     _require(previous_end == previous_length, 'Uncovered gameplay suffix')
     useful = (last_progress - first_progress).total_seconds() if first_progress and last_progress else 0
     issues = ['native_paid_coal_and_downstream_rollup_required', 'owner_receipt_body_qualification_required']
