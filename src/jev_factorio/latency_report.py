@@ -285,16 +285,38 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                             raise ValueError('Unknown profile label')
                         for name, entry in table.items():
                             count = nonnegative(entry['count'])
+                            if not count:
+                                raise ValueError('Invalid call count')
                             failed = nonnegative(entry.get('failed', 0))
                             if failed > count:
                                 raise ValueError('Invalid failure count')
+                            total = nonnegative(entry['total_ns'])
+                            if 'max_ns' in entry:
+                                maximum = nonnegative(entry['max_ns'])
+                                if not maximum <= total <= count * maximum:
+                                    raise ValueError('Impossible timed-call total')
+                            for exclusive, inclusive in (('exclusive_ns', 'total_ns'),
+                                                         ('exclusive_process_cpu_ns', 'process_cpu_ns')):
+                                if inclusive in entry:
+                                    nonnegative(entry[inclusive])
+                                if exclusive in entry:
+                                    value = nonnegative(entry[exclusive])
+                                    if inclusive in entry and value > entry[inclusive]:
+                                        raise ValueError('Exclusive call cost exceeds inclusive cost')
                             prefix = 'observation_' + group + ':' + name
-                            samples[prefix + ':inclusive_aggregate'].append(nonnegative(entry['total_ns']))
+                            samples[prefix + ':inclusive_aggregate'].append(total)
                             counts[prefix + ':count'] += count
                             counts[prefix + ':failed'] += failed
                             for key in ('request_bytes', 'response_bytes'):
                                 if key in entry:
                                     counts[prefix + ':' + key] += nonnegative(entry[key])
+                        if profile.get('attribution_schema') == 1 and profile['partition_complete'] and group in profile:
+                            part = 'rpc' if group == 'calls' else 'helpers'
+                            for field, partition in (('exclusive_ns', 'wall_partition_ns'),
+                                                     ('exclusive_process_cpu_ns', 'process_cpu_partition_ns')):
+                                if all(field in entry for entry in table.values()):
+                                    if sum(entry[field] for entry in table.values()) != profile[partition][part]:
+                                        raise ValueError('Exclusive call costs do not reconcile')
                 prior = row.get('previous_iteration_timing')
                 if prior is None:
                     missing_prior += 1
