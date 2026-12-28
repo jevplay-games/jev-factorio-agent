@@ -45,6 +45,19 @@ def service_visit(planner, plan, *, max_steps: int = 3):
     view = deepcopy(snapshot)
     spendable = carried_stock(planner)
     admitted_stock = dict(spendable)
+    # A new reservation-aware ledger can invalidate a previous visit even if
+    # this attempt cannot append a step, or cannot fund the first transfer.
+    admissions = getattr(snapshot, '_paid_service_admissions', {})
+    admission_costs = getattr(snapshot, '_paid_service_admission_costs', {})
+    if isinstance(admissions, dict) and isinstance(admission_costs, dict):
+        stale = [key for key, value in admissions.items()
+                 if value.get('marker', {}).get('first_role') == role
+                 and key in admission_costs
+                 and any(count > spendable.get(item, 0)
+                         for item, count in admission_costs[key].items())]
+        for key in stale:
+            admissions.pop(key, None)
+            admission_costs.pop(key, None)
     steps, signatures = [], set()
     budget = ServiceBudget(planner, first, cell)
 
@@ -160,6 +173,16 @@ def service_visit(planner, plan, *, max_steps: int = 3):
     # including when reservations change without a new native observation.
     admissions = {key: value for key, value in admissions.items()
                   if value.get('marker', {}).get('first_role') != role}
+    admission_costs = getattr(snapshot, '_paid_service_admission_costs', {})
+    if not isinstance(admission_costs, dict):
+        admission_costs = {}
+    admission_costs = {key: value for key, value in admission_costs.items() if key in admissions}
+    costs = {}
+    for step in steps:
+        for item, count in (step.costs or {}).items():
+            costs[item] = costs.get(item, 0) + count
+    admission_costs[result.id] = costs
+    snapshot._paid_service_admission_costs = admission_costs
     admissions[result.id] = {'identity': (snapshot.session_id, snapshot.tick),
                              'marker': deepcopy(result.materials['service_visit'])}
     snapshot._paid_service_admissions = admissions
