@@ -122,6 +122,11 @@ using the last value. Unrelated, unrecognized proc fields are still ignored.
 A malformed pressure sample therefore cannot be mistaken for measured zero
 pressure, and a duplicate `MemAvailable` cannot inflate the available-memory
 readout. No extra runtime/game/transport calls are introduced.
+Recognized memory fields require exactly one colon, and available memory and
+free swap cannot exceed their respective totals when both are present. Missing
+fields and zero values remain valid. Pressure averages use unsigned integer or
+decimal proc syntax; invalid samples and their comparison deltas are unknown.
+Other resources and independently observed cgroup limits remain available.
 
 Counter comparison requires the same observed, non-missing boot epoch. Cgroup
 CPU accounting additionally requires the same observed directory identity and
@@ -237,3 +242,14 @@ deleted memberships: <https://docs.kernel.org/admin-guide/cgroup-v2.html>.
 No process migration is performed by these tests; only disposable fixture files
 are changed at known read boundaries. Repeat the actual controller/host audit
 through the existing operational owner for #97/#92 acceptance.
+
+## Hierarchy depth budget
+
+The audit supports at most 64 visible cgroup levels including the selected
+root. Oversized automatic membership is rejected before constructing or
+resolving its path. A resolved leaf is also walked only as far as the budget,
+with containment under the selected root checked separately. If the process
+membership is too deep to bind, an independently selected explicit leaf can
+still be sampled; the binding is unknown and process affinity is excluded.
+An oversized membership observed at the end of a sample likewise makes the
+binding unavailable. These limits do not change any cgroup policy.

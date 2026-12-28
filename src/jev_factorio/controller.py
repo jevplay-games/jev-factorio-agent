@@ -12,6 +12,7 @@ import concurrent.futures
 import hashlib
 import json
 import math
+import os
 import re
 import threading
 import time
@@ -478,6 +479,7 @@ class HierarchicalLoop(AgentLoop):
         self._persistent_idle_exhausted = False
         self._compact_next_record = False
         self._wait_record_encoder = WaitRecordEncoder("gameplay")
+        self._wait_log_position = None
         self._persistent_recovery_status = None
         self._persistent_runtime_wait_level = 0
         if resume_controller and (self.checkpoint is None or not self.checkpoint.is_file()):
@@ -3372,21 +3374,42 @@ class HierarchicalLoop(AgentLoop):
         if previous is not None:
             record["previous_iteration_timing"] = previous
         if self.log_file:
-            with span("legacy_encode"):
-                logged = _json_safe(record)
-                prepared = self._wait_record_encoder.prepare(
-                    logged, wait=compact, anchor_candidate=True)
-                if prepared.is_delta:
-                    encoded_bytes = encode_wait_line(prepared)
-                    encoded = encoded_bytes.decode("utf-8")
-                else:
-                    encoded = json.dumps(logged, allow_nan=False) + "\n"
-                    encoded_bytes = encoded.encode("utf-8")
-            with span("legacy_write"):
-                self.log_file.parent.mkdir(parents=True, exist_ok=True)
-                with self.log_file.open("a", encoding="utf-8", newline="\n") as stream:
-                    stream.write(encoded)
-                self._wait_record_encoder.commit(prepared, len(encoded_bytes))
+            try:
+                with span("legacy_write"):
+                    self.log_file.parent.mkdir(parents=True, exist_ok=True)
+                    stream = self.log_file.open("a", encoding="utf-8", newline="\n")
+                    try:
+                        stat = os.fstat(stream.fileno())
+                        position = (stat.st_dev, stat.st_ino, stat.st_size)
+                        if position != self._wait_log_position:
+                            self._wait_record_encoder.reset()
+                        with span("legacy_encode"):
+                            logged = _json_safe(record)
+                            prepared = self._wait_record_encoder.prepare(
+                                logged, wait=compact, anchor_candidate=True)
+                            if prepared.is_delta:
+                                encoded_bytes = encode_wait_line(prepared)
+                                encoded = encoded_bytes.decode("utf-8")
+                            else:
+                                encoded = json.dumps(logged, allow_nan=False) + "\n"
+                                encoded_bytes = encoded.encode("utf-8")
+                        if stream.write(encoded) != len(encoded):
+                            raise OSError("Short gameplay log write")
+                    except BaseException:
+                        # Closing can also fail; retain the original logging error.
+                        try:
+                            stream.close()
+                        except BaseException:
+                            pass
+                        raise
+                    stream.close()
+                    self._wait_record_encoder.commit(prepared, len(encoded_bytes))
+                    self._wait_log_position = (stat.st_dev, stat.st_ino,
+                                               stat.st_size + len(encoded_bytes))
+            except BaseException:
+                self._wait_record_encoder.reset()
+                self._wait_log_position = None
+                raise
         with span("record_console"):
             print(f"[t={before.tick}] {self.memory.status}: {action} -> {outcome}", flush=True)
         return record
@@ -4201,6 +4224,9 @@ class HierarchicalLoop(AgentLoop):
             return next((by_id[key] for key in ranking if key in by_id), plans[0])
         return min(plans, key=lambda plan: (len(plan.steps), plan.id))
 
+    def _begin_iteration(self):
+        """Initialize per-iteration state after the controller admits a step."""
+
     @_serialized_async_actor
     @traced_step
     def step(self) -> dict:
@@ -4215,6 +4241,7 @@ class HierarchicalLoop(AgentLoop):
         from .performance import PerformanceCounters
         self._performance = PerformanceCounters()
         self._trace.metrics = self._performance if self.factory_scheduling == "ready-work" else None
+        self._begin_iteration()
         snapshot = self._observe()
         if self.async_decisions:
             self._async_reconcile_terminal_pointer()

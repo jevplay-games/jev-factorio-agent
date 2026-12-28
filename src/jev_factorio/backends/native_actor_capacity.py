@@ -11,6 +11,15 @@ MARKER = 'JEV_ACTOR_RAW_CAPACITY|'
 ITEMS = frozenset({'coal', 'wood', 'iron-ore', 'copper-ore', 'stone'})
 
 
+def _unique_members(pairs: list[tuple[str, object]]) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('Duplicate capacity response member')
+        result[key] = value
+    return result
+
+
 def observation_command(command: str) -> str:
     return '''do
 local rt=assert(jev_fle_runtime)
@@ -54,7 +63,10 @@ def decode(raw: str, snapshot: dict, primary: dict | None) -> dict | None:
         return None
     if len(rows) != 1 or len(rows[0]) > 4096:
         raise ValueError('Ambiguous or oversized actor capacity response')
-    value = json.loads(rows[0])
+    try:
+        value = json.loads(rows[0], object_pairs_hook=_unique_members)
+    except RecursionError as exc:
+        raise ValueError('Invalid actor capacity response') from exc
     if (not isinstance(value, dict) or set(value) != {
             'schema', 'tick', 'session_id', 'actor_unit', 'surface_index', 'force_index',
             'inventory', 'quality', 'method', 'complete', 'items'}

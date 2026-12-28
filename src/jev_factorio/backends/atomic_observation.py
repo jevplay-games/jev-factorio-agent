@@ -382,6 +382,13 @@ def observe_atomic(native: Any, snapshot: GameSnapshot) -> GameSnapshot:
     if bootstrap_output is not None:
         from ..bootstrap_output import binding
         from .native_bootstrap_output import read_witness
+        if (drill is None or not bootstrap['output_connected']
+                or bootstrap_output.get('drill_unit') != drill.unit_number
+                or _position(bootstrap_output.get('drill_position'))
+                   != (drill.position.x, drill.position.y)
+                or _position(bootstrap_output.get('drop_position'))
+                   != (drill.drop_position.x, drill.drop_position.y)):
+            raise ValueError('Bootstrap output does not match observed drill')
         witness = (read_witness(attachment)
                    if bootstrap_output['origin'] == 'legacy_authorized_current_asset' else None)
         probe = SimpleNamespace(world_kind='fle', session_id=session, tick=tick,

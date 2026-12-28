@@ -62,6 +62,7 @@ LOADED_INPUT_TREE_SHA256 = benchmark_input_tree_sha256()
 # Capture provenance before loading the measured planner and fixture modules.
 from jev_factorio.planning.ready_work import ReadyWorkPlanner
 from jev_factorio.planning.factory import FactoryPlanner
+from jev_factorio.controller import HierarchicalLoop
 from test_input_route_integration import RouteLoop, controller
 from test_maintenance_progress import progress_scenario
 
@@ -86,8 +87,9 @@ def benchmark(samples):
     assert_inputs_unchanged()
     results={}
     for name,science in [('ready_science',20),('ready_science_craft',0)]:
-        wall,cpu,builders,visits,signatures=[],[],[],[],set()
+        wall,cpu,builders,visits,compilations,signatures=[],[],[],[],[],set()
         original_init,original_visit=ReadyWorkPlanner.__init__,FactoryPlanner._visit
+        original_compile = HierarchicalLoop._compile_candidates
         counts=Counter()
         def initialize(self,*args,**kwargs):
             counts['builders']+=1
@@ -95,12 +97,16 @@ def benchmark(samples):
         def expand(self,*args,**kwargs):
             counts['visits']+=1
             return original_visit(self,*args,**kwargs)
+        def compile_candidates(self,*args,**kwargs):
+            counts['compilations']+=1
+            return original_compile(self,*args,**kwargs)
         with tempfile.TemporaryDirectory() as directory:
             backend,_=progress_scenario(science=science)
             loop=controller(backend,Path(directory),kind=RouteLoop)
             # One excluded warm-up. Clock/serialization noise is not a test gate.
             loop._work_candidates(backend.state)
-            with patch.object(ReadyWorkPlanner,'__init__',initialize),patch.object(FactoryPlanner,'_visit',expand):
+            with patch.object(ReadyWorkPlanner,'__init__',initialize),patch.object(FactoryPlanner,'_visit',expand), \
+                    patch.object(HierarchicalLoop,'_compile_candidates',compile_candidates):
                 for _ in range(samples):
                     counts.clear()
                     w,c=time.perf_counter_ns(),time.process_time_ns()
@@ -108,9 +114,11 @@ def benchmark(samples):
                     cpu.append(time.process_time_ns()-c)
                     wall.append(time.perf_counter_ns()-w)
                     builders.append(counts['builders']);visits.append(counts['visits'])
+                    compilations.append(counts['compilations'])
                     signatures.add(json.dumps({'plans':[p.to_dict() for p in plans],'blocker':blocker},sort_keys=True))
         results[name]={'wall_ns':distribution(wall),'process_cpu_ns':distribution(cpu),
                        'planner_constructors':distribution(builders),'expansion_visits':distribution(visits),
+                       'candidate_compilations':distribution(compilations),
                        'stable_frontier':len(signatures)==1,
                        'frontier':json.loads(next(iter(signatures))) if len(signatures)==1 else None}
     assert_inputs_unchanged()
@@ -138,9 +146,11 @@ def paired_benchmark(samples):
     results = {}
     for name, science in [('ready_science', 20), ('ready_science_craft', 0)]:
         measures = {arm: {'wall_ns': [], 'process_cpu_ns': [],
-                          'planner_constructors': [], 'expansion_visits': []}
+                          'planner_constructors': [], 'expansion_visits': [],
+                          'candidate_compilations': []}
                     for arm in ('current', 'redundant_control')}
         original_init, original_visit = ReadyWorkPlanner.__init__, FactoryPlanner._visit
+        original_compile = HierarchicalLoop._compile_candidates
         counts = Counter()
         expected_action = (
             ('factory_insert', {'item': 'logistic-science-pack', 'role': 'utility:lab'})
@@ -155,6 +165,10 @@ def paired_benchmark(samples):
         def expand(self, *args, **kwargs):
             counts['visits'] += 1
             return original_visit(self, *args, **kwargs)
+
+        def compile_candidates(self, *args, **kwargs):
+            counts['compilations'] += 1
+            return original_compile(self, *args, **kwargs)
 
         with tempfile.TemporaryDirectory() as directory:
             backend, _ = progress_scenario(science=science)
@@ -171,7 +185,8 @@ def paired_benchmark(samples):
             with patch.object(loop, '_compile_candidates', compile_with_discard):
                 loop._work_candidates(backend.state)
             with patch.object(ReadyWorkPlanner, '__init__', initialize), \
-                    patch.object(FactoryPlanner, '_visit', expand):
+                    patch.object(FactoryPlanner, '_visit', expand), \
+                    patch.object(HierarchicalLoop, '_compile_candidates', compile_candidates):
                 for index in range(samples):
                     pair = {}
                     order = ('current', 'redundant_control') if index % 2 == 0 else (
@@ -190,6 +205,7 @@ def paired_benchmark(samples):
                         values['process_cpu_ns'].append(cpu_elapsed)
                         values['planner_constructors'].append(counts['builders'])
                         values['expansion_visits'].append(counts['visits'])
+                        values['candidate_compilations'].append(counts['compilations'])
                         pair[arm] = json.dumps({'plans': [p.to_dict() for p in plans],
                                                 'blocker': blocker}, sort_keys=True)
                     if pair['current'] != pair['redundant_control']:

@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from ..input_routes import COMMAND, validate
 from ..factory_contract import validate_command
 from ..telemetry import Trace, phase
+from .observed_factory import invalidate_discovery
 
 
 class InputRouteFactory:
@@ -27,6 +28,7 @@ class InputRouteFactory:
     def execute(self, action: str, parameters: dict, *, trace: Trace | None = None) -> str:
         if action == "factory_place" and str(parameters.get("anchor", "")).startswith("cell-site:"):
             validate_command(action, parameters)
+            invalidate_discovery(self.native)
             args = [parameters[key] for key in ("role", "name", "anchor")]
             with phase("entity_lookup", trace):
                 target = decode_native(self.native.call("prepare_production_site", *args))
@@ -40,6 +42,7 @@ class InputRouteFactory:
                 return self.native.execute(action, parameters)
             return self.native.execute(action, parameters, trace=trace)
         validate(parameters)
+        invalidate_discovery(self.native)
         with phase("entity_lookup", trace):
             target = decode_native(self.native.call("prepare_input_route", parameters))
         with phase("approach", trace):
