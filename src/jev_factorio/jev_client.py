@@ -223,7 +223,7 @@ class AsyncJevClient(AsyncProviderClient):
         def build_result(body, payload_sha256):
             return _validated_async_result(
                 identity, body.get("answers"), body.get("usage"), requested_model,
-                body.get("model"), payload_sha256, questions, self.answer_quantum,
+                body.get("model"), payload_sha256, payload["questions"], self.answer_quantum,
             )
 
         posted = await self.post_json(
@@ -279,7 +279,7 @@ class AsyncCloudflareJevClient(AsyncProviderClient):
                     identity, "Provider rejected application request")
             return _validated_async_result(
                 identity, result.get("answers"), result.get("usage"), requested_model,
-                result.get("model"), payload_sha256, questions,
+                result.get("model"), payload_sha256, payload["input"]["questions"],
                 getattr(self, "answer_quantum", 0),
             )
 
