@@ -148,7 +148,7 @@ def _memory(text: str) -> dict:
     result = {}
     for line in text.splitlines():
         parts = line.split()
-        key = parts[0].rstrip(':') if parts else None
+        key = parts[0].partition(':')[0] if parts else None
         if key in MEM_COUNTERS:
             if (parts[0] != key + ':' or len(parts) != 3 or parts[2] != 'kB'
                     or key + '_bytes' in result):

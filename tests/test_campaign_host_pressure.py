@@ -23,6 +23,8 @@ def proc(tmp_path):
 @pytest.mark.parametrize('bad', [
     'MemTotal: 100 MB\n', 'MemTotal: -1 kB\n', 'MemTotal: 1\n',
     'MemTotal: 1 kB\nMemTotal: 1 kB\n',
+    VALID_MEM + 'MemAvailable:1 kB\n',
+    'SwapFree:1 kB\nMemTotal: 100 kB\n',
 ])
 def test_invalid_memory_is_unavailable_and_other_evidence_survives(proc, bad):
     (proc / 'meminfo').write_text(bad)
