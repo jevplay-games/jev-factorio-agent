@@ -148,6 +148,17 @@ def records(raw: bytes) -> list[dict]:
         raise ValueError('Invalid, oversized, or unreconstructable gameplay JSONL') from error
 
 
+def write_new_report(path: Path, report: dict) -> None:
+    """Create a private standalone JSON report without capture publication support."""
+    raw = canonical(report)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0)
+    descriptor = os.open(path, flags, 0o600)
+    with os.fdopen(descriptor, 'wb') as stream:
+        stream.write(raw)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
 def write_new(path: Path, raw: bytes, *, staging_dir: Path | None = None) -> None:
     # An unnamed inode cannot be replaced through a shared parent directory.
     # Linking through procfs publishes that exact open inode without overwrite.

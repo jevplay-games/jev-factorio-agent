@@ -11,7 +11,7 @@ import math
 from .acceptance_capture import verify
 from .acceptance_boundaries import (final_successor_issues, probe_source_sha256,
                                     project_history_issues, successor_history_issues)
-from .acceptance_io import canonical, load_json, sha256, stable_read, write_new
+from .acceptance_io import canonical, load_json, sha256, stable_read, write_new_report
 from .dev_preflight import checkpoint_read, inspect_native
 from .evidence_audit import measurements
 from .telemetry import validate_phase
@@ -395,7 +395,7 @@ def cli(argv=None):
     args = parser.parse_args(argv)
     try:
         result = experiment(args.captures, args.useful_item)
-        write_new(args.output, canonical(result))
+        write_new_report(args.output, result)
     except Exception as error:
         parser.exit(2, f'Native evidence evaluation failed ({type(error).__name__}); deployment not authorized.\n')
     parser.exit(0 if result['measurement_checks_passed'] else 2,
