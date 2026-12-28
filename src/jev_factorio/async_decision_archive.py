@@ -298,15 +298,17 @@ def _validate_record(value: Any) -> dict:
             or not _is_hash(selector.get("frontier_sha256"))):
         raise AsyncDecisionArchiveError("Async decision selector context is malformed")
     for name in ("candidate_plans", "offered_plans"):
-        if (any(type(plan) is not dict for plan in selector[name])
-                or len({plan.get("id") for plan in selector[name]}) != len(selector[name])):
+        plans = selector[name]
+        if (not plans or any(type(plan) is not dict
+                             or type(plan.get("id")) is not str or not plan["id"]
+                             for plan in plans)
+                or len({plan["id"] for plan in plans}) != len(plans)):
             raise AsyncDecisionArchiveError("Async decision candidate plan binding is malformed")
-    candidate_ids = {plan.get("id") for plan in selector["candidate_plans"]}
-    offered_ids = {plan.get("id") for plan in selector["offered_plans"]}
-    if (not candidate_ids or not offered_ids or not offered_ids <= candidate_ids
-            or any(type(plan.get("id")) is not str or not plan["id"]
-                   for plan in selector["candidate_plans"])):
-        raise AsyncDecisionArchiveError("Async decision offered candidates are not bound")
+    candidates = {plan["id"]: plan for plan in selector["candidate_plans"]}
+    for offered in selector["offered_plans"]:
+        candidate = candidates.get(offered["id"])
+        if candidate is None or _canonical(offered) != _canonical(candidate):
+            raise AsyncDecisionArchiveError("Async decision offered candidates are not bound")
     payload_bytes = _canonical(provider["payload"])
     payload_digest = hashlib.sha256(payload_bytes).hexdigest()
     if payload_digest != provider["payload_sha256"]:
