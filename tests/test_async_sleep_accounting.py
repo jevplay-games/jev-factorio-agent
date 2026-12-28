@@ -1,5 +1,6 @@
 """Async waits retain known counts without measuring cross-thread gaps."""
 import asyncio
+import json
 import math
 import sys
 import threading
@@ -251,20 +252,21 @@ def test_oversized_tick_remains_cancellable(monkeypatch, profile, scheduling_mod
         asyncio.run(run_with_cancellation_check(loop, 1, caught))
     assert slices == [60.0]
     assert loop.previous == [None]
-    assert getattr(loop, '_timing_pending', None) is None
-    capture = SetupTiming(None)
-    capture.capture_final_iteration(loop)
-    assert capture.final_iteration is None
+    if profile or scheduling_mode == 'ready-work':
+        check_gap(final(loop), 1, 1, None)
+    else:
+        assert getattr(loop, '_timing_pending', None) is None
 
 
 @pytest.mark.parametrize('delay', [10_000_000_000, sys.float_info.max])
-def test_oversized_recovery_wait_omits_only_affected_iteration(controlled, delay):
+def test_oversized_recovery_wait_preserves_affected_iteration(controlled, delay):
     loop = Controller()
     waits = iter([delay, 0])
     loop.persistent_recovery_wait_seconds = lambda: next(waits)
     asyncio.run(loop.run_async(steps=2))
     assert controlled == [delay, 3]
-    assert loop.previous == [None, None]
+    assert loop.previous[0] is None
+    check_gap(loop.previous[1], 1, 0, None)
     check_gap(final(loop), 1, 0, 3_000_000_000)
 
 
@@ -277,8 +279,22 @@ def test_accumulated_sleep_overflow_keeps_wait(controlled):
 
     asyncio.run(loop.run_async(steps=2, after_step=after_step))
     assert controlled == [3, 3]
-    assert loop.previous == [None, None]
+    assert loop.previous[0] is None
+    check_gap(loop.previous[1], 1, 0, None)
     check_gap(final(loop), 1, 0, 3_000_000_000)
+
+
+def test_unknown_requested_total_survives_later_sync_sleep(controlled):
+    loop = Controller()
+    loop.persistent_recovery_wait_seconds = lambda: 10_000_000_000
+    asyncio.run(loop.run_async(steps=1))
+    timing.loop_sleep(loop, 1, lambda: None)
+    value = json.loads(json.dumps(final(loop)))
+    check_gap(value, 2, 0, None)
+    for invalid in (-1, 2**63, True, 'unknown'):
+        value['gap']['requested_sleep_ns'] = invalid
+        with pytest.raises(ValueError):
+            timing.validate_timing(value)
 
 
 def test_cancelled_sleep_at_largest_representable_float_delay(controlled, monkeypatch):
