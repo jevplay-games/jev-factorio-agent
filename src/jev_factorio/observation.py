@@ -121,11 +121,7 @@ class ObservationProfile:
         with self._timed('decode', 'other'), span('native_decode'):
             if not strict_snapshot:
                 return json.loads(raw)
-            try:
-                return json.loads(raw, object_pairs_hook=_unique_members,
-                                  parse_constant=_invalid_number, parse_float=_finite_float)
-            except (ValueError, RecursionError):
-                raise ValueError('Invalid native observation JSON') from None
+            return _decode_snapshot(raw)
 
     def summary(self):
         end, cpu_end = self._sample()
@@ -232,15 +228,49 @@ def _unique_members(pairs):
     return result
 
 
-def _invalid_number(_value):
-    raise ValueError('Nonfinite number')
+def _decode_snapshot(raw: str):
+    # Keep the field context for capacity diagnostics without a second parse.
+    invalid = object()
+    nonfinite = False
 
+    def number(token):
+        nonlocal nonfinite
+        value = float(token)
+        if math.isfinite(value):
+            return value
+        nonfinite = True
+        return invalid
 
-def _finite_float(value):
-    number = float(value)
-    if not math.isfinite(number):
-        raise ValueError('Nonfinite number')
-    return number
+    try:
+        result = json.loads(raw, object_pairs_hook=_unique_members,
+                            parse_constant=number, parse_float=number)
+    except (ValueError, RecursionError):
+        raise ValueError('Invalid native observation JSON') from None
+    if not nonfinite:
+        return result
+
+    def contains_invalid(value):
+        pending = [value]
+        while pending:
+            item = pending.pop()
+            if item is invalid:
+                return True
+            if isinstance(item, dict):
+                pending.extend(item.values())
+            elif isinstance(item, list):
+                pending.extend(item)
+        return False
+
+    if isinstance(result, dict) and result.get('schema') == 2:
+        if contains_invalid(result.get('inventory_capacity')):
+            raise ValueError('Invalid atomic inventory capacity')
+        factory = result.get('factory')
+        entities = factory.get('entities') if isinstance(factory, dict) else None
+        if isinstance(entities, dict):
+            for entity in entities.values():
+                if isinstance(entity, dict) and contains_invalid(entity.get('fuel_insertable')):
+                    raise ValueError('Invalid atomic capacity')
+    raise ValueError('Invalid native observation JSON')
 
 
 def parse_snapshot(raw: str, profile: ObservationProfile, *, schemas: tuple[int, ...] = (1,)) -> dict:

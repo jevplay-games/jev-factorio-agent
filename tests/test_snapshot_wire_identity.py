@@ -78,3 +78,17 @@ def test_atomic_invalid_wire_preserves_published_state_and_recovers(monkeypatch,
     assert len(calls) == 3
     assert recovered.inventory == first.inventory and recovered.nearby_resources == first.nearby_resources
     assert native._coherent_identity == identity and backend._resources == resources
+
+
+@pytest.mark.parametrize('number', ['NaN', 'Infinity', '-Infinity', '1e999', '-1e999'])
+def test_nonfinite_error_identifies_only_the_affected_capacity(number):
+    for member, message in [
+        ('"inventory_capacity":{"items":{"coal":BAD}}', 'Invalid atomic inventory capacity'),
+        ('"inventory_capacity":{"tick":BAD}', 'Invalid atomic inventory capacity'),
+        ('"factory":{"entities":{"1":{"fuel_insertable":{"coal":BAD}}}}', 'Invalid atomic capacity'),
+        ('"inventory_capacity":{"items":{"coal":1}},"other":BAD', 'Invalid native observation JSON'),
+    ]:
+        wire = 'JEV_SNAPSHOT|{"schema":2,' + member.replace('BAD', number) + '}'
+        with pytest.raises(ValueError) as error:
+            parse_snapshot(wire, ObservationProfile(), schemas=(2,))
+        assert str(error.value) == message
