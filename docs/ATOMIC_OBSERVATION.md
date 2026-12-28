@@ -31,6 +31,10 @@ query bounds and cache counts before publishing the result. Craft-job inventory
 must match this same snapshot exactly; a decorator cannot overwrite it with a
 conflicting count. Receipts and all existing capability fields are preserved and
 still pass through the controller's ownership/receipt/action validators.
+The FLE backend publishes discovery, drill, pending-journal and native identity
+state only as part of an accepted complete read: decorator or final verification
+failure restores their exact previous values, including absent first-use fields.
+Attempted-read profiling remains available after a rejection.
 
 An isolated base-only Factorio 2.0.77 diagnostic on 2026-09-28 exposed its
 empty-sequence encoding: a bootstrap with no placed drills or chests emits
@@ -72,7 +76,10 @@ Each cache hit rechecks validity, amount, minability, unit, surface and cursor
 selectability. Cache keys include session, actor, surface, force, exploration
 radius, generation and a 16-tile movement cell. Expiry is 1,800 ticks. Absence is
 not cached. Reattachment/restart drops the cache. Topology/mining/unknown action
-attempts invalidate generation before dispatch, including ambiguous failures.
+attempts invalidate generation before dispatch, including ambiguous failures. Direct
+input-route, output-buffer, mining-outpost, solid-route and cell-site construction
+validate locally and advance the observer epoch before native preparation;
+forwarding decorators propagate this to the observer without keeping a shadow epoch.
 
 Water and oil are fresh bounded witnesses, **not globally nearest resources**.
 Each query is capped at 129 results within 256 tiles of the actor. Oil overflow

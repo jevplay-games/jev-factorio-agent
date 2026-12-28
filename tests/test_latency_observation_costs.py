@@ -1,0 +1,118 @@
+"""Validate observation cost evidence without adding nested inclusive times."""
+import gzip
+import json
+from copy import deepcopy
+
+import pytest
+
+from jev_factorio.latency_report import analyze
+from jev_factorio.observation import ObservationProfile
+
+
+@pytest.fixture
+def profile():
+    clock = [0, 0]
+    p = ObservationProfile(clock=lambda: clock[0], cpu_clock=lambda: clock[1])
+
+    def advance(wall, cpu):
+        clock[0] += wall
+        clock[1] += cpu
+
+    def helper():
+        advance(8, 3)
+        p.rpc('other', lambda: advance(10, 2))
+        advance(7, 4)
+
+    p.subcall('entities', helper)
+    p.rpc('other', lambda: advance(4, 1))
+    advance(5, 1)
+    return p.summary()
+
+
+def capture(tmp_path, profiles, compressed=False):
+    path = tmp_path / ('capture.jsonl.gz' if compressed else 'capture.jsonl')
+    data = ''.join(json.dumps({'observation_profiles': [p]}) + '\n' for p in profiles)
+    if compressed:
+        with gzip.open(path, 'wt') as stream:
+            stream.write(data)
+    else:
+        path.write_text(data)
+    return analyze(path)
+
+
+@pytest.mark.parametrize('compressed', [False, True])
+def test_nested_costs_reconcile_without_inclusive_double_count(tmp_path, profile, compressed):
+    result = capture(tmp_path, [profile], compressed)
+    assert result['reconciled_partitions'] == 1
+    assert profile['subcalls']['entities']['total_ns'] == 25
+    assert result['distributions']['observation_exclusive_wall:helpers']['total_ns'] == 15
+    assert result['distributions']['observation_exclusive_wall:rpc']['total_ns'] == 14
+    assert result['distributions']['observation_exclusive_cpu:helpers']['total_ns'] == 7
+    assert result['distributions']['observation_exclusive_cpu:rpc']['total_ns'] == 3
+
+
+@pytest.mark.parametrize('group,label,field,value', [
+    ('calls', 'other', 'count', 0),
+    ('calls', 'other', 'count', True),
+    ('subcalls', 'entities', 'failed', 2),
+    ('calls', 'other', 'max_ns', -1),
+    ('calls', 'other', 'max_ns', True),
+    ('calls', 'other', 'max_ns', 15),  # maximum exceeds total
+    ('calls', 'other', 'max_ns', 6),   # total exceeds count * maximum
+    ('calls', 'other', 'exclusive_ns', 13),  # partition unchanged
+    ('calls', 'other', 'exclusive_process_cpu_ns', 2),
+    ('subcalls', 'entities', 'exclusive_ns', 14),
+    ('subcalls', 'entities', 'exclusive_process_cpu_ns', 6),
+    ('calls', 'other', 'exclusive_ns', 15),  # exceeds inclusive total
+    ('subcalls', 'entities', 'exclusive_process_cpu_ns', 10),
+    ('calls', 'other', 'process_cpu_ns', -1),
+    ('calls', 'other', 'exclusive_ns', -1),
+])
+@pytest.mark.parametrize('compressed', [False, True])
+def test_impossible_cost_rejected_at_correct_line(tmp_path, profile, group, label, field, value, compressed):
+    bad = deepcopy(profile)
+    bad[group][label][field] = value
+    with pytest.raises(ValueError, match='Invalid latency record at line 2'):
+        capture(tmp_path, [profile, bad], compressed)
+
+
+def test_zero_duration_and_valid_failed_call(tmp_path):
+    p = ObservationProfile(clock=lambda: 0, cpu_clock=lambda: 0)
+    def fail():
+        raise RuntimeError('failure')
+    with pytest.raises(RuntimeError):
+        p.rpc('other', fail)
+    p.subcall('entities', lambda: None)
+    result = capture(tmp_path, [p.summary()])
+    assert result['reconciled_partitions'] == 1
+    assert result['counts']['observation_calls:other:failed'] == 1
+    assert result['distributions']['observation_exclusive_wall:rpc']['total_ns'] == 0
+
+
+@pytest.mark.parametrize('missing', ['table', 'wall', 'cpu', 'max'])
+def test_missing_legacy_detail_remains_unknown(tmp_path, profile, missing):
+    if missing == 'table':
+        del profile['calls']
+    elif missing == 'max':
+        del profile['calls']['other']['max_ns']
+    else:
+        key = 'exclusive_ns' if missing == 'wall' else 'exclusive_process_cpu_ns'
+        del profile['calls']['other'][key]
+    assert capture(tmp_path, [profile])['reconciled_partitions'] == 1
+
+
+def test_incomplete_partition_remains_unknown(tmp_path, profile):
+    profile['partition_complete'] = False
+    for key in ('wall_partition_ns', 'process_cpu_partition_ns', 'unattributed_wall_ns'):
+        profile[key] = None
+    result = capture(tmp_path, [profile])
+    assert result['incomplete_partitions'] == 1
+    assert result['reconciled_partitions'] == 0
+
+
+def test_legacy_profile_without_attribution_accepts_optional_costs(tmp_path, profile):
+    del profile['attribution_schema']
+    del profile['calls']['other']['exclusive_ns']
+    result = capture(tmp_path, [profile])
+    assert result['legacy_profiles_without_cpu_partition'] == 1
+    assert result['reconciled_partitions'] == 0
