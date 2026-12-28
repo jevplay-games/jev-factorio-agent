@@ -614,13 +614,20 @@ def deferral_capture(tmp_path_factory, request):
     return _capture_deferral(tmp_path_factory.mktemp('deferral'), request.param)
 
 
-def _capture_deferral(tmp_path, mode):
+def _capture_deferral(tmp_path, mode, *, unplaced=False):
     import test_bill_craft_defer as bill
     from jev_factorio.operational_safety import StoragePressure
     from test_hierarchical import CountingModel
     from test_solid_funding_background_terminal import background_loop
 
-    loop, backend = background_loop(tmp_path)
+    target = 'rocket_launch' if mode == 'deadline' else 'automation_science'
+    loop, backend = background_loop(tmp_path, target=target)
+    if mode == 'deadline':
+        from test_capital_investments import scenario, offer, capital
+
+        catalog, world = scenario()
+        spec = offer(catalog, world).materials[capital.MARKER]['spec']
+        backend.state.tick = 4 * spec['investment_ticks']
     if mode == 'background_completion':
         assert loop.step()['background_job']
     previous_state = backend.observe().for_jev()
@@ -654,7 +661,26 @@ def _capture_deferral(tmp_path, mode):
     loop._refresh_goals = lambda observation: None
     step = replace(gather.steps[0], parameters={'resource': 'iron-ore', 'quantity': 3})
     remaining = replace(gather, steps=(step,))
-    loop._work_candidates = lambda observation: ([loop._gather_remainder_plan(remaining, observation), craft], '')
+
+    def candidates(observation):
+        return [loop._gather_remainder_plan(remaining, observation), craft], ''
+
+    if mode == 'deadline':
+        # Leave the real capital frontier between compilation and scheduling.
+        name = spec['machine']
+        data.recipes[name] = catalog.recipes[name]
+        data.machines[name] = catalog.machines[name]
+        if unplaced:
+            spec.update(recipe='electronic-circuit', item='electronic-circuit', role='recipe:electronic-circuit')
+        spec['catalog_sha256'] = capital.catalog_digest(data, spec['recipe'], name)
+        spec['key'] = capital.key_for(spec)
+        machine = backend.state.factory['entities'].get(spec['role'], {})
+        loop.memory.capital_investment = dict(spec=spec, stage='kit' if unplaced else 'verify',
+            started_tick=0, deadline_tick=backend.state.tick, unit_number=machine.get('unit_number'),
+            products_baseline=machine.get('products_finished'))
+        loop._compile_candidates = candidates
+    else:
+        loop._work_candidates = candidates
 
     def stop_before_dispatch(*args):
         raise StoragePressure()
@@ -671,7 +697,7 @@ def _capture_deferral(tmp_path, mode):
     record = loop.step()
     final = asdict(loop.memory)
     d = record['planning_diagnostics']
-    expected = gather.id + ':remainder-quantity:3' if mode in {'commit', 'persistent'} else gather.id
+    expected = gather.id + ':remainder-quantity:3' if mode in {'commit', 'persistent', 'deadline'} else gather.id
     assert d['deferred_plan_ids'] == [expected]
     assert receipt not in final['history']
     assert not funding_history_issues(initial, [record], final)
@@ -927,3 +953,140 @@ def test_capital_completion_at_compilation(tmp_path, early):
         machine['products_finished'] = 2
         event['unit_number'] += 1
         assert issue in funding_history_issues(initial, [record], final)
+
+
+@pytest.mark.parametrize('complete_on_dispatch', [False, True])
+def test_background_partial_gather_keeps_base_id(tmp_path, complete_on_dispatch):
+    from jev_factorio.background import BackgroundWorkLoop
+    from test_factory import machine
+    from test_solid_funding_background_terminal import background_loop
+
+    loop, backend = background_loop(tmp_path, target='rocket_launch')
+    assert loop.step()['background_job']
+    factory = backend.state.factory
+    factory.update(research='study', research_progress=0.0)
+    factory['entities']['utility:lab'] = machine('lab')
+    loop._compile_candidates = lambda state: BackgroundWorkLoop._compile_candidates(loop, state)
+    execute = backend.execute
+
+    def lose_ack(action, parameters):
+        assert action == 'factory_gather'
+        raise TimeoutError()
+
+    initial = asdict(loop.memory)
+    backend.execute = lose_ack
+    rows = [loop.step(), loop.step()]
+    assert rows[-1]['pending']['polls'] == 1
+    backend.state.inventory['copper-ore'] = 1
+    rows.append(loop.step())
+    receipt = rows[-1]['history'][-2]
+    assert receipt['kind'] == 'gather_partial_progress'
+    base = receipt['plan']['id']
+    assert rows[-1]['failure_budgets'][base] == 1
+
+    def finish_gather(action, parameters):
+        if complete_on_dispatch:
+            backend.complete()
+        return execute(action, parameters)
+
+    backend.execute = finish_gather
+    rows.append(loop.step())
+    record = rows[-1]
+    assert (record['background_job'] is None) == complete_on_dispatch
+    assert record['decision']['plan_id'] == base
+    final = asdict(loop.memory)
+    assert not funding_history_issues(initial, rows, final)
+
+    # Even a matching partial receipt cannot give an independent alternative a fresh budget.
+    wrong = base + ':remainder-quantity:' + str(receipt['plan']['steps'][0]['threshold'] - 1)
+    diagnostics = record['planning_diagnostics']
+    for field in ('generated_plan_ids', 'eligible_plan_ids', 'ranked_plan_ids'):
+        diagnostics[field].append(wrong)
+    diagnostics['candidate_frontier'].append(dict(id=wrong, sha256='a' * 64))
+    assert 'solid_funding_ordinary_frontier_unproven' in funding_history_issues(initial, rows, final)
+
+
+@pytest.fixture(scope='module')
+def deadline_capture(tmp_path_factory):
+    return _capture_deferral(tmp_path_factory.mktemp('deadline'), 'deadline')
+
+
+def test_capital_deadline_at_selection(deadline_capture):
+    initial, record, final, base, _ = deepcopy(deadline_capture)
+    investment = initial['capital_investment']
+    key = investment['spec']['key']
+    events = final['history']
+    index = next(i for i, e in enumerate(events) if e['kind'] == 'capital_abandoned')
+    assert events[index]['reason'] == 'bounded_investment_deadline'
+    assert events[index + 1]['kind'] == 'plan_committed'
+    assert record['failure_budgets'][key] == 2
+    assert final['capital_investment'] is None
+
+    # Abandonment evicts the partial receipt only after candidates were compiled.
+    for field in ('generated_plan_ids', 'eligible_plan_ids', 'deferred_plan_ids'):
+        record['planning_diagnostics'][field][0] = base
+    assert 'solid_funding_ordinary_frontier_unproven' in funding_history_issues(initial, [record], final)
+
+
+@pytest.mark.parametrize('change', [
+    'premature', 'wrong_tick', 'wrong_reason', 'wrong_key', 'wrong_unit', 'replaced_machine',
+    'queue', 'attempt', 'background_step', 'transfer_recovery', 'missing_failure', 'extra_failure',
+    'already_exhausted', 'duplicate', 'after_commit', 'counter_regressed', 'completed', 'retained',
+])
+def test_capital_deadline_requires_idle_observed_expiry(deadline_capture, change):
+    initial, record, final, _, _ = deepcopy(deadline_capture)
+    investment = initial['capital_investment']
+    key = investment['spec']['key']
+    events = final['history']
+    index = next(i for i, e in enumerate(events) if e['kind'] == 'capital_abandoned')
+    event = events[index]
+    factory = record['state']['factory']
+    if change == 'premature':
+        investment['deadline_tick'] += 1
+        record['after_state']['tick'] = investment['deadline_tick']
+    elif change == 'wrong_tick':
+        event['tick'] -= 1
+    elif change == 'wrong_reason':
+        event['reason'] = 'step_failure_budget'
+    elif change == 'wrong_key':
+        event['key'] += '-other'
+    elif change == 'wrong_unit':
+        event['unit_number'] += 1
+    elif change == 'replaced_machine':
+        factory['entities'][investment['spec']['role']]['unit_number'] += 1
+    elif change == 'counter_regressed':
+        investment['products_baseline'] += 1
+    elif change == 'completed':
+        factory['entities'][investment['spec']['role']]['products_finished'] += 1
+    elif change == 'retained':
+        record['capital_investment'] = final['capital_investment'] = investment
+    elif change == 'queue':
+        factory['crafting_queue'] = 1
+    elif change in {'attempt', 'background_step', 'transfer_recovery'}:
+        initial[change] = {}
+    elif change in {'missing_failure', 'extra_failure'}:
+        record['failure_budgets'][key] = final['failures'][key] = 1 if change == 'missing_failure' else 3
+    elif change == 'already_exhausted':
+        initial['failures'][key] = 2
+    elif change == 'duplicate':
+        events.insert(index, deepcopy(event))
+        final['history'] = events[-64:]
+    elif change == 'after_commit':
+        events[index], events[index + 1] = events[index + 1], event
+    record['history'] = events[-8:]
+    issues = funding_history_issues(initial, [record], final)
+    assert 'solid_funding_ordinary_frontier_unproven' in issues
+    if change != 'after_commit':
+        assert 'solid_funding_capital_abandonment_unproven' in issues
+
+
+def test_unplaced_capital_deadline_uses_selection_budget(tmp_path):
+    initial, record, final, _, _ = _capture_deferral(tmp_path, 'deadline', unplaced=True)
+    assert initial['capital_investment']['unit_number'] is None
+    key = initial['capital_investment']['spec']['key']
+    diagnostics = record['planning_diagnostics']
+    diagnostics['generated_plan_ids'].append(key)
+    diagnostics['failure_budget_rejections'].append(
+        dict(plan_id=key, reason='plan_failure_budget', failures=2))
+    assert not funding_history_issues(initial, [record], final)
+    assert key not in initial['failures']

@@ -387,7 +387,8 @@ def _bill_deferral_matches(record, selected):
             and _same(start.get('expected_products_after_native_verification'), {step.item: produced}))
 
 
-def _gather_identity_matches(record, plan_id, selected, history, session_id, *, deferred=False):
+def _gather_identity_matches(record, plan_id, selected, history, session_id, *,
+                             deferred=False, background_active=False):
     """Recover the base gather before accepting its failure-budget identity."""
     from .planning.decision_support import _position
     from .planning.factory import FactoryPlanner
@@ -427,6 +428,10 @@ def _gather_identity_matches(record, plan_id, selected, history, session_id, *, 
                 or not _same(selected.steps[0].parameters, step.parameters)):
             return False
         gather = replace(selected, id=base_id)
+    # BackgroundWorkLoop compiles independent work directly while a job owns
+    # the queue. It still uses the observed site and the base failure budget.
+    if background_active:
+        return plan_id == base_id
     return gather_remainder_plan(gather, snapshot, history, session_id).id == plan_id
 
 
@@ -511,6 +516,7 @@ def _ordinary_frontier_matches(record: dict, definition: dict, budgets: dict,
         history = selection_memory.history
         session_id = selection_memory.session_id
 
+    background_active = getattr(selection_memory, 'background_job', None) is not None
     partial_ids = {entry['plan']['id'] for entry in history
                    if entry.get('kind') == 'gather_partial_progress'
                    and isinstance(entry.get('plan'), dict) and isinstance(entry['plan'].get('id'), str)}
@@ -519,7 +525,8 @@ def _ordinary_frontier_matches(record: dict, definition: dict, budgets: dict,
     def budget_matches(plan_id, rejected=None):
         if ((':remainder-quantity:' in plan_id or plan_id in partial_bases or plan_id in deferred)
                 and not _gather_identity_matches(record, plan_id, selected, history, session_id,
-                                                 deferred=plan_id in deferred)):
+                                                 deferred=plan_id in deferred,
+                                                 background_active=background_active)):
             return False
         direct = _budget(budgets, plan_id)
         if direct is None:
@@ -1225,27 +1232,62 @@ def _goal_clears(target, previous, active, record, fresh, pending):
     return goals, current, clear_before, clear_after
 
 
-def _capital_completion(investment, state):
-    """Evidence the first observation can produce for an already bound machine."""
+def _capital_transition(investment, state):
+    """Match the first observation. Production completes before the deadline check."""
     from .planning import capital
 
     if investment is None:
         return None
-    capital.validate_state(investment, state['tick'])
-    baseline = investment['products_baseline']
-    if baseline is None:
-        return None
+    tick = state['tick']
+    capital.validate_state(investment, tick)
     spec = investment['spec']
-    entity = state['factory'].get('entities', {}).get(spec['role'], {})
-    finished = entity.get('products_finished')
-    output = entity.get('output', {}).get(spec['item'], 0)
-    if (entity.get('name') != spec['machine'] or entity.get('recipe') != spec['recipe']
-            or not _same(entity.get('unit_number'), investment['unit_number'])
-            or type(finished) is not int or finished <= baseline
-            or type(output) not in (int, float) or not math.isfinite(output) or output <= 0):
+    unit = investment['unit_number']
+    baseline = investment['products_baseline']
+    entity = state['factory'].get('entities', {}).get(spec['role'])
+    expiry = None
+    if _tick(tick) and tick >= investment['deadline_tick']:
+        expiry = dict(kind='capital_abandoned', key=spec['key'], reason='bounded_investment_deadline',
+                      unit_number=unit, tick=tick)
+    # At ordinary selection there is no pending placement to bind a new unit.
+    if unit is None:
+        return expiry if entity is None else None
+    if (not isinstance(entity, dict) or entity.get('name') != spec['machine']
+            or not _same(entity.get('unit_number'), unit)):
         return None
-    return dict(kind='capital_completed', key=spec['key'], unit_number=investment['unit_number'],
-                recipe=spec['recipe'], products_finished=finished, output=output, tick=state['tick'])
+    if entity.get('recipe') != spec['recipe']:
+        return expiry if baseline is None else None
+    finished = entity.get('products_finished')
+    if finished is None:
+        return expiry  # Missing telemetry leaves the bounded wait in force.
+    if type(finished) is not int or finished < (baseline or 0):
+        return None
+    if baseline is None:
+        return expiry
+    output = entity.get('output', {}).get(spec['item'], 0)
+    if type(output) not in (int, float) or not math.isfinite(output) or output < 0:
+        return None
+    if finished == baseline or output == 0:
+        return expiry
+    return dict(kind='capital_completed', key=spec['key'], unit_number=unit,
+                recipe=spec['recipe'], products_finished=finished, output=output, tick=tick)
+
+
+def _capital_deadline_matches(expected, events, record, memory):
+    """Only the idle capital frontier can abandon an investment before selection."""
+    from .capital_controller import _unresolved_work
+
+    if expected is None or not _same(events, [expected]):
+        return False
+    snapshot = GameSnapshot(**record['state'])
+    key = expected['key']
+    retained = record.get('capital_investment')
+    return (memory.target == memory.active_goal == 'rocket_launch'
+            and record.get('factory_scheduling', 'ready-work') == 'ready-work'
+            and _same(snapshot.factory.get('crafting_queue'), 0)
+            and not _unresolved_work(memory, snapshot)
+            and _budget(memory.failures, key) in (0, 1)
+            and _budget(record.get('failure_budgets'), key) == 2
+            and (retained is None or retained['spec']['key'] != key))
 
 
 def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list[str]:
@@ -1319,6 +1361,7 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
         active_goal = initial.get('active_goal')
         background_job = deepcopy(initial.get('background_job'))
         background_attempt = deepcopy(initial.get('background_attempt'))
+        background_step = initial.get('background_step')
         previous_routes = initial.get('solid_commitments', {})
         from .memory import CampaignMemory, ordinary_history
         previous_history = initial.get('history', [])
@@ -1417,12 +1460,14 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
             precompile = {'goal_completed', 'goal_activated'}
             before_selection = fresh[:fresh.index(ordinary_commits[0])] if ordinary_commits else []
             capital_at_selection = previous_capital
+            selection_budgets = previous_budgets
             if ordinary_commits:
-                completion = _capital_completion(previous_capital, record['state'])
+                transition = _capital_transition(previous_capital, record['state'])
+                capital_completed = transition is not None and transition['kind'] == 'capital_completed'
                 early = [event for event in before_selection if event.get('kind') == 'capital_completed']
-                if completion is not None and _same(early, [completion]):
+                if capital_completed and _same(early, [transition]):
                     precompile.add('capital_completed')
-                elif early or completion is not None:
+                elif early or capital_completed:
                     issues.add('solid_funding_capital_completion_unproven')
             if completed_before_selection:
                 precompile.add('background_job_completed')
@@ -1434,7 +1479,22 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
                         and (kind not in precompile or entry.get('tick') != before_tick)):
                     selection_memory = SimpleNamespace(history=replay_memory.history,
                         session_id=replay_memory.session_id,
-                        status='blocked' if blocked_selection else previous_status)
+                        status='blocked' if blocked_selection else previous_status,
+                        target=initial.get('target'), active_goal=active_goal, failures=previous_budgets,
+                        pending=previous_pending, attempt=previous_attempt, transfer_recovery=recovery,
+                        background_job=dispatch_job,
+                        background_attempt=None if completed_before_selection else background_attempt,
+                        background_step=None if completed_before_selection else background_step)
+                    # The deadline check follows compilation but precedes scheduling.
+                    # Freeze gather receipts before the abandonment can evict one.
+                    abandoned = [e for e in before_selection if e.get('kind') == 'capital_abandoned']
+                    if abandoned:
+                        if (kind == 'capital_abandoned'
+                                and _capital_deadline_matches(transition, abandoned, record, selection_memory)):
+                            selection_budgets = {**selection_budgets, entry['key']: 2}
+                            capital_at_selection = None
+                        else:
+                            issues.add('solid_funding_capital_abandonment_unproven')
                 if kind == 'capital_completed' and kind in precompile:
                     if selection_memory is not None:
                         issues.add('solid_funding_capital_completion_unproven')
@@ -1472,7 +1532,6 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
             # The observer can release funding before an ordinary selection.
             # Replay only those transitions, leaving later dispatch failures out.
             funding_at_selection = working
-            selection_budgets = previous_budgets
             abandoned_keys: set[str] = set()
             for event in _funding_events(record.get('history', [])):
                 event_digest = hashlib.sha256(_encoded(event)).digest()
@@ -1802,6 +1861,7 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
                     seen_attempts.add(value['id'])
             background_job = deepcopy(record.get('background_job'))
             background_attempt = deepcopy(record.get('background_attempt'))
+            background_step = record.get('background_step')
             previous_tick = now
             previous_budgets = current_budgets
             previous_pending = record.get('pending')
