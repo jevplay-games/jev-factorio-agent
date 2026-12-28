@@ -8,7 +8,7 @@ from copy import deepcopy
 from dataclasses import replace
 
 from .fuel_service import coal_capacity
-from .service_policy import ServiceBudget, carried_stock
+from .service_policy import ServiceBudget, carried_stock, finite_number
 
 TRANSFER_ACTIONS = {'factory_insert', 'factory_extract'}
 
@@ -35,11 +35,17 @@ def service_visit(planner, plan, *, max_steps: int = 3):
     role = first.parameters['role']
     cell = {role}
     source = role
+    cell_row = {}
     for row in snapshot.factory.get('output_buffers', {}).get('sources', {}).values():
         group = {row['source'], row.get('chest_role', '')}
         group.update(p['role'] for p in row.get('parts', {}).values())
+        if (row.get('state') == 'proposed' and not row.get('parts')
+                and row.get('chest_role') not in entities
+                and row.get('chest_role') != row['source']):
+            group.discard(row.get('chest_role'))
         if role in group:
             cell, source = group - {''}, row['source']
+            cell_row = row
             break
     producer = entities.get(source, {})
     recipe = planner.catalog.recipes.get(producer.get('recipe', ''), {})
@@ -68,12 +74,18 @@ def service_visit(planner, plan, *, max_steps: int = 3):
                 **budget.summary(), 'steps': 1, 'unit_numbers': [entities[role]['unit_number']]}})
         return plan
 
+    def native_unit(target):
+        unit = entities.get(target, {}).get('unit_number')
+        return unit if type(unit) is int and unit > 0 else None
+
     def add(step):
         parameters = step.parameters or {}
         if step.action not in TRANSFER_ACTIONS or parameters.get('role') not in cell:
             budget.rejections['outside_service_cell'] += 1
             return
-        signature = step.action, parameters['role'], parameters['item']
+        unit = native_unit(parameters['role'])
+        identity = ('unit', unit) if unit is not None else ('role', parameters['role'])
+        signature = step.action, identity, parameters['item']
         if signature in signatures or len(steps) >= max_steps:
             budget.rejections['duplicate_or_step_budget'] += 1
             return
@@ -114,11 +126,42 @@ def service_visit(planner, plan, *, max_steps: int = 3):
                             - view.factory['entities'][source].get('input', {}).get(item, 0)))
             if count > 0:
                 add(planner._transfer(source, item, count).steps[0])
+    # A missing or contradictory cell identity might alias any burner
+    # in the cell. Do not guess which inventory an optional refill would affect.
+    burners = {}
+    unknown_burner = False
+    declarations = [(part.get('role'), part.get('unit_number'))
+                    for part in cell_row.get('parts', {}).values()]
+    if cell_row:
+        declarations.append((cell_row['source'], cell_row.get('source_unit')))
+    for target, declared_unit in declarations:
+        if (type(declared_unit) is not int or declared_unit <= 0
+                or native_unit(target) != declared_unit):
+            unknown_burner = True
+    for target in cell:
+        machine = entities.get(target, {})
+        unit = native_unit(target)
+        if unit is None:
+            unknown_burner = True
+            continue
+        name = machine.get('name', '')
+        fuel = machine.get('fuel', {})
+        count = fuel.get('coal', 0) if isinstance(fuel, dict) else None
+        burners.setdefault(unit, []).append((name, count))
+
     for target in sorted(cell):
         machine = entities.get(target, {})
         name = machine.get('name', '')
         if not (planner.catalog.machines.get(name, {}).get('burner') or name in {
                 'boiler', 'burner-inserter', 'burner-mining-drill'}):
+            continue
+        unit = native_unit(target)
+        readings = burners.get(unit, [])
+        if (unknown_burner or not readings
+                or any(reading != readings[0] for reading in readings)
+                or any(not finite_number(count) or count < 0
+                       for _, count in readings)):
+            budget.rejections['ambiguous_fuel_identity_or_reading'] += 1
             continue
         low, maximum = (2, 5) if name in {'burner-inserter', 'burner-mining-drill'} else (5, 50)
         fuel = machine.get('fuel', {}).get('coal', 0)
@@ -168,7 +211,7 @@ def service_visit(planner, plan, *, max_steps: int = 3):
     if len(steps) == 1:
         if getattr(snapshot, '_campaign_diagnostics', False):
             return replace(plan, materials={**(plan.materials or {}), 'service_visit': {
-                **diagnostics, 'steps': 1, 'unit_numbers': [entities[role]['unit_number']]}})
+                **diagnostics, 'steps': 1, 'unit_numbers': [entities[role].get('unit_number')]}})
         return plan
     identity = [{k: v for k, v in s.parameters.items() if k != 'receipt'}
                 | {'action': s.action} for s in steps]
@@ -176,7 +219,7 @@ def service_visit(planner, plan, *, max_steps: int = 3):
     result = replace(plan, id=f'service:{source}:{digest}', steps=tuple(steps),
                    materials={**(plan.materials or {}), 'service_visit': {
                        **diagnostics, 'steps': len(steps),
-                       'unit_numbers': [entities[s.parameters['role']]['unit_number'] for s in steps],
+                       'unit_numbers': [entities[s.parameters['role']].get('unit_number') for s in steps],
                        'paid_stock_now': {item: admitted_stock[item] for item in sorted(
                            {item for step in steps for item in (step.costs or {})})}}},
                    description=f'Service {source} in {len(steps)} individually verified transfers. '
