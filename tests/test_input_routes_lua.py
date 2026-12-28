@@ -59,6 +59,30 @@ def test_reattachment_preserves_single_observer_and_receipts(tmp_path):
     execute('local cell=build_all(); local before=placements\n' + adapter + '\npulse();pulse();pulse();assert(cell.flow and placements==before)', tmp_path)
 
 
+def test_receipt_collision_rejected_before_preparation_and_placement(tmp_path):
+    execute('''
+        local row=campaign.observe().input_routes.sources["recipe:iron-plate"]
+        local p={source=row.source,layout=row.layout,part="inserter",receipt="used",reserve_belts=20}
+        local other={parts={drill={receipt="used"}}}
+        storage.input_routes.cells["recipe:copper-plate"]=other
+        local before=stock["burner-inserter"]
+        assert(not pcall(campaign.prepare_input_route,p))
+        assert(not storage.input_routes.cells[row.source] and placements==0 and stock["burner-inserter"]==before)
+        storage.input_routes.cells["recipe:copper-plate"]=nil
+        campaign.prepare_input_route(p)
+        storage.input_routes.cells["recipe:copper-plate"]=other
+        player.position=row.steps[1].position
+        assert(not pcall(campaign.build_input_route,p))
+        assert(placements==0 and stock["burner-inserter"]==before)
+        p.receipt="fresh"
+        campaign.build_input_route(p)
+        storage.input_routes.cells["recipe:copper-plate"]=nil
+        local observed=campaign.observe().input_routes.sources[row.source]
+        assert(observed.parts.inserter.receipt=="fresh" and placements==1)
+        assert(stock["burner-inserter"]==before-1)
+    ''', tmp_path)
+
+
 @pytest.mark.parametrize("background", [False, True])
 def test_composed_output_input_reattachment_preserves_bounded_chain(background):
     runtime = pytest.importorskip("lupa").LuaRuntime()

@@ -272,8 +272,16 @@ local function kit(cell, reserve)
     end
     for name,count in pairs(need) do assert(fair.actor().get_item_count(name)>=count,"Incomplete route kit or science reserve") end
 end
+local function unused_receipt(receipt)
+    for _,cell in pairs(r.cells) do
+        for _,part in pairs(cell.parts) do
+            assert(part.receipt~=receipt,"Input receipt already used")
+        end
+    end
+end
 campaign.prepare_input_route=function(p)
     parameters(p)
+    unused_receipt(p.receipt)
     assert(not storage.mining_outposts or not storage.mining_outposts.cells[ores[p.source]],
         "An ore outpost is already committed")
     local cell=r.cells[p.source] or r.offers[p.source]
@@ -289,6 +297,7 @@ campaign.prepare_input_route=function(p)
 end
 campaign.build_input_route=function(p)
     parameters(p)
+    unused_receipt(p.receipt)
     assert(not storage.mining_outposts or not storage.mining_outposts.cells[ores[p.source]],
         "An ore outpost is already committed")
     local cell=r.cells[p.source]
