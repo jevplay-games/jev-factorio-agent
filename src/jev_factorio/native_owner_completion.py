@@ -21,6 +21,54 @@ def _input_built(parts: dict) -> bool:
             and parts.keys() == {'inserter', 'drill', *(f'belt:{i}' for i in range(1, belts + 1))})
 
 
+def _check_furnace_identities(memory: CampaignMemory) -> None:
+    """Reconcile furnace references across owners before checking their parts."""
+    furnaces: dict[str, int] = {}
+    components = []
+
+    def bind(role: str, unit: int) -> None:
+        if furnaces.setdefault(role, unit) != unit:
+            raise CompletionRefused("Retained routes disagree on the furnace for a role")
+
+    for field in ('input_commitments', 'output_commitments'):
+        for source, route in getattr(memory, field, {}).items():
+            bind(source, route['source_unit'])
+            components.extend(route['parts'].values())
+    for source, project in getattr(memory, 'successor_projects', {}).items():
+        bind(source, project['source_unit'])
+        bind('recipe:' + source.removeprefix('growth:'), project['predecessor_unit'])
+        receipt = memory.successor_receipts[source]
+        components.extend(receipt['input'].values())
+        components.extend(receipt['output'].values())
+
+    # Each coal source already matches a solid corridor with the same target.
+    for route in getattr(memory, 'solid_commitments', {}).values():
+        target = route['target']
+        if target['name'] in ('stone-furnace', 'steel-furnace'):
+            bind(target['role'], target['unit_number'])
+        else:
+            components.append(target)
+        components.append(route['source'])
+        components.extend(route['parts'].values())
+    for field in ('coal_commitments', 'outpost_commitments'):
+        for saved in getattr(memory, field, {}).values():
+            components.extend(saved['parts'].values())
+
+    units = set(furnaces.values())
+    if len(units) != len(furnaces):
+        raise CompletionRefused("Different furnace roles claim the same unit")
+    if any(part['unit_number'] in units or part['role'] in furnaces for part in components):
+        raise CompletionRefused("A route component reuses a furnace identity")
+    if memory.connector_ownership is not None:
+        for route in memory.connector_ownership['routes'].values():
+            for side in ('source', 'target'):
+                role, unit = route[side], route[side + '_unit']
+                if (role in furnaces or unit in units) and furnaces.get(role) != unit:
+                    raise CompletionRefused("Connector endpoint disagrees with a retained furnace")
+            if any(cell['unit_number'] in units for cell in route['cells']):
+                raise CompletionRefused("A connector cell reuses a furnace unit")
+
+
 def _check_construction(memory: CampaignMemory) -> None:
     if memory.connector_ownership is not None:
         for route in memory.connector_ownership['routes'].values():
@@ -44,14 +92,16 @@ def _check_construction(memory: CampaignMemory) -> None:
     if any(mining_outposts.remaining_kit(saved) for saved in
            getattr(memory, 'outpost_commitments', {}).values()):
         raise CompletionRefused("Mining outpost construction remains unfinished")
+    # The typed loader validates successor output ownership only when the
+    # output-buffer extension is present, even for an empty ordinary owner map.
+    if hasattr(memory, 'successor_schema') and not hasattr(memory, 'output_buffers_schema'):
+        raise CompletionRefused("Successor checkpoint lacks output-buffer ownership")
     projects = getattr(memory, 'successor_projects', {})
     inputs = getattr(memory, 'input_commitments', {})
     outputs = getattr(memory, 'output_commitments', {})
     for source, saved in inputs.items():
         if not _input_built(saved['parts']):
             raise CompletionRefused("Input route construction remains unfinished")
-        if source in outputs and saved['source_unit'] != outputs[source]['source_unit']:
-            raise CompletionRefused("Input and output routes identify different furnaces")
         if source in successors.ROLES and source not in projects:
             raise CompletionRefused("Growth input lacks a successor project")
     if any(saved['parts'].keys() != output_buffers.PARTS.keys() for saved in outputs.values()):
@@ -59,10 +109,8 @@ def _check_construction(memory: CampaignMemory) -> None:
     for source, project in projects.items():
         receipt = memory.successor_receipts.get(source)
         if (project['status'] != 'qualified' or not receipt
-                or not project['source_unit'] or project['source_unit'] == project['predecessor_unit']
+                or not project['source_unit']
                 or not _input_built(receipt['input'])
-                or any(part['unit_number'] == project['predecessor_unit']
-                       for part in receipt['input'].values())
                 or receipt['output'].keys() != output_buffers.PARTS.keys()):
             raise CompletionRefused("Successor project remains unresolved")
         if source in inputs and inputs[source] != {
@@ -76,6 +124,7 @@ def _check_construction(memory: CampaignMemory) -> None:
         )
         if receipt['use']['input_layout'] != receipt['input_layout']:
             raise CompletionRefused("Successor proof belongs to another input route")
+    _check_furnace_identities(memory)
 
 
 def check_completion(checkpoint_path: Path, decision_bytes: bytes,

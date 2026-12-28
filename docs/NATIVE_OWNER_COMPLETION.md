@@ -30,17 +30,22 @@ disposition is terminal. Coal and solid funding and capital investments must
 be released or reconciled. Funding can clear after the first paid component.
 Each retained connector must be complete with no pending cell. The preflight
 checks solid routes, coal sources, mining outposts, input routes and output
-buffers for missing parts. Input and output routes retained for the same
-role must identify the same furnace. Each coal source must have exactly
-one corridor matching its paid wooden chest, including the chest inventory
-and empty recipe, as well as its destination, item and planned steps. In a coal
-treatment, each retained dedicated corridor also requires its complete
-source bundle.
+buffers for missing parts. Each furnace role must identify one distinct unit
+across input routes, output buffers, successor projects and fuel corridors.
+Connector endpoints that reference those furnaces must agree on role and unit.
+No route component or connector cell may reuse a furnace identity.
 
-Successor projects must be qualified with complete input and output receipts.
-No paid part may reuse the predecessor furnace unit.
-Any retained growth input must match its project's source unit, layout and
-paid parts. The preflight checks the craft job's exact recipe yield. Only
+Each coal source must have exactly one corridor matching its paid wooden
+chest, including the chest inventory and empty recipe, as well as its
+destination, item and planned steps. In a coal treatment, each retained
+dedicated corridor also requires its complete source bundle.
+
+Successor checkpoints require the output-buffer extension even when there
+are no ordinary output buffers. Projects must be qualified with complete
+input and output receipts. The predecessor must match any retained route
+for the corresponding recipe role, such as `recipe:iron-plate` for
+`growth:iron-plate`. Any retained growth input must match its project's source
+unit, layout and paid parts. The preflight checks the craft job's exact recipe yield. Only
 plates consumed directly by the recipe count toward the claim, up to the
 batch debit and the 200-plate trial limit. The preflight compares the
 production window with the project start, craft completion and checkpoint

@@ -323,6 +323,134 @@ def test_successor_input_cannot_reuse_predecessor(tmp_path, part):
     unchanged(path, raw, value, allowed=False)
 
 
+def check_retained_owners(tmp_path, value, *, allowed):
+    value['status'] = 'completed'
+    path = tmp_path / 'checkpoint.json'
+    raw = save(path, value)
+    # Each capture passes the typed loader on its own.
+    load_checkpoint_bytes(raw, value['session_id'], value['target'], checkpoint_path=path)
+    unchanged(path, raw, value, allowed=allowed)
+
+
+@pytest.mark.parametrize('part', [None, 'chest', 'inserter'])
+def test_successor_requires_output_extension(tmp_path, part):
+    from test_acceptance_regression_gates import successor_boundary, GROWTH
+
+    value, _ = successor_boundary()
+    del value['output_buffers_schema'], value['output_commitments']
+    if part:
+        predecessor = value['successor_projects'][GROWTH]['predecessor_unit']
+        value['successor_receipts'][GROWTH]['output'][part]['unit_number'] = predecessor
+    check_retained_owners(tmp_path, value, allowed=False)
+
+
+@pytest.mark.parametrize('family', ['input', 'output'])
+@pytest.mark.parametrize('unit, allowed', [(500, True), (3000, False)])
+def test_successor_predecessor_matches_recipe_route(tmp_path, family, unit, allowed):
+    from test_acceptance_regression_gates import successor_boundary
+    from test_cross_family_paid_identity import _input_memory, _output_owner
+
+    value, _ = successor_boundary()
+    if family == 'output':
+        value['output_commitments'] = _output_owner(source='recipe:iron-plate', source_unit=unit)
+    else:
+        route = _input_memory().input_commitments['recipe:iron-plate']
+        route.update(source_unit=unit, layout=f'input:{unit}:1')
+        for number, (part, paid) in enumerate(route['parts'].items(), 4000):
+            paid.update(unit_number=number, role=f'old:{part}', receipt=f'old:{part}')
+        value['input_commitments']['recipe:iron-plate'] = route
+    check_retained_owners(tmp_path, value, allowed=allowed)
+
+
+@pytest.mark.parametrize('source_unit, chest_unit, allowed', [
+    (3000, 3100, True), (3000, 17, False), (100, 3100, False), (17, 3100, False),
+])
+def test_cross_role_furnace_identity(tmp_path, source_unit, chest_unit, allowed):
+    from test_cross_family_paid_identity import _input_memory, _output_owner
+
+    memory = _input_memory()  # Iron furnace 17, paid input inserter 100.
+    memory.output_commitments = _output_owner(source_unit=source_unit, unit_start=chest_unit)
+    check_retained_owners(tmp_path, asdict(memory), allowed=allowed)
+
+
+@pytest.mark.parametrize('source_unit, chest_unit, allowed', [
+    (3000, 3100, True), (3000, 500, False), (100, 3100, False), (500, 3100, False),
+])
+def test_successor_furnaces_and_parts_are_distinct_from_other_routes(
+        tmp_path, source_unit, chest_unit, allowed):
+    from test_acceptance_regression_gates import successor_boundary
+    from test_cross_family_paid_identity import _output_owner
+
+    value, _ = successor_boundary()  # Predecessor 500, paid input inserter 100.
+    value['output_commitments'] = _output_owner(source_unit=source_unit, unit_start=chest_unit)
+    check_retained_owners(tmp_path, value, allowed=allowed)
+
+
+def test_input_component_cannot_claim_furnace_role(tmp_path):
+    from test_cross_family_paid_identity import _input_memory
+
+    memory = _input_memory()
+    route = memory.input_commitments['recipe:iron-plate']
+    route['parts']['drill']['role'] = 'recipe:iron-plate'
+    check_retained_owners(tmp_path, asdict(memory), allowed=False)
+
+
+@pytest.mark.parametrize('family', ['outpost', 'solid', 'source', 'target'])
+def test_non_furnace_components_cannot_claim_furnace_unit(tmp_path, family):
+    from test_cross_family_paid_identity import _outpost_memory, _output_owner, _solid_memory
+
+    if family == 'outpost':
+        memory = _outpost_memory()
+        component = memory.outpost_commitments['iron-ore']['parts']['chest']
+    else:
+        memory = _solid_memory()
+        route = next(iter(memory.solid_commitments.values()))
+        component = route['parts']['receive'] if family == 'solid' else route[family]
+    memory.output_commitments = _output_owner(source_unit=component['unit_number'])
+    check_retained_owners(tmp_path, asdict(memory), allowed=False)
+
+
+@pytest.mark.parametrize('source, unit, cell, allowed', [
+    ('utility:boiler', 11, 17, False), ('utility:boiler', 17, 200, False),
+    ('recipe:iron-plate', 11, 200, False), ('recipe:iron-plate', 17, 200, True),
+])
+def test_connector_furnace_references(tmp_path, source, unit, cell, allowed):
+    from jev_factorio.planning.connection_identity import connection_key
+    from test_connector_checkpoint import fixture, reconcile
+    from test_cross_family_paid_identity import _input_memory
+
+    owner, snapshot, native = fixture(unit=cell)
+    reconcile(owner, snapshot, native, resume=True)
+    routes = owner.connector_ownership['routes']
+    _, route = routes.popitem()
+    route.update(source=source, source_unit=unit)
+    route['id'] = connection_key(route)
+    routes[route['id']] = route
+    memory = _input_memory()
+    memory.session_id = snapshot.session_id
+    memory.connector_ownership = owner.connector_ownership
+    check_retained_owners(tmp_path, asdict(memory), allowed=allowed)
+
+
+@pytest.mark.parametrize('collision', [None, 'target', 'chest', 'drill'])
+def test_coal_corridor_furnace_identity(tmp_path, collision):
+    from coal_supply_fixtures import full
+    from jev_factorio import coal_supply, solid_routes
+    from test_cross_family_paid_identity import _coal_memory_with_shared_solid_endpoint, _output_owner
+
+    memory, _ = _coal_memory_with_shared_solid_endpoint()
+    state = full()
+    memory.coal_commitments = {key: coal_supply.commitment(row)
+                               for key, row in coal_supply.sources(state).items()}
+    memory.solid_commitments = {key: solid_routes.commitment(row)
+                                for key, row in solid_routes.routes(state).items()}
+    bundle = memory.coal_commitments['alpha']
+    unit = bundle['parts'][collision]['unit_number'] if collision in ('chest', 'drill') else 3000
+    chest = bundle['target']['unit_number'] if collision == 'target' else 3100
+    memory.output_commitments = _output_owner(source_unit=unit, unit_start=chest)
+    check_retained_owners(tmp_path, asdict(memory), allowed=collision is None)
+
+
 def test_capital_hold_and_release(tmp_path):
     from test_capital_investments import Backend, scenario, make_loop, offer
 
