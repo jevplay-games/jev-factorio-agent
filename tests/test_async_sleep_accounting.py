@@ -1,0 +1,204 @@
+"""Async waits retain known counts without measuring cross-thread gaps."""
+import asyncio
+import math
+import threading
+from types import SimpleNamespace
+
+import pytest
+import requests
+
+import jev_factorio.iteration_timing as timing
+import jev_factorio.loop as loop_module
+import jev_factorio.planning.scheduling as scheduling
+from jev_factorio.setup_timing import SetupTiming
+
+
+class Controller(loop_module.AgentLoop):
+    async_decisions = True
+    profile_latency = True
+    tick_seconds = 2
+    terminal = False
+
+    def __init__(self, outcomes=()):
+        self.outcomes = iter(outcomes)
+        self.previous = []
+
+    @timing.profiled_iteration
+    def step(self):
+        self.previous.append(timing.previous_timing(self))
+        outcome = next(self.outcomes, None)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        if outcome == 'terminal':
+            self.terminal = True
+        return {'outcome': outcome}
+
+    async def step_async(self):
+        return await asyncio.to_thread(self.step)
+
+
+def check_gap(value, calls, failed, requested):
+    timing.validate_timing(value)
+    gap = value['gap']
+    assert (gap['sleep_calls'], gap['sleep_failed'], gap['requested_sleep_ns']) == (
+        calls, failed, requested)
+    assert gap['complete'] is False
+    assert all(gap[key] is None for key in ('total_ns', 'intentional_sleep_ns', 'other_gap_ns'))
+
+
+def final(loop):
+    capture = SetupTiming(None)
+    capture.capture_final_iteration(loop)
+    assert capture.valid and capture.final_iteration is not None
+    return capture.final_iteration
+
+
+@pytest.fixture
+def controlled(monkeypatch):
+    # The only clocks used by the ledger belong to the worker that creates it.
+    original = timing.Ledger
+    violations = []
+    def ledger():
+        owner = threading.get_ident()
+        def clock():
+            if threading.get_ident() != owner:
+                violations.append(True)
+            return 100
+        return original(clock=clock, cpu_clock=clock, thread_clock=clock)
+    monkeypatch.setattr(timing, 'Ledger', ledger)
+    monkeypatch.setattr(scheduling, 'poll_delay', lambda loop: 3)
+    waits = []
+    async def sleep(delay):
+        waits.append(delay)
+    monkeypatch.setattr(loop_module, '_async_interruptible_sleep', sleep)
+    yield waits
+    assert not violations
+
+
+def test_steps_and_final_capture_use_actual_recovery_delay(controlled):
+    loop = Controller()
+    loop.persistent_recovery_wait_seconds = lambda: 5
+    asyncio.run(loop.run_async(steps=2))
+    assert controlled == [5, 5]
+    assert loop.previous[0] is None
+    check_gap(loop.previous[1], 1, 0, 5_000_000_000)
+    check_gap(final(loop), 1, 0, 5_000_000_000)
+
+
+def test_cancelled_sleep_records_failure_and_propagates(controlled, monkeypatch):
+    loop = Controller()
+    async def scenario():
+        entered = asyncio.Event()
+        async def sleep(delay):
+            entered.set()
+            await asyncio.Event().wait()
+        monkeypatch.setattr(loop_module, '_async_interruptible_sleep', sleep)
+        task = asyncio.create_task(loop.run_async(steps=2))
+        await entered.wait()
+        task.cancel('interrupted')
+        with pytest.raises(asyncio.CancelledError, match='interrupted'):
+            await task
+    asyncio.run(scenario())
+    check_gap(final(loop), 1, 1, 3_000_000_000)
+
+
+@pytest.mark.parametrize('terminal', [True, False])
+def test_terminal_and_owner_gate_exit_without_sleep(controlled, terminal):
+    loop = Controller(['terminal'] if terminal else [])
+    if terminal:
+        asyncio.run(loop.run_async(until_complete=True))
+    else:
+        asyncio.run(loop.run_async(steps=2, after_step=lambda *args: False))
+    assert controlled == []
+    check_gap(final(loop), 0, 0, 0)
+
+
+def test_retry_uses_deadline_clipped_delay_and_failed_iteration(controlled, monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(loop_module, 'time', SimpleNamespace(monotonic=lambda: now[0]))
+    async def sleep(delay):
+        controlled.append(delay)
+        now[0] += delay
+    monkeypatch.setattr(loop_module, '_async_interruptible_sleep', sleep)
+    loop = Controller([requests.ConnectionError('transient')])
+    asyncio.run(loop.run_async(steps=2, duration_seconds=7))
+    assert controlled == [7]
+    value = final(loop)
+    assert value['status'] == 'error'
+    check_gap(value, 1, 0, 7_000_000_000)
+
+
+def test_retry_sleep_is_attached_to_failed_iteration(controlled, monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(loop_module, 'time', SimpleNamespace(monotonic=lambda: now[0]))
+    async def sleep(delay):
+        controlled.append(delay)
+        now[0] += delay
+    monkeypatch.setattr(loop_module, '_async_interruptible_sleep', sleep)
+    loop = Controller([requests.ConnectionError('transient'), None])
+    asyncio.run(loop.run_async(steps=1, duration_seconds=40))
+    assert controlled == [30, 3]
+    assert loop.previous[1]['status'] == 'error'
+    check_gap(loop.previous[1], 1, 0, 30_000_000_000)
+    check_gap(final(loop), 1, 0, 3_000_000_000)
+
+
+def test_disabled_profiling_adds_no_timing_state(controlled):
+    loop = Controller()
+    loop.profile_latency = False
+    asyncio.run(loop.run_async(steps=2))
+    assert controlled == [3, 3]
+    assert not hasattr(loop, '_timing_pending')
+    assert not hasattr(loop, '_timing_index')
+
+
+def test_disabling_profiling_does_not_change_previous_iteration(controlled):
+    loop = Controller()
+    async def scenario():
+        await loop.run_async(steps=1)
+        before = final(loop)
+        loop.profile_latency = False
+        await loop.run_async(steps=1)
+        assert final(loop) == before
+    asyncio.run(scenario())
+    check_gap(final(loop), 1, 0, 3_000_000_000)
+
+
+def test_oversized_tick_rejected_before_step(controlled):
+    loop = Controller()
+    loop.tick_seconds = 10_000_000_000
+    with pytest.raises(ValueError, match='signed 64-bit nanoseconds'):
+        asyncio.run(loop.run_async(steps=1))
+    assert not loop.previous and not controlled
+
+
+def test_oversized_dynamic_delay_rejected_before_sleep(controlled):
+    loop = Controller()
+    loop.persistent_recovery_wait_seconds = lambda: 10_000_000_000
+    with pytest.raises(ValueError, match='signed 64-bit nanoseconds'):
+        asyncio.run(loop.run_async(steps=1))
+    assert not controlled
+    check_gap(final(loop), 0, 0, 0)
+
+
+def test_cancelled_sleep_at_largest_representable_float_delay(controlled, monkeypatch):
+    delay = math.nextafter(2**63 / 1e9, 0.0)
+    assert round(delay * 1e9) <= 2**63 - 1
+    assert round(math.nextafter(delay, math.inf) * 1e9) > 2**63 - 1
+    loop = Controller()
+    loop.tick_seconds = delay
+    monkeypatch.setattr(scheduling, 'poll_delay', lambda loop: delay)
+    async def scenario():
+        entered = asyncio.Event()
+        async def sleep(value):
+            assert value == delay
+            entered.set()
+            await asyncio.Event().wait()
+        monkeypatch.setattr(loop_module, '_async_interruptible_sleep', sleep)
+        task = asyncio.create_task(loop.run_async(steps=1))
+        await entered.wait()
+        task.cancel('interrupted')
+        with pytest.raises(asyncio.CancelledError, match='interrupted'):
+            await task
+    asyncio.run(scenario())
+    check_gap(final(loop), 1, 1, round(delay * 1e9))
