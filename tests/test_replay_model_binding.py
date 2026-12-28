@@ -1,4 +1,5 @@
 """Model response identity binding in genuine sealed mock traces."""
+import copy
 import json
 
 import pytest
@@ -106,4 +107,79 @@ def test_incomplete_request_has_no_response(tmp_path):
     report, call, codes = audit(path)
     assert report.status == "incomplete", codes
     assert "unfinished_model_call" in codes
+    assert call["response"] is None
+
+
+@pytest.mark.parametrize("side", ["model_request", "model_response"])
+def test_payload_session_conflict_with_null_envelope(tmp_path, side):
+    path = capture(tmp_path)
+    def change(rows):
+        event = get(rows, side)
+        event["session_id"] = None
+        event["payload"]["session_id"] = "another-session"
+    rewrite(path, change)
+    report, call, codes = audit(path)
+    assert report.status == "invalid"
+    assert "model_session_conflict" in codes
+    assert "invalid_model_reference" in codes
+    assert call["response"] is None
+
+
+@pytest.mark.parametrize("first", ["matching", "observation", "context", "decision"])
+def test_duplicate_responses_make_call_unavailable(tmp_path, first):
+    path = capture(tmp_path)
+    def change(rows):
+        response = get(rows, "model_response")
+        duplicate = copy.deepcopy(response)
+        if first == "observation":
+            response["payload"]["observation_id"] = get(rows, "observation")["payload"]["observation_id"]
+        elif first == "context":
+            response["payload"]["session_id"] = "another-session"
+        elif first == "decision":
+            response["payload"]["decision_id"] = "another-decision"
+            response["correlation"]["decision_id"] = "another-decision"
+        rows.insert(rows.index(response) + 1, duplicate)
+    rewrite(path, change)
+    report, call, codes = audit(path)
+    assert report.status == "invalid"
+    assert "duplicate_model_result" in codes
+    assert "invalid_model_reference" in codes
+    assert call["response"] is None
+
+
+@pytest.mark.parametrize("side", ["model_request", "model_response"])
+def test_payload_session_with_null_envelope_can_match(tmp_path, side):
+    path = capture(tmp_path)
+    rewrite(path, lambda rows: get(rows, side).__setitem__("session_id", None))
+    report, call, codes = audit(path)
+    assert report.status == "incomplete", codes
+    assert "unknown_model_session" not in codes
+    assert call["response"] is not None
+
+
+def test_invalid_payload_session_is_not_accepted(tmp_path):
+    path = capture(tmp_path)
+    def change(rows):
+        response = get(rows, "model_response")
+        response["session_id"] = None
+        response["payload"]["session_id"] = ["invalid"]
+    rewrite(path, change)
+    report, call, codes = audit(path)
+    assert report.status == "invalid"
+    assert "invalid_causal_identity" in codes
+    assert "invalid_model_reference" in codes
+    assert call["response"] is None
+
+
+def test_later_context_conflict_revokes_accepted_response(tmp_path):
+    path = capture(tmp_path)
+    def change(rows):
+        response = get(rows, "model_response")
+        duplicate = copy.deepcopy(response)
+        duplicate["payload"]["session_id"] = "another-session"
+        rows.insert(rows.index(response) + 1, duplicate)
+    rewrite(path, change)
+    report, call, codes = audit(path)
+    assert report.status == "invalid"
+    assert {"context_conflict", "duplicate_model_result", "invalid_model_reference"} <= codes
     assert call["response"] is None
