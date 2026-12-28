@@ -832,6 +832,7 @@ class Monitor:
         # None until the first observation; research already done then has no known tick.
         self.research_seen: dict[str, int | None] | None = None
         self.research_seen_version: str | None = None
+        self._research_unversioned: set[str] = set()
         # Once an explicit gap is seen, a run/log reset alone cannot make an
         # older sidecar current again; a coherent observation clears this latch.
         self._research_observation_incomplete = False
@@ -848,6 +849,7 @@ class Monitor:
         if event["run_id"] != self.last_run:
             self.view, self.last_seq, self.research_seen = {}, 0, None
             self.research_seen_version = None
+            self._research_unversioned.clear()
             self.events.clear()
             self.last_run = event["run_id"]
         if event["seq"] <= self.last_seq:
@@ -994,13 +996,22 @@ class Monitor:
             # Missing version fields do not erase a previously observed identity.
             if version != self.research_seen_version:
                 self.research_seen = None
+            elif self.research_seen is not None:
+                # Legacy additions cannot supply ticks or completion evidence
+                # for a later explicitly versioned observation.
+                for name in self._research_unversioned:
+                    self.research_seen.pop(name, None)
+            self._research_unversioned.clear()
             self.research_seen_version = version
         first = self.research_seen is None
         seen = self.research_seen = {} if first else self.research_seen
         for tech in researched[:research_catalog.MAX_TECHNOLOGIES]:
             if (isinstance(tech, str) and research_catalog.NAME.match(tech)
                     and len(seen) < research_catalog.MAX_TECHNOLOGIES):
-                seen.setdefault(tech, None if first else tick)
+                if tech not in seen:
+                    seen[tech] = None if first else tick
+                    if version is None:
+                        self._research_unversioned.add(tech)
 
     def _mark_reconstruction_gap(self) -> None:
         """Drop current-view claims until a new full record re-establishes them."""
@@ -1029,6 +1040,7 @@ class Monitor:
                 self.events.clear()
                 self.view, self.last_run, self.last_seq, self.research_seen = {}, None, 0, None
                 self.research_seen_version = None
+                self._research_unversioned.clear()
                 self._dashboard_decoder.reset()
                 self._legacy_decoder.reset()
                 self.reconstruction_status = "waiting_for_anchor"
@@ -1159,7 +1171,9 @@ class Monitor:
                                                   and has_coherent_mission_projection(state)))))
         milestones = summary.pop("milestones")
         status = "observation incomplete" if self._research_observation_incomplete else "ok"
-        identity_version = history_version if source == "telemetry-history" else observed_version
+        identity_version = observed_version
+        if source == "telemetry-history":
+            identity_version = None if self._research_unversioned else history_version
         return dict(summary, status=status, source=source,
                     version_identity=("catalog-only" if source == "catalog" else
                                       "matched" if identity_version == tree.version else "unknown")), milestones
