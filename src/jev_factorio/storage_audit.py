@@ -163,9 +163,8 @@ def _validate_sample(sample: dict) -> None:
                 raise ValueError("Malformed resolved inventory root path")
             # Only intermediate components can be links. A final .. is
             # special because it selects the parent after link resolution.
-            if os.name == "posix" and path.name != "..":
-                if target.name != path.name or (path.parent == Path("/") and target != path):
-                    raise ValueError("Invalid resolved inventory root path")
+            if os.name == "posix" and path.name != ".." and target.name != path.name:
+                raise ValueError("Invalid resolved inventory root path")
             resolved.append(target)
         for field in ("device", "allocated_bytes", "logical_bytes", "entries",
                       "errors", "cross_filesystem_skips"):
@@ -192,17 +191,24 @@ def _validate_sample(sample: dict) -> None:
     if resolved and len(resolved) != len(roots):
         raise ValueError("Missing resolved inventory root path")
     _check_overlap(resolved)
-    # A supplied root and every resolved target are known non-symlink
-    # directories. Preserve parent steps after all other components.
-    directories = seen_paths | set(resolved) | {Path("/")}
+    # Every ancestor of a resolved target is a real directory. Only
+    # intermediate components of supplied paths can still be symlinks.
+    targets = set(resolved)
+    resolved_parents = {parent for target in targets for parent in target.parents}
+    canonical = targets | resolved_parents | {Path("/")}
+    directories = seen_paths | canonical
     reduced = [_reduce_known_parents(path, directories) for path in supplied]
     if len(set(reduced)) != len(reduced) or any(
             _overlaps_named_root(path, set(reduced) - {path}) for path in reduced):
         raise ValueError("Overlapping inventory root paths")
-    for i, path in enumerate(reduced):
-        for j, target in enumerate(resolved):
-            if i != j and (path == target or _overlaps_named_root(path, {target})):
-                raise ValueError("Overlapping inventory root paths")
+    for path, own_target in zip(reduced, resolved):
+        other_targets = targets - {own_target}
+        if (path in resolved_parents or path in other_targets
+                or _overlaps_named_root(path, other_targets)):
+            raise ValueError("Overlapping inventory root paths")
+        # With a canonical parent, the final non-symlink root must resolve to itself.
+        if os.name == "posix" and path.parent in canonical and path != own_target:
+            raise ValueError("Invalid resolved inventory root path")
     limit_reached = False
     for name in sorted(roots):
         row = roots[name]

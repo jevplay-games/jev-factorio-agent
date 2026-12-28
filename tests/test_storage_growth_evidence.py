@@ -513,6 +513,57 @@ def test_supplied_path_cannot_be_direct_child_of_other_target(samples, side, rev
         growth(before, after)
 
 
+@pytest.mark.parametrize("side", [0, 1])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("nested,step_back", [("", False), ("one/two", False), ("one/two", True)])
+def test_resolved_target_cannot_be_under_another_supplied_root(tmp_path, side, reverse, nested, step_back):
+    data = tmp_path.resolve() / "srv" / "data"
+    archive = tmp_path / "archive" / "data"
+    archive.mkdir(parents=True)
+    (data / nested / "logs").mkdir(parents=True)
+    alias = tmp_path / "alias"
+    alias.symlink_to(data / nested, target_is_directory=True)
+    data_label, logs_label = ("b", "a") if reverse else ("a", "b")
+    roots = {data_label: archive, logs_label: alias / "logs"}
+    before = snapshot(roots)
+    after = snapshot(roots)
+    after["at"] = before["at"] + 1
+    # Keep the logs identity intact, but claim its ancestor redirected to the archive.
+    supplied = data / "one" / ".." if step_back else data
+    (before, after)[side]["roots"][data_label]["path"] = str(supplied)
+    with pytest.raises(ValueError, match="Overlapping"):
+        growth(before, after)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX symlink semantics")
+@pytest.mark.parametrize("side", [0, 1])
+@pytest.mark.parametrize("path,target", [
+    ("/srv/data", "/srv/data/copy/data"),
+    ("/srv/data/data", "/srv/data"),
+])
+def test_root_cannot_resolve_to_its_parent_or_descendant(samples, side, path, target):
+    _, before, after = samples
+    (before, after)[side]["roots"]["controller"].update(
+        path=path, resolved_path=target)
+    with pytest.raises(ValueError):
+        growth(before, after)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX symlink semantics")
+@pytest.mark.parametrize("side", [0, 1])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_root_with_canonical_parent_cannot_redirect(samples, side, reverse):
+    _, before, after = samples
+    data, logs = ("other", "controller") if reverse else ("controller", "other")
+    for sample in (before, after):
+        sample["roots"][data].update(path="/srv/data", resolved_path="/srv/data")
+        sample["roots"][logs].update(path="/alias/logs", resolved_path="/srv/nested/logs")
+    assert growth(before, after)["roots"][data]["comparable"]
+    (before, after)[side]["roots"][data]["resolved_path"] = "/archive/data"
+    with pytest.raises(ValueError, match="resolved"):
+        growth(before, after)
+
+
 def test_cli_rejects_duplicate_nested_keys(tmp_path):
     import json
     import subprocess
