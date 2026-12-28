@@ -421,7 +421,12 @@ def test_bill_deferral_allows_additional_horizon_demand(bill_deferral):
     record, plan = bill_deferral
     shared = record['planning_diagnostics']['candidate_evidence'][plan['id']]['shared_bill_craft']
     shared['bounded_workload_demands'] = {'lab': 2, 'other': 3}
+    assert not _ordinary_frontier_matches(record, plan, {}, {}, {}, None)
+    record['state']['factory'].update(research='study', research_progress=0.5)
     assert _ordinary_frontier_matches(record, plan, {}, {}, {}, None)
+    for progress in (1, -0.1, 1.1, True, '0.5'):
+        record['state']['factory']['research_progress'] = progress
+        assert not _ordinary_frontier_matches(record, plan, {}, {}, {}, None)
 
 
 @pytest.mark.parametrize('shortfall', [0, 1, 3])
@@ -486,6 +491,7 @@ def test_deferral_requires_rebuilt_schedule(bill_deferral, change):
 def test_bill_deferral_horizon_limits(bill_deferral, item, amount, demands, valid):
     record, plan = bill_deferral
     row = record['planning_diagnostics']['candidate_evidence'][plan['id']]
+    record['state']['factory'].update(research='study', research_progress=0.5)
     local = plan['materials']['local_objective']
     local.update(item=item, inventory_target=amount)
     row['local_target'] = deepcopy(local)
@@ -521,3 +527,58 @@ def test_remainder_uses_checkpoint_history_before_commit(ordinary_frontier, bill
     initial['history'] = older
     record['history'] = [*older[-6:], commit, receipt]
     assert issue in funding_history_issues(initial, [record], final)
+
+
+def test_remainder_compilation_precedes_persistent_selection(ordinary_frontier, bill_deferral):
+    from test_bill_craft_defer import frontier
+
+    initial, _, final = deepcopy(ordinary_frontier)
+    record, plan = bill_deferral
+    state, _, (gather, _) = frontier()
+    initial.update(session_id=state.session_id, solid_funding=None)
+    record['state']['inventory']['iron-ore'] = 1
+    receipt = dict(kind='gather_partial_progress', session_id=state.session_id,
+                   tick=state.tick, started_tick=0, attempt_id='partial', step_index=0,
+                   observed_inventory=1, plan=gather.to_dict())
+    for field in ('generated_plan_ids', 'eligible_plan_ids', 'deferred_plan_ids'):
+        record['planning_diagnostics'][field][0] += ':remainder-quantity:3'
+    commit = dict(kind='plan_committed', plan=plan['id'], definition=plan,
+                  source='jev', tick=state.tick)
+    older = [dict(kind='observation', tick=i) for i in range(63)]
+    initial['history'] = [receipt, *older]
+    bookkeeping = dict(kind='blocked_recovery_attempt', tick=state.tick)
+    record['history'] = [*older[-6:], bookkeeping, commit]
+    issue = 'solid_funding_ordinary_frontier_unproven'
+    assert issue not in funding_history_issues(initial, [record], final)
+    # A receipt newly inserted during selection is not a reconciliation.
+    initial['history'] = older
+    record['history'] = [*older[-6:], receipt, commit]
+    issues = funding_history_issues(initial, [record], final)
+    assert issue in issues
+    assert 'solid_funding_partial_gather_unreconciled' in issues
+
+
+def test_new_partial_receipt_requires_pending_gather_reconciliation(bill_deferral):
+    from test_bill_craft_defer import frontier
+    from jev_factorio.solid_funding_evidence import _partial_gather_reconciled
+
+    state, _, (gather, _) = frontier()
+    record, _ = bill_deferral
+    record['action'] = 'reconcile'
+    record['state']['inventory']['iron-ore'] = 1
+    plan = gather.to_dict()
+    pending = {'dispatch': 'ambiguous', 'polls': 1, 'started_tick': 0, 'action': 'factory_gather'}
+    from jev_factorio.telemetry import make_attempt
+    attempt = make_attempt(state.session_id, 'rocket_launch', plan, 0, pending)
+    receipt = dict(kind='gather_partial_progress', session_id=state.session_id,
+                   tick=state.tick, started_tick=0, attempt_id=attempt['id'], step_index=0,
+                   observed_inventory=1, plan=plan)
+    failure = dict(kind='plan_failed', plan=gather.id, tick=state.tick)
+    fresh = [receipt, failure]
+    assert _partial_gather_reconciled(receipt, record, fresh, plan, 0, pending, attempt)
+    for changed in ({**pending, 'polls': 0}, {**pending, 'dispatch': 'returned'}):
+        assert not _partial_gather_reconciled(receipt, record, fresh, plan, 0, changed, attempt)
+    assert not _partial_gather_reconciled(receipt, record, [receipt], plan, 0, pending, attempt)
+    assert not _partial_gather_reconciled(receipt, record, fresh, plan, 0, pending, {**attempt, 'id': 'other'})
+    assert not _partial_gather_reconciled(receipt, record, [*fresh, {'kind': 'plan_committed'}],
+                                          plan, 0, pending, attempt)

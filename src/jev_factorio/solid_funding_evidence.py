@@ -10,6 +10,7 @@ from __future__ import annotations
 from copy import deepcopy
 import hashlib
 import json
+import math
 import re
 from dataclasses import asdict
 from collections import Counter
@@ -263,7 +264,7 @@ def _has_route_commitments(source):
             or connector is not None and (not isinstance(connector, dict) or connector.get('routes') != {}))
 
 
-def _bounded_demands_match(demands, local):
+def _bounded_demands_match(demands, local, factory):
     """Check horizon_demands bounds without the research or machine catalog."""
     item, amount = local['item'], local['inventory_target']
     if not isinstance(demands, dict) or item not in demands:
@@ -272,6 +273,10 @@ def _bounded_demands_match(demands, local):
         return _same(demands, {item: amount})
     # Only the local coal objective can be raised by burner demand.
     local_limit = max(amount, 50) if item == 'coal' else amount
+    progress = factory.get("research_progress", 0)
+    research_possible = (isinstance(factory.get("research"), str) and bool(factory["research"])
+                         and type(progress) in {int, float} and math.isfinite(progress)
+                         and 0 <= progress < 1)
     research_items = 0
     for name, count in demands.items():
         if not isinstance(name, str) or not name or type(count) is not int or count <= 0:
@@ -281,7 +286,7 @@ def _bounded_demands_match(demands, local):
                 return False
             if count <= local_limit:
                 continue
-        if count > 40:
+        if not research_possible or count > 40:
             return False
         research_items += 1
     return research_items <= 8
@@ -353,7 +358,7 @@ def _bill_deferral_matches(record, selected):
     start = row.get('craft_start_evidence')
     demands = shared.get('bounded_workload_demands') if isinstance(shared, dict) else None
     return (isinstance(shared, dict) and isinstance(start, dict)
-            and _bounded_demands_match(demands, local)
+            and _bounded_demands_match(demands, local, factory)
             and shared.get('basis') == 'current_catalog_shared_material_bill_and_native_recipe'
             and shared.get('forecast_is_not_paid_stock_or_completed_output') is True
             and shared.get('background_overlap_requires_native_admission') is True
@@ -417,6 +422,46 @@ def _deferred_gather_matches(record, plan_id, selected, selection_memory):
         history = selection_memory.history
         session_id = selection_memory.session_id
     return gather_remainder_plan(gather, snapshot, history, session_id).id == plan_id
+
+
+def _partial_gather_reconciled(receipt, record, fresh, plan, index, pending, attempt):
+    """Only a pending gather reconciliation can create a new partial receipt."""
+    try:
+        from .skills import Plan
+        snapshot = GameSnapshot(**record['state'])
+        owned = Plan.from_dict(plan)
+        step = owned.steps[index]
+        quantity = (step.parameters or {}).get('quantity')
+        observed = snapshot.inventory.get(step.item, 0)
+        return (record.get('action') == 'reconcile'
+                and not any(e.get('kind') == 'plan_committed' for e in fresh)
+                and sum(e.get('kind') == 'gather_partial_progress' for e in fresh) == 1
+                and isinstance(pending, dict) and isinstance(attempt, dict)
+                and pending.get('action') == attempt.get('action') == 'factory_gather'
+                and attempt.get('plan_id') == owned.id
+                and _same(attempt.get('step_index'), index)
+                and attempt.get('step_sha256') == fingerprint(asdict(step))
+                and _same(attempt.get('started_tick'), pending.get('started_tick'))
+                and _tick(pending.get('started_tick')) and pending['started_tick'] <= snapshot.tick
+                and pending.get('dispatch') in {'prepared', 'ambiguous'}
+                and type(pending.get('polls')) is int and pending['polls'] > 0
+                and step.action == 'factory_gather' and step.effect == 'inventory'
+                and (step.parameters or {}).get('resource') == step.item
+                and type(quantity) is int and quantity > 0
+                and type(observed) in {int, float} and math.isfinite(observed)
+                and 0 <= step.threshold - quantity < observed < step.threshold
+                and _same(receipt.get('plan'), plan) and _same(receipt.get('step_index'), index)
+                and receipt.get('session_id') == snapshot.session_id
+                and _same(receipt.get('tick'), snapshot.tick)
+                and _same(receipt.get('started_tick'), pending.get('started_tick'))
+                and receipt.get('attempt_id') == attempt.get('id')
+                and isinstance(attempt.get('id'), str) and bool(attempt['id'])
+                and _same(receipt.get('observed_inventory'), observed)
+                and any(e.get('kind') == 'plan_failed' and e.get('plan') == owned.id
+                        and e.get('tick') == snapshot.tick
+                        for e in fresh[fresh.index(receipt) + 1:]))
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError):
+        return False
 
 
 def _ordinary_frontier_matches(record: dict, definition: dict, budgets: dict,
@@ -1289,12 +1334,24 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
             ordinary_commits = [value for value in fresh if value.get('kind') == 'plan_committed'
                                 and policy and value.get('plan') not in selected_kits]
             selection_memory = None
-            for entry in fresh:
-                if ordinary_commits and entry is ordinary_commits[0]:
-                    # CampaignMemory.event replaces its history on each append.
+            # Goal changes and a nonpersistent reevaluation precede compilation.
+            # All other selection bookkeeping follows compilation, even if it
+            # evicts a receipt before the plan commit is recorded.
+            precompile = {'goal_completed', 'goal_activated', 'blocked_decision_reevaluation_consumed'}
+            for index, entry in enumerate(fresh):
+                kind = entry.get('kind')
+                persistent_authorization = (kind == 'blocked_decision_reevaluation_consumed'
+                    and index + 1 < len(fresh)
+                    and fresh[index + 1].get('kind') == 'blocked_recovery_attempt')
+                if ordinary_commits and selection_memory is None and (kind not in precompile or persistent_authorization):
                     selection_memory = SimpleNamespace(history=replay_memory.history,
                                                        session_id=replay_memory.session_id)
-                if entry.get('kind') != 'paid_duplicate_selection_reconciled':
+                if kind == 'gather_partial_progress' and not _partial_gather_reconciled(
+                        entry, record, fresh, ordinary_plan, ordinary_index,
+                        previous_pending, previous_attempt):
+                    issues.add('solid_funding_partial_gather_unreconciled')
+                    continue
+                if kind != 'paid_duplicate_selection_reconciled':
                     replay_memory.event(**entry)
             if ordinary_commits:
                 if ordinary_plan is not None or active_kit or previous_pending is not None or len(ordinary_commits) != 1:
