@@ -124,3 +124,15 @@ def test_fluid_input_with_malformed_prototype_preserves_extraction():
     catalog.recipes[ITEM]['ingredients'][0]['type'] = 'fluid'
     catalog.machines['stone-furnace'] = ['stone-furnace']
     assert planner._batch_collection(plan, 20) is plan
+
+
+@pytest.mark.parametrize('name', [[], {}, '', None, 42])
+@pytest.mark.parametrize('fluid', [False, True])
+def test_invalid_machine_name_preserves_extraction(name, fluid):
+    catalog, state, planner, plan = setup_forecast()
+    state.factory['entities'][ROLE]['name'] = name
+    if fluid:
+        catalog.recipes[ITEM]['ingredients'][0]['type'] = 'fluid'
+    before = deepcopy(state)
+    assert planner._batch_collection(plan, 20) is plan
+    assert state == before
