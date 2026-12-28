@@ -620,6 +620,10 @@ def checked_campaign_binding(initial: dict, final: dict, rows: list[dict]) -> No
                            for key in ('player_index', 'surface_index', 'force_index'))
                     or not isinstance(runtime.get('mods'), dict)):
                 raise ValueError('Capture actor identity binding missing')
+            if any(runtime[runtime_key] != epoch[epoch_key] for runtime_key, epoch_key in (
+                    ('player_index', 'actor_index'), ('surface_index', 'surface_index'),
+                    ('force_index', 'force_index'))):
+                raise ValueError('Capture actor identity differs from checkpoint epoch')
             identity = canonical({key: runtime.get(key) for key in
                                   ('session_id', 'actor_unit', 'player_index', 'surface_index',
                                    'force_index', 'mods')})
