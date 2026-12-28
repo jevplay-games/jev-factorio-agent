@@ -19,7 +19,7 @@ FILES = {'capture-manifest.json', 'trial.json', 'preflight.json', 'initial-check
          'final-checkpoint.json', 'gameplay.jsonl.gz'}
 RECORD_FIELDS = set('schema_version controller session_id world_kind target policy requested_model resolved_model '
     'run_id segment_id execution_id code_revision recorded_at_utc tick action outcome verified status reason '
-    'model_call usage completed_goals pending attempt attempt_outcomes performance phases fair_action_metrics '
+    'model_call usage completed_goals pending attempt attempt_outcomes performance phases phases_truncated fair_action_metrics '
     'capacity_evidence planning_diagnostics failure_budgets background_work background_schema background_job '
     'background_attempt capital_investment furnace_output_buffers furnace_input_belts mining_outposts '
     'process_id factory_scheduling goal history ore_side_successors buffer_evidence input_route_evidence mining_outpost_evidence successor_evidence '
@@ -65,7 +65,13 @@ def validate_trial(trial: dict) -> None:
         raise ValueError('Invalid trial configuration')
 
 
+def validate_phase_retention(row: dict) -> None:
+    if 'phases_truncated' in row and type(row['phases_truncated']) is not bool:
+        raise ValueError('Invalid phase retention metadata')
+
+
 def project_record(row: dict, redactor: Redactor, counts: Counter) -> dict:
+    validate_phase_retention(row)
     # Experimental solid corridors are not a production acceptance treatment yet.
     # Never strip their ownership/flow evidence and certify the remaining record
     # under the older trial schema. A future capture version must preserve and
