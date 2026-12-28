@@ -145,6 +145,14 @@ class ReadyWorkPlanner(EconomicProduction, FactoryPlanner):
         self.targets.update(self.raw_targets)
 
     def _batch_collection(self, plan: Plan, amount: int) -> Plan:
+        def finite_number(value):
+            if type(value) not in (int, float):
+                return False
+            try:
+                return math.isfinite(value)
+            except OverflowError:
+                return False
+
         step = plan.steps[0]
         if step.action != "factory_extract":
             return plan
@@ -157,34 +165,70 @@ class ReadyWorkPlanner(EconomicProduction, FactoryPlanner):
         recipe_name = machine.get("recipe") or role.removeprefix("recipe:")
         recipe = self.catalog.recipes.get(recipe_name, {})
         if (not role.startswith(("recipe:", "capacity:")) or not recipe
-                or machine.get("crafting") is not True
-                or any(entry["type"] != "item" for entry in recipe.get("ingredients", []))):
+                or machine.get("crafting") is not True):
             return plan
-        prototype = self.catalog.machines.get(machine["name"], {})
-        if prototype.get("burner") and machine.get("fuel", {}).get("coal", 0) < 5:
+        prototype = self.catalog.machines.get(machine.get("name"), {})
+        if not prototype or not (prototype.get("burner") or prototype.get("electric")):
             return plan
-        if prototype.get("electric") and machine.get("energy", 0) <= 0:
+        fuel = machine.get("fuel")
+        if (prototype.get("burner") and (not isinstance(fuel, dict)
+                or type(fuel.get("coal")) is not int or fuel["coal"] < 5)):
             return plan
-        products = [entry for entry in recipe.get("products", [])
-                    if entry["name"] == item and entry.get("probability", 1) == 1]
-        if len(products) != 1 or not recipe.get("ingredients"):
+        energy = machine.get("energy")
+        if prototype.get("electric") and (not finite_number(energy) or energy <= 0):
             return plan
-        output = products[0].get("amount", 0)
-        if output <= 0:
+        ingredients = recipe.get("ingredients")
+        products = recipe.get("products")
+        inputs, outputs = machine.get("input"), machine.get("output")
+        duration = recipe.get("energy")
+        if (not isinstance(ingredients, list) or not ingredients
+                or not isinstance(products, list) or not isinstance(inputs, dict)
+                or not isinstance(outputs, dict) or not finite_number(duration)
+                or duration <= 0 or not finite_number(duration * self.collection_batch * 120)):
             return plan
-        available = machine.get("output", {}).get(item, 0)
-        buffered_batches = min(
-            math.floor(machine.get("input", {}).get(entry["name"], 0) / entry["amount"])
-            for entry in recipe["ingredients"] if entry["amount"] > 0
-        )
+        names = set()
+        batches = []
+        for entry in ingredients:
+            if not isinstance(entry, dict):
+                return plan
+            name, quantity = entry.get("name"), entry.get("amount")
+            if (not isinstance(name, str) or not name or name in names
+                    or entry.get("type") != "item" or type(quantity) is not int
+                    or quantity <= 0 or any(key in entry for key in
+                                            ("amount_min", "amount_max", "probability"))):
+                return plan
+            stock = inputs.get(name, 0)
+            if type(stock) is not int or stock < 0:
+                return plan
+            names.add(name)
+            batches.append(stock // quantity)
+        if any(not isinstance(entry, dict) for entry in products):
+            return plan
+        matching = [entry for entry in products if entry.get("name") == item]
+        if len(matching) != 1:
+            return plan
+        product = matching[0]
+        probability = product.get("probability", 1)
+        output = product.get("amount")
+        if (product.get("type") != "item" or type(output) is not int or output <= 0
+                or type(probability) not in (int, float) or probability != 1
+                or "amount_min" in product or "amount_max" in product):
+            return plan
+        available = outputs.get(item, 0)
+        if type(available) is not int or available < 0:
+            return plan
+        buffered_batches = min(batches)
+        carried = self.snapshot.inventory.get(item, 0)
+        if type(amount) is not int or type(carried) is not int or carried < 0:
+            return plan
         potential = available + output * (buffered_batches + 1)
-        target = min(self.collection_batch, amount - self.snapshot.inventory.get(item, 0),
+        target = min(self.collection_batch, amount - carried,
                      potential)
         if target <= available:
             return plan
         return self._wait(
             "machine_output", item, target, role,
-            timeout=max(3600, math.ceil(recipe["energy"] * self.collection_batch * 120)),
+            timeout=max(3600, math.ceil(duration * self.collection_batch * 120)),
             identity=f"batch:{role}:{item}:target:{target}",
         )
 
