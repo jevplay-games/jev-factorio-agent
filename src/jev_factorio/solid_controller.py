@@ -234,6 +234,7 @@ class SolidRouteMixin:
                     raise ValueError("Paid solid commitment disappeared or regressed")
             from .construction_journal import require_owner
             staged = deepcopy(self.memory.solid_commitments)
+            final_receipt_mismatch = False
             for key, row in rows.items():
                 require_owner(self.memory, action=routes.COMMAND, binding={"route": key},
                               layout=row["layout"], journal=row["pending"])
@@ -256,13 +257,31 @@ class SolidRouteMixin:
                         raise ValueError("Multiple unexplained solid components")
                     if added:
                         part = next(iter(added))
-                        require_owner(self.memory, action=routes.COMMAND, binding={"route": key},
-                                      layout=row["layout"], journal={"part": part,
-                                      "receipt": row["parts"][part]["receipt"]})
+                        receipt = row["parts"][part]["receipt"]
+                        if (self._solid_resume_observing and saved and row["topology"]
+                                and isinstance(self.memory.pending, dict)
+                                and self.memory.pending.get("dispatch") == "prepared"):
+                            plan = Plan.from_dict(self.memory.active_plan)
+                            expected = plan.steps[self.memory.step_index].parameters or {}
+                            if expected.get("part") == part and expected.get("receipt") != receipt:
+                                # Keep the observed final asset for recovery, but never
+                                # treat a different receipt as a verified payment.
+                                require_owner(self.memory, action=routes.COMMAND, binding={"route": key},
+                                              layout=row["layout"], journal={"part": part,
+                                              "receipt": expected.get("receipt")})
+                                final_receipt_mismatch = True
+                            else:
+                                require_owner(self.memory, action=routes.COMMAND, binding={"route": key},
+                                              layout=row["layout"], journal={"part": part, "receipt": receipt})
+                        else:
+                            require_owner(self.memory, action=routes.COMMAND, binding={"route": key},
+                                          layout=row["layout"], journal={"part": part, "receipt": receipt})
                     staged[key] = routes.commitment(row)
             self.memory.solid_commitments = staged
             self.memory.solid_epoch = epoch
             self.memory.solid_intents = deepcopy(self._solid_intents)
+            if final_receipt_mismatch:
+                raise ValueError("Final solid component receipt differs from the pending attempt")
         except (ValueError, TypeError, KeyError, AttributeError):
             self._solid_fault = True
             self.memory.status = "uncertain"
