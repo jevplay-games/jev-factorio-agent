@@ -233,6 +233,7 @@ class SolidRouteMixin:
                 if key not in rows or not routes.reconciles(saved, rows[key]):
                     raise ValueError("Paid solid commitment disappeared or regressed")
             from .construction_journal import require_owner
+            staged = deepcopy(self.memory.solid_commitments)
             for key, row in rows.items():
                 require_owner(self.memory, action=routes.COMMAND, binding={"route": key},
                               layout=row["layout"], journal=row["pending"])
@@ -241,14 +242,25 @@ class SolidRouteMixin:
                 if (row["source"]["role"], row["target"]["role"], row["item"], row["target"]["inventory"]) not in intents:
                     raise ValueError("Unrequested solid route")
                 if row["state"] != "proposed":
-                    if key not in self.memory.solid_commitments:
+                    saved = self.memory.solid_commitments.get(key)
+                    if saved is None:
                         plan = Plan.from_dict(self.memory.active_plan) if self.memory.active_plan else None
                         step = plan.steps[self.memory.step_index] if plan else None
                         if (not self.memory.pending or step is None or step.action != routes.COMMAND
                                 or (step.parameters or {}).get("route") != key
                                 or step.parameters.get("layout") != row["layout"]):
                             raise ValueError("Untracked native solid commitment requires reconciliation")
-                    self.memory.solid_commitments[key] = routes.commitment(row)
+                    previous = saved["parts"] if saved else {}
+                    added = set(row["parts"]) - set(previous)
+                    if len(added) > 1:
+                        raise ValueError("Multiple unexplained solid components")
+                    if added:
+                        part = next(iter(added))
+                        require_owner(self.memory, action=routes.COMMAND, binding={"route": key},
+                                      layout=row["layout"], journal={"part": part,
+                                      "receipt": row["parts"][part]["receipt"]})
+                    staged[key] = routes.commitment(row)
+            self.memory.solid_commitments = staged
             self.memory.solid_epoch = epoch
             self.memory.solid_intents = deepcopy(self._solid_intents)
         except (ValueError, TypeError, KeyError, AttributeError):
