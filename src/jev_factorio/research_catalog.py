@@ -335,7 +335,18 @@ def read(path: Path) -> dict:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_BYTES:
             raise ValueError("Research catalog is not a bounded regular file")
-        return parse(json.loads(stream.read(MAX_BYTES + 1)))
+        raw = json.loads(stream.read(MAX_BYTES + 1))
+        catalog = parse(raw)
+        # parse retains its historical normalization of unrecognized current
+        # topics to None. At the sidecar boundary, do not mistake that loss of
+        # information for an idle force and infer a trigger. An absent current
+        # is also how older Lua exports represent nil.
+        state = raw.get("state")
+        if catalog["state"] is not None and isinstance(state, dict):
+            current = state.get("current")
+            if current is not None and (not isinstance(current, str) or current not in catalog["technologies"]):
+                catalog["state"] = None
+        return catalog
 
 
 def main(argv: list[str] | None = None) -> int:

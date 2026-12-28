@@ -43,7 +43,7 @@ def benchmark(samples: int = 100) -> dict:
     sys.modules['fle.env'] = env
     try:
         arms = {}
-        meanings = []
+        legacy_fingerprints = []
         for atomic in (False, True):
             payload = envelope()
             payload['factory']['craft_job_inventory'] = {'tick':10, 'items':{'coal':8}}
@@ -87,16 +87,24 @@ def benchmark(samples: int = 100) -> dict:
             wrapper=CraftJobFactory.__new__(CraftJobFactory);wrapper.native=native
             backend._factory=wrapper
             wall,cpu,counts=[],[],[]
-            for _ in range(samples):
+            for sample in range(samples):
                 start, cstart=time.perf_counter_ns(),time.process_time_ns()
                 result=backend.observe()
                 cpu.append(time.process_time_ns()-cstart);wall.append(time.perf_counter_ns()-start)
                 profile=backend.last_observation_profile
                 counts.append({'rpc':sum(row['count'] for row in profile['calls'].values()),
                     'helpers':sum(row['count'] for row in profile['subcalls'].values())})
-            meaning=result.for_jev()
+                meaning=result.for_jev()
+                # Canonical JSON distinguishes booleans from numbers; retain only
+                # a fixed-size digest per legacy sample, outside the timed call.
+                facts=json.dumps(game_facts(meaning), sort_keys=True, separators=(',', ':'),
+                                 allow_nan=False).encode('utf-8')
+                fingerprint=hashlib.sha256(facts).digest()
+                if not atomic:
+                    legacy_fingerprints.append(fingerprint)
+                elif fingerprint != legacy_fingerprints[sample]:
+                    raise AssertionError(f'fixture facts differ at sample {sample + 1}')
             anchor_diagnostics=copy.deepcopy(meaning['factory'].get('observation_anchor_diagnostics'))
-            meanings.append(game_facts(meaning))
             assert all(count==counts[0] for count in counts)
             arms['atomic_v2' if atomic else 'legacy_v1']={
                 'wall_ns':distribution(wall),'process_cpu_ns':distribution(cpu),
@@ -104,7 +112,6 @@ def benchmark(samples: int = 100) -> dict:
                 'wire_response_bytes':len(wire.encode()),
                 'anchor_diagnostics':anchor_diagnostics,
             }
-        assert meanings[0]==meanings[1], 'fixture facts differ'
         paths=['src/jev_factorio/backends/fle.py','src/jev_factorio/backends/observed_factory.py',
                'src/jev_factorio/backends/atomic_observation.py','src/jev_factorio/backends/craft_jobs.py',
                'src/jev_factorio/lua/observation_v2.lua','benchmarks/benchmark_atomic_observation.py']
