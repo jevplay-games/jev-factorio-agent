@@ -9,6 +9,8 @@ EFFECTS = {"input_component", "input_flow"}
 ORES = {"recipe:iron-plate": "iron-ore", "recipe:copper-plate": "copper-ore",
         "growth:iron-plate": "iron-ore", "growth:copper-plate": "copper-ore"}
 MAX_BELTS = 64
+PARTS = {"inserter": "burner-inserter", "drill": "burner-mining-drill",
+         **{f"belt:{i}": "transport-belt" for i in range(1, MAX_BELTS + 1)}}
 
 
 def _text(value) -> bool:
@@ -25,10 +27,7 @@ def validate(parameters: dict) -> None:
             or parameters["source"] not in ORES
             or not _integer(parameters["reserve_belts"], 0, 200)):
         raise ValueError("Invalid input-route command")
-    part = parameters["part"]
-    if part not in {"drill", "inserter"} and part not in {
-        f"belt:{index}" for index in range(1, MAX_BELTS + 1)
-    }:
+    if parameters["part"] not in PARTS:
         raise ValueError("Invalid input-route component")
 
 
@@ -59,9 +58,7 @@ def sources(snapshot) -> dict:
         positions = set()
         for step in steps:
             part, point = step["part"], step.get("position")
-            name = ("burner-inserter" if part == "inserter" else
-                    "burner-mining-drill" if part == "drill" else "transport-belt")
-            if (step.get("name") != name or not isinstance(point, dict)
+            if (step.get("name") != PARTS[part] or not isinstance(point, dict)
                     or set(point) != {"x", "y"}
                     or any(type(v) not in {int, float} or not math.isfinite(v)
                            or abs(v) > 1_000_000 for v in point.values())

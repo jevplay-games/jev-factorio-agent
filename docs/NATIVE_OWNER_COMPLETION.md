@@ -29,15 +29,20 @@ and refuses unfinished inner or outer work. Reconciliation must clear any
 retained `async_decision` pointer before completion, even if the recorded
 disposition is terminal. Coal and solid funding and capital investments must
 be released or reconciled. Funding can clear after the first paid component.
-Each retained connector must be complete with no pending cell. The preflight
-checks solid routes, coal sources, mining outposts, input routes and output
-buffers for missing parts. Each furnace role must identify one distinct unit
-across input routes, output buffers, successor projects and fuel corridors.
-Fuel corridors may serve steel furnaces. A fuel target that also serves as an
-input or output producer, successor or predecessor must be a stone furnace.
-Connector endpoints that reference those furnaces must agree on role and unit.
-No route component may reuse a furnace identity. Connector cells must have
-units distinct from furnaces and route components.
+
+The preflight checks solid routes, coal sources, mining outposts, input routes
+and output buffers for missing parts. Each retained role must identify one
+distinct unit across furnaces, paid parts and route endpoints. Solid endpoints
+that reference paid parts must also agree on entity type. For example, a
+corridor can draw from a paid wooden chest. Fuel corridors may serve steel
+furnaces. A fuel target that also serves as an input or output producer,
+successor or predecessor must be a stone furnace.
+
+Each connector must have distinct endpoints and be complete with no pending
+cell. Every cell must be recorded as paid or already present (external).
+Connector cells must have units distinct from endpoints and paid route parts.
+A later connector can reuse a pipe or pole as external when the unit, type,
+surface and position agree.
 
 Each coal source must have exactly one corridor matching its paid wooden
 chest, including the chest inventory and empty recipe, as well as its

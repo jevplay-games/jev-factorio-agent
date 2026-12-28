@@ -429,12 +429,46 @@ def test_non_furnace_components_cannot_claim_furnace_unit(tmp_path, family):
     check_retained_owners(tmp_path, asdict(memory), allowed=False)
 
 
-@pytest.mark.parametrize('source, unit, cell, allowed', [
-    ('utility:boiler', 11, 100, False),
-    ('utility:boiler', 11, 17, False), ('utility:boiler', 17, 200, False),
+@pytest.mark.parametrize('side', ['source', 'target'])
+@pytest.mark.parametrize('match', ['neither', 'unit', 'role', 'both'])
+def test_solid_assembler_and_paid_chest(tmp_path, side, match):
+    from test_cross_family_paid_identity import _output_owner, _solid_memory
+
+    memory = _solid_memory()
+    endpoint = next(iter(memory.solid_commitments.values()))[side]
+    memory.output_commitments = _output_owner()
+    chest = memory.output_commitments['recipe:copper-plate']['parts']['chest']
+    if match in ('unit', 'both'):
+        chest['unit_number'] = endpoint['unit_number']
+    if match in ('role', 'both'):
+        chest['role'] = endpoint['role']
+    # Even matching identifiers cannot make a wooden chest an assembler.
+    check_retained_owners(tmp_path, asdict(memory), allowed=match == 'neither')
+
+
+@pytest.mark.parametrize('name', ['wooden-chest', 'steel-chest'])
+def test_solid_source_references_paid_chest(tmp_path, name):
+    from test_cross_family_paid_identity import _output_owner, _solid_memory
+
+    memory = _solid_memory()
+    source = next(iter(memory.solid_commitments.values()))['source']
+    memory.output_commitments = _output_owner()
+    chest = memory.output_commitments['recipe:copper-plate']['parts']['chest']
+    chest['unit_number'] = source['unit_number']
+    source.update(role=chest['role'], name=name, inventory='chest', recipe='')
+    memory.solid_intents[0]['source'] = chest['role']
+    check_retained_owners(tmp_path, asdict(memory), allowed=name == 'wooden-chest')
+
+
+@pytest.mark.parametrize('side', ['source', 'target'])
+@pytest.mark.parametrize('role, unit, cell, allowed', [
+    ('utility:boiler', 11, 100, False), ('utility:boiler', 11, 17, False),
+    ('utility:boiler', 17, 200, False), ('utility:boiler', 100, 200, False),
     ('recipe:iron-plate', 11, 200, False), ('recipe:iron-plate', 17, 200, True),
+    ('input:inserter', 11, 200, False), ('input:inserter', 100, 200, True),
+    ('utility:boiler', 11, 11, False), ('utility:engine', 12, 200, False),
 ])
-def test_connector_furnace_references(tmp_path, source, unit, cell, allowed):
+def test_connector_route_references(tmp_path, side, role, unit, cell, allowed):
     from jev_factorio.planning.connection_identity import connection_key
     from test_connector_checkpoint import fixture, reconcile
     from test_cross_family_paid_identity import _input_memory
@@ -443,12 +477,50 @@ def test_connector_furnace_references(tmp_path, source, unit, cell, allowed):
     reconcile(owner, snapshot, native, resume=True)
     routes = owner.connector_ownership['routes']
     _, route = routes.popitem()
-    route.update(source=source, source_unit=unit)
+    other = 'target' if side == 'source' else 'source'
+    route[other], route[other + '_unit'] = 'utility:engine', 12
+    route[side], route[side + '_unit'] = role, unit
     route['id'] = connection_key(route)
     routes[route['id']] = route
     memory = _input_memory()
     memory.session_id = snapshot.session_id
     memory.connector_ownership = owner.connector_ownership
+    check_retained_owners(tmp_path, asdict(memory), allowed=allowed)
+
+
+@pytest.mark.parametrize('change, allowed', [
+    ('none', True), ('source_unit', False), ('source_role', False), ('endpoint_cell', False),
+    ('cell_unit', False), ('cell_position', False), ('cell_kind', False),
+])
+def test_connectors_share_consistent_references(tmp_path, change, allowed):
+    from jev_factorio.planning.connection_identity import connection_key
+    from test_connector_checkpoint import RECEIPT, fixture, reconcile
+
+    owner, snapshot, native = fixture()
+    reconcile(owner, snapshot, native, resume=True)
+    routes = owner.connector_ownership['routes']
+    second = deepcopy(routes[RECEIPT])
+    # A later route may find the first route's paid pipe already in place.
+    second.update(target='other:engine', target_unit=22, paid=0, external=1, owned=False)
+    cell = second['cells'][0]
+    cell.update(paid=False, external=True)
+    if change == 'source_unit':
+        second['source_unit'] = 21
+    elif change == 'source_role':
+        second['source'] = 'other:boiler'
+    elif change == 'endpoint_cell':
+        second['target_unit'] = 100
+        cell.update(unit_number=101, position={'x': 2.5, 'y': 1.5})
+    elif change == 'cell_unit':
+        cell['unit_number'] = 101
+    elif change == 'cell_position':
+        cell['position']['x'] = 2.5
+    elif change == 'cell_kind':
+        second.update(kind='small-electric-pole', fluid='')
+    second['id'] = connection_key(second)
+    routes[second['id']] = second
+    memory = CampaignMemory(snapshot.session_id, 'rocket_launch',
+                            connector_ownership=owner.connector_ownership)
     check_retained_owners(tmp_path, asdict(memory), allowed=allowed)
 
 
@@ -638,23 +710,26 @@ def test_qualified_successor_requires_consistent_proof(tmp_path, section, change
     unchanged(path, raw, value, allowed=False)
 
 
-@pytest.mark.parametrize('state', ['building', 'fault', 'complete'])
-def test_connector_completion(tmp_path, state):
+@pytest.mark.parametrize('state, evidence, allowed', [
+    ('building', 'pending', False), ('fault', 'paid', False),
+    ('complete', 'paid', True), ('complete', 'external', True), ('complete', 'missing', False),
+])
+def test_connector_completion(tmp_path, state, evidence, allowed):
     from test_connector_checkpoint import RECEIPT, fixture, reconcile
 
-    memory, snapshot, native = fixture()
+    memory, snapshot, native = fixture(paid=evidence != 'external')
     reconcile(memory, snapshot, native, resume=True)
     route = memory.connector_ownership['routes'][RECEIPT]
-    route.update(state=state, owned=state == 'complete')
-    if state == 'building':
-        route.update(pending=1, paid=0)
-        route['cells'][0].update(paid=False, unit_number=None)
-    value = asdict(CampaignMemory(snapshot.session_id, 'rocket_launch', status='completed',
+    route.update(state=state, owned=state == 'complete' and evidence == 'paid')
+    if evidence in ('pending', 'missing'):
+        route['paid'] = 0
+        route['cells'][0]['paid'] = False
+    if evidence == 'pending':
+        route['pending'] = 1
+        route['cells'][0]['unit_number'] = None
+    value = asdict(CampaignMemory(snapshot.session_id, 'rocket_launch',
                                   connector_ownership=memory.connector_ownership))
-    path = tmp_path / 'connector.json'
-    raw = save(path, value)
-    load_checkpoint_bytes(raw, value['session_id'], value['target'], checkpoint_path=path)
-    unchanged(path, raw, value, allowed=state == 'complete')
+    check_retained_owners(tmp_path, value, allowed=allowed)
 
 
 @pytest.mark.parametrize('change', ['none', 'layout', 'unit', 'parts', 'missing'])

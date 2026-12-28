@@ -21,65 +21,76 @@ def _input_built(parts: dict) -> bool:
             and parts.keys() == {'inserter', 'drill', *(f'belt:{i}' for i in range(1, belts + 1))})
 
 
-def _check_furnace_identities(memory: CampaignMemory) -> None:
-    """Reconcile furnace references across owners before checking their parts."""
-    furnaces: dict[str, int] = {}
-    components = []
+def _check_route_identities(memory: CampaignMemory) -> None:
+    """Allow shared references only when they identify the same entity."""
+    units: dict[str, int] = {}
+    roles: dict[int, str] = {}
+    names: dict[int, str] = {}
 
-    def bind(role: str, unit: int) -> None:
-        if furnaces.setdefault(role, unit) != unit:
-            raise CompletionRefused("Retained routes disagree on the furnace for a role")
+    def bind(role: str, unit: int, name: str | None = None) -> None:
+        if units.setdefault(role, unit) != unit or roles.setdefault(unit, role) != role:
+            raise CompletionRefused("Retained routes disagree on an entity's role or unit")
+        if name is not None and names.setdefault(unit, name) != name:
+            raise CompletionRefused("Retained routes disagree on an entity's type")
 
-    for field in ('input_commitments', 'output_commitments'):
+    def bind_parts(parts: dict, part_names: dict[str, str]) -> None:
+        for key, part in parts.items():
+            bind(part['role'], part['unit_number'], part_names[key])
+
+    # Input and output receipts omit the step list, including successor mirrors.
+    for field, part_names in (('input_commitments', input_routes.PARTS),
+                              ('output_commitments', output_buffers.PARTS)):
         for source, route in getattr(memory, field, {}).items():
-            bind(source, route['source_unit'])
-            components.extend(route['parts'].values())
+            bind(source, route['source_unit'], 'stone-furnace')
+            bind_parts(route['parts'], part_names)
     for source, project in getattr(memory, 'successor_projects', {}).items():
-        bind(source, project['source_unit'])
-        bind('recipe:' + source.removeprefix('growth:'), project['predecessor_unit'])
+        bind(source, project['source_unit'], 'stone-furnace')
+        bind('recipe:' + source.removeprefix('growth:'), project['predecessor_unit'], 'stone-furnace')
         receipt = memory.successor_receipts[source]
-        components.extend(receipt['input'].values())
-        components.extend(receipt['output'].values())
+        bind_parts(receipt['input'], input_routes.PARTS)
+        bind_parts(receipt['output'], output_buffers.PARTS)
 
-    # Input, output and successor owners all require stone furnaces. A fuel
-    # corridor alone can also serve a steel furnace.
-    stone_roles = set(furnaces)
+    for field in ('coal_commitments', 'outpost_commitments', 'solid_commitments'):
+        for saved in getattr(memory, field, {}).values():
+            bind_parts(saved['parts'], {step['part']: step['name'] for step in saved['steps']})
     # Each coal source already matches a solid corridor with the same target.
     for route in getattr(memory, 'solid_commitments', {}).values():
-        target = route['target']
-        if target['name'] in ('stone-furnace', 'steel-furnace'):
-            if target['role'] in stone_roles and target['name'] != 'stone-furnace':
-                raise CompletionRefused("Fuel target disagrees with a retained stone furnace")
-            bind(target['role'], target['unit_number'])
-        else:
-            components.append(target)
-        components.append(route['source'])
-        components.extend(route['parts'].values())
-    for field in ('coal_commitments', 'outpost_commitments'):
-        for saved in getattr(memory, field, {}).values():
-            components.extend(saved['parts'].values())
+        for endpoint in (route['source'], route['target']):
+            bind(endpoint['role'], endpoint['unit_number'], endpoint['name'])
 
-    units = set(furnaces.values())
-    if len(units) != len(furnaces):
-        raise CompletionRefused("Different furnace roles claim the same unit")
-    if any(part['unit_number'] in units or part['role'] in furnaces for part in components):
-        raise CompletionRefused("A route component reuses a furnace identity")
     if memory.connector_ownership is not None:
-        route_units = units | {part['unit_number'] for part in components}
-        for route in memory.connector_ownership['routes'].values():
+        routes = memory.connector_ownership['routes'].values()
+        for route in routes:
+            if route['source'] == route['target']:
+                raise CompletionRefused("Connector endpoints must be distinct")
             for side in ('source', 'target'):
-                role, unit = route[side], route[side + '_unit']
-                if (role in furnaces or unit in units) and furnaces.get(role) != unit:
-                    raise CompletionRefused("Connector endpoint disagrees with a retained furnace")
-            if any(cell['unit_number'] in route_units for cell in route['cells']):
+                bind(route[side], route[side + '_unit'])
+        _check_connector_cells(routes, roles.keys())
+
+
+def _check_connector_cells(routes, endpoint_and_part_units) -> None:
+    # An earlier paid cell may be external to a later route. All references
+    # must still describe the same pipe or pole at the same location.
+    locations = {}
+    occupants = {}
+    for route in routes:
+        if route['state'] != 'complete' or route['pending'] is not None:
+            raise CompletionRefused("Connector route remains unresolved")
+        if route['paid'] + route['external'] != len(route['cells']):
+            raise CompletionRefused("Connector cell lacks payment or external evidence")
+        for cell in route['cells']:
+            unit = cell['unit_number']
+            if unit in endpoint_and_part_units:
                 raise CompletionRefused("A connector cell reuses a retained route unit")
+            position = cell['position']
+            location = (route['surface_index'], position['x'], position['y'])
+            identity = (unit, route['kind'])
+            if (locations.setdefault(unit, location) != location
+                    or occupants.setdefault(location, identity) != identity):
+                raise CompletionRefused("Connector routes disagree on a shared cell")
 
 
 def _check_construction(memory: CampaignMemory) -> None:
-    if memory.connector_ownership is not None:
-        for route in memory.connector_ownership['routes'].values():
-            if route['state'] != 'complete' or route['pending'] is not None:
-                raise CompletionRefused("Connector route remains unresolved")
     # Funding ends at the first paid component, even between one-step plans.
     solid = getattr(memory, 'solid_commitments', {})
     if any(solid_routes.remaining(saved) for saved in solid.values()):
@@ -135,7 +146,7 @@ def _check_construction(memory: CampaignMemory) -> None:
         if receipt['use']['input_layout'] != receipt['input_layout']:
             raise CompletionRefused("Successor proof belongs to another input route")
         proof_cutoff = project['started_tick']
-    _check_furnace_identities(memory)
+    _check_route_identities(memory)
 
 
 def check_completion(checkpoint_path: Path, decision_bytes: bytes,
