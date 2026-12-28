@@ -39,7 +39,7 @@ def assert_view(view, tick, researched):
     assert view['research']['path_done'] == len(researched)
 
 
-@pytest.mark.parametrize('count', [129, 4096])
+@pytest.mark.parametrize('count', [129, 4096, 4097, 5000])
 def test_atomic_research_reaches_viewer_intact(monkeypatch, tmp_path, count):
     researched = names(count)
     sidecar, events = tmp_path / rc.FILENAME, tmp_path / 'events'
@@ -59,9 +59,9 @@ def test_atomic_research_reaches_viewer_intact(monkeypatch, tmp_path, count):
 
 
 def test_oversized_atomic_research_does_not_publish_and_recovers(monkeypatch, tmp_path):
-    all_names = names(4097)
+    all_names = names(5001)
     sidecar, events = tmp_path / rc.FILENAME, tmp_path / 'events'
-    catalog(sidecar, all_names)
+    catalog(sidecar, all_names[:5000])
     backend, native, payload, calls = setup(monkeypatch)
 
     with EventWriter(events) as writer:
