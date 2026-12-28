@@ -213,6 +213,7 @@ def validate(record, session_id, target):
             raise ValueError("Invalid two-stage decision digest")
     if (not isinstance(prepared, dict) or set(prepared) != {
             "context", "questions", "plans", "input_candidate_ids", "answer_quantum"}
+            or type(prepared["answer_quantum"]) not in (int, float)
             or prepared["answer_quantum"] not in (0, 0.01)
             or not isinstance(prepared["plans"], list) or not 1 <= len(prepared["plans"]) <= 254
             or record["prepared_sha256"] != digest({"binding": binding, "prepared": prepared})):
@@ -281,6 +282,13 @@ def validate(record, session_id, target):
             raise ValueError("Two-stage candidate rejection disagrees with its assessment")
 
 
+def require_client_quantum(client, prepared):
+    quantum = getattr(client, "answer_quantum", 0)
+    if (type(quantum) not in (int, float)
+            or quantum != prepared["answer_quantum"]):
+        raise ValueError("Pending two-stage decision configuration changed")
+
+
 def advance(record, client, *, commit, fresh_native_digest):
     """Continue one saved workflow, at most one call per phase, never reroll.
 
@@ -312,6 +320,7 @@ def advance(record, client, *, commit, fresh_native_digest):
 
     def request(phase, state, questions):
         nonlocal called
+        require_client_quantum(client, record["prepared"])
         record["phase"] = phase + "_pending"
         save()  # This is the provider dispatch boundary, not receipt of a reply.
         try:
