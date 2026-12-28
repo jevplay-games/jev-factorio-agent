@@ -35,6 +35,41 @@ class StoragePressure(OSError):
         super().__init__(errno.ENOSPC, "Storage admission reserve unavailable")
 
 
+def _directory_sync(path: Path) -> None:
+    if os.name != "posix":
+        return
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    failed = False
+    try:
+        with span("operational_directory_sync"):
+            os.fsync(descriptor)
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        try:
+            os.close(descriptor)
+        except BaseException:
+            if not failed:
+                raise
+
+
+@contextmanager
+def _descriptor_stream(fd: int):
+    # The caller retains ownership even if wrapping fails.
+    stream = os.fdopen(fd, "wb", closefd=False)
+    try:
+        yield stream
+    except BaseException:
+        try:
+            stream.close()
+        except BaseException:
+            pass
+        raise
+    else:
+        stream.close()
+
+
 @measured("operational_state")
 def atomic_json(path: Path, value: dict) -> None:
     """Write private JSON with file and directory durability; never follow a leaf link."""
@@ -55,36 +90,32 @@ def atomic_json(path: Path, value: dict) -> None:
         directory.mkdir(mode=0o700, exist_ok=True)
         if directory.is_symlink():
             raise SafetyStateError("Safety directory must not be a symlink")
-        if os.name == "posix":
-            handle = os.open(directory.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                with span("operational_directory_sync"):
-                    os.fsync(handle)
-            finally:
-                os.close(handle)
+        _directory_sync(directory.parent)
     with span("operational_encode"):
         payload = json.dumps(value, sort_keys=True, allow_nan=False).encode()
     fd, temporary = tempfile.mkstemp(prefix=".safety-", dir=path.parent)
     try:
-        with os.fdopen(fd, "wb") as stream:
+        with _descriptor_stream(fd) as stream:
             with span("operational_write"):
                 stream.write(payload)
                 stream.flush()
             with span("operational_file_sync"):
                 os.fsync(stream.fileno())
-        with span("operational_replace"):
-            os.replace(temporary, path)
-        temporary = None
-        if os.name == "posix":
-            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                with span("operational_directory_sync"):
-                    os.fsync(directory)
-            finally:
-                os.close(directory)
-    finally:
-        if temporary is not None:
-            os.unlink(temporary)
+    except BaseException:
+        # Leave the entry for reconciliation. An open descriptor pins the
+        # inode, but the name can be replaced between stat and unlink.
+        try:
+            os.close(fd)
+        except BaseException:
+            pass
+        raise
+
+    # A close error must prevent publication. Once close is attempted we
+    # cannot safely retry it or verify ownership of the temporary entry.
+    os.close(fd)
+    with span("operational_replace"):
+        os.replace(temporary, path)
+    _directory_sync(path.parent)
 
 
 def _unique_json_object(pairs):
