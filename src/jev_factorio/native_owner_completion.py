@@ -61,15 +61,40 @@ def _check_route_identities(memory: CampaignMemory) -> None:
 
     if memory.connector_ownership is not None:
         routes = memory.connector_ownership['routes']
+        actor = None
+        context = None
+        epoch = getattr(memory, 'solid_epoch', {})
         for route in routes.values():
+            current = tuple(route[key] for key in ('actor_unit', 'surface_index', 'force_index'))
+            if context is None:
+                context = current
+                actor = current[0]
+            if current != context or (epoch and any(route[key] != epoch[key]
+                    for key in ('surface_index', 'force_index'))):
+                raise CompletionRefused("Connector routes disagree on actor or world")
             if route['source'] == route['target']:
                 raise CompletionRefused("Connector endpoints must be distinct")
             for side in ('source', 'target'):
                 bind(route[side], route[side + '_unit'])
-        _check_connector_cells(routes, roles.keys())
+        if actor in roles:
+            raise CompletionRefused("Character unit reuses a retained route unit")
+        occupied = set()
+        for field in ('solid_commitments', 'coal_commitments', 'outpost_commitments'):
+            for saved in getattr(memory, field, {}).values():
+                surface = (saved['surface_index'] if field == 'outpost_commitments'
+                           else getattr(memory, 'solid_epoch', {})['surface_index'])
+                for step in saved['steps']:
+                    if step['part'] in saved['parts']:
+                        point = step['position']
+                        offsets = ((-1, 0, 1) if step['name'] == 'electric-mining-drill'
+                                   else (-.5, .5) if step['name'] == 'burner-mining-drill'
+                                   else (0,))
+                        occupied.update((surface, point['x'] + dx, point['y'] + dy)
+                                        for dx in offsets for dy in offsets)
+        _check_connector_cells(routes, set(roles) | {actor}, occupied)
 
 
-def _check_connector_cells(routes, endpoint_and_part_units) -> None:
+def _check_connector_cells(routes, endpoint_and_part_units, occupied) -> None:
     locations = {}
     occupants = {}
     for receipt, route in routes.items():
@@ -81,6 +106,8 @@ def _check_connector_cells(routes, endpoint_and_part_units) -> None:
                 raise CompletionRefused("A connector cell reuses a retained route unit")
             position = cell['position']
             location = (route['surface_index'], position['x'], position['y'])
+            if location in occupied:
+                raise CompletionRefused("Connector cell overlaps paid construction")
             identity = (unit, route['kind'])
             if (locations.setdefault(unit, location) != location
                     or occupants.setdefault(location, identity) != identity):

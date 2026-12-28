@@ -827,3 +827,97 @@ def test_maximum_gap_can_occur_only_in_the_tail(tmp_path):
                                     max_observation_gap=1799, last_tick=38099)
     path = tmp_path / 'successor.json'
     unchanged(path, save(path, value), value, allowed=True)
+
+
+def connector_owner():
+    from test_connector_checkpoint import fixture, reconcile
+
+    owner, snapshot, native = fixture()
+    reconcile(owner, snapshot, native, resume=True)
+    return owner.connector_ownership
+
+
+@pytest.mark.parametrize('field', ['actor_unit', 'surface_index', 'force_index', None])
+def test_independent_connectors_share_actor_and_world(tmp_path, field):
+    from jev_factorio.planning.connection_identity import connection_key
+
+    owner = connector_owner()
+    routes = owner['routes']
+    second = deepcopy(next(iter(routes.values())))
+    second.update(target='other:engine', target_unit=22)
+    second['cells'][0].update(unit_number=101, position={'x': 2.5, 'y': 1.5})
+    if field:
+        second[field] += 1
+    second['id'] = connection_key(second)
+    routes[second['id']] = second
+    memory = CampaignMemory('test-session', 'rocket_launch', connector_ownership=owner)
+    check_retained_owners(tmp_path, asdict(memory), allowed=field is None)
+
+
+@pytest.mark.parametrize('field', ['surface_index', 'force_index', None])
+def test_connector_matches_solid_epoch(tmp_path, field):
+    from test_cross_family_paid_identity import _solid_memory
+
+    memory = _solid_memory()
+    owner = connector_owner()
+    owner['session_id'] = memory.session_id
+    route = next(iter(owner['routes'].values()))
+    route['session_id'] = memory.session_id
+    if field:
+        route[field] += 1
+    memory.connector_ownership = owner
+    check_retained_owners(tmp_path, asdict(memory), allowed=field is None)
+
+
+@pytest.mark.parametrize('actor', [11, 12, 100, 13])
+def test_character_unit_is_distinct_from_endpoints_and_cells(tmp_path, actor):
+    owner = connector_owner()
+    next(iter(owner['routes'].values()))['actor_unit'] = actor
+    memory = CampaignMemory('test-session', 'rocket_launch', connector_ownership=owner)
+    check_retained_owners(tmp_path, asdict(memory), allowed=actor == 13)
+
+
+@pytest.mark.parametrize('family, part', [('solid', 'belt:1'), ('outpost', 'chest'),
+                                          ('outpost', 'drill'), ('coal', 'chest'), ('coal', 'drill')])
+@pytest.mark.parametrize('overlap', [False, True])
+def test_connector_avoids_paid_construction(tmp_path, family, part, overlap):
+    from test_cross_family_paid_identity import (_solid_memory, _outpost_memory,
+                                                 _coal_memory_with_shared_solid_endpoint)
+    if family == 'coal':
+        from coal_supply_fixtures import full
+        from jev_factorio import coal_supply, solid_routes
+        memory, _ = _coal_memory_with_shared_solid_endpoint()
+        state = full()
+        memory.coal_commitments = {key: coal_supply.commitment(row)
+                                   for key, row in coal_supply.sources(state).items()}
+        memory.solid_commitments = {key: solid_routes.commitment(row)
+                                    for key, row in solid_routes.routes(state).items()}
+    else:
+        memory = _solid_memory() if family == 'solid' else _outpost_memory()
+    saved = next(iter(getattr(memory, family + '_commitments').values()))
+    step = next(step for step in saved['steps'] if step['part'] == part)
+    owner = connector_owner()
+    owner['session_id'] = memory.session_id
+    route = next(iter(owner['routes'].values()))
+    route['session_id'] = memory.session_id
+    route['cells'][0]['unit_number'] = 999999
+    point = step['position']
+    route['cells'][0]['position'] = ({'x': point['x'] + (.5 if family == 'outpost' and part == 'drill' else 0),
+                                      'y': point['y'] + (.5 if family == 'outpost' and part == 'drill' else 0)}
+                                     if overlap else {'x': 999.5, 'y': 999.5})
+    memory.connector_ownership = owner
+    check_retained_owners(tmp_path, asdict(memory), allowed=not overlap)
+
+
+@pytest.mark.parametrize('actor', [100, 17, 999999])
+def test_character_unit_is_distinct_from_other_retained_entities(tmp_path, actor):
+    from test_cross_family_paid_identity import _input_memory
+
+    memory = _input_memory()
+    owner = connector_owner()
+    owner['session_id'] = memory.session_id
+    route = next(iter(owner['routes'].values()))
+    route.update(session_id=memory.session_id, actor_unit=actor)
+    route['cells'][0]['unit_number'] = 200
+    memory.connector_ownership = owner
+    check_retained_owners(tmp_path, asdict(memory), allowed=actor == 999999)
