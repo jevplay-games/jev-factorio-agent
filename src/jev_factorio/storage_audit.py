@@ -201,6 +201,7 @@ def _validate_sample(sample: dict) -> None:
     if len(set(reduced)) != len(reduced) or any(
             _overlaps_named_root(path, set(reduced) - {path}) for path in reduced):
         raise ValueError("Overlapping inventory root paths")
+    parent_targets: dict[Path, Path] = {}
     for path, own_target in zip(reduced, resolved):
         other_targets = targets - {own_target}
         if (path in resolved_parents or path in other_targets
@@ -209,6 +210,12 @@ def _validate_sample(sample: dict) -> None:
         # With a canonical parent, the final non-symlink root must resolve to itself.
         if os.name == "posix" and path.parent in canonical and path != own_target:
             raise ValueError("Invalid resolved inventory root path")
+        # An ordinary non-symlink leaf identifies where its parent resolved,
+        # even when siblings reach that parent through an intermediate link.
+        if os.name == "posix" and path.name not in ("", ".."):
+            parent = parent_targets.setdefault(path.parent, own_target.parent)
+            if parent != own_target.parent:
+                raise ValueError("Conflicting resolved inventory root parents")
     limit_reached = False
     for name in sorted(roots):
         row = roots[name]

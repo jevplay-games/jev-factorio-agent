@@ -224,6 +224,39 @@ def test_sibling_root_paths_remain_comparable(samples):
     assert all(row["comparable"] for row in growth(before, after)["roots"].values())
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX symlink semantics")
+@pytest.mark.parametrize("side", [0, 1])
+@pytest.mark.parametrize("parent", ["/current", "/../current", "/current/data/.."])
+def test_conflicting_sibling_parent_targets_rejected(samples, side, parent):
+    _, before, after = samples
+    for sample in (before, after):
+        sample["roots"]["controller"].update(path="/current/data", resolved_path="/new/data")
+        sample["roots"]["other"].update(path=parent + "/logs", resolved_path="/new/logs")
+    (before, after)[side]["roots"]["controller"]["resolved_path"] = "/old/data"
+    with pytest.raises(ValueError, match="resolved"):
+        growth(before, after)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX symlink semantics")
+def test_siblings_under_shared_symlink(tmp_path):
+    link = tmp_path / "current"
+    roots = {name: link / name for name in ("data", "logs")}
+    for target in ("old", "new"):
+        for name in roots:
+            (tmp_path / target / name).mkdir(parents=True)
+    link.symlink_to(tmp_path / "old", target_is_directory=True)
+    before = snapshot(roots)
+    after = snapshot(roots)
+    after["at"] = before["at"] + 1
+    assert all(row["comparable"] for row in growth(before, after)["roots"].values())
+
+    link.unlink()
+    link.symlink_to(tmp_path / "new", target_is_directory=True)
+    changed = snapshot(roots)
+    changed["at"] = after["at"] + 1
+    assert all(not row["comparable"] for row in growth(after, changed)["roots"].values())
+
+
 @pytest.mark.parametrize("side", [0, 1])
 @pytest.mark.parametrize("changes", [
     {"complete": True},
