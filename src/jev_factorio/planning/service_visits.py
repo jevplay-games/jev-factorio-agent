@@ -145,6 +145,8 @@ def service_visit(planner, plan, *, max_steps: int = 3):
             add(planner._transfer(source, item, count).steps[0])
     # Collect only a batch that the active planner already considers ready.
     for product in recipe.get('products', []):
+        if len(steps) >= max_steps:
+            break
         item = product['name']
         desired = max(planner.targets.get(item, 0), getattr(planner, 'demands', {}).get(item, 0))
         if not desired:
@@ -155,17 +157,19 @@ def service_visit(planner, plan, *, max_steps: int = 3):
             continue
         if pickup and pickup.steps[0].action == 'factory_extract':
             add(pickup.steps[0])
+    diagnostics = {**budget.summary(), **({'step_budget_exhausted': True}
+                   if len(steps) >= max_steps else {})}
     if len(steps) == 1:
         if getattr(snapshot, '_campaign_diagnostics', False):
             return replace(plan, materials={**(plan.materials or {}), 'service_visit': {
-                **budget.summary(), 'steps': 1, 'unit_numbers': [entities[role]['unit_number']]}})
+                **diagnostics, 'steps': 1, 'unit_numbers': [entities[role]['unit_number']]}})
         return plan
     identity = [{k: v for k, v in s.parameters.items() if k != 'receipt'}
                 | {'action': s.action} for s in steps]
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:16]
     result = replace(plan, id=f'service:{source}:{digest}', steps=tuple(steps),
                    materials={**(plan.materials or {}), 'service_visit': {
-                       **budget.summary(), 'steps': len(steps),
+                       **diagnostics, 'steps': len(steps),
                        'unit_numbers': [entities[s.parameters['role']]['unit_number'] for s in steps],
                        'paid_stock_now': {item: admitted_stock[item] for item in sorted(
                            {item for step in steps for item in (step.costs or {})})}}},
