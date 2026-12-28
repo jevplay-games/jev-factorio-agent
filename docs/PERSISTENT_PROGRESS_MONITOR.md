@@ -78,8 +78,13 @@ python -m jev_factorio.progress_watch \
 Each command file is a JSON argument list starting with an absolute executable.
 Adapters are trusted deployment configuration: review and pin their contents.
 The probe's stdout is JSON; the optional display adapter receives classified
-status on stdin. Use it only to update a dedicated status display, and verify
-OBS Program rather than Preview. Adapter errors are recorded by type without
+status on stdin. Probe stdout is limited to 65,536 bytes, including whitespace;
+the monitor stops an adapter as soon as it exceeds that limit. The timeout covers
+both reading the probe and waiting for it to exit. Probe stderr and both display
+output streams are discarded. Cleanup terminates the direct adapter process;
+adapters must not leave descendants holding their output streams open. Use the
+display only to update a dedicated status display, and verify OBS Program rather
+than Preview. Adapter errors are recorded by type without
 copying raw stderr or secrets into the status. A display failure does not
 misrepresent the game as healthy or overwrite the game's classification.
 
