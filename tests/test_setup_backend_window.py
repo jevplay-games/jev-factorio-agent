@@ -80,3 +80,30 @@ def test_mock_without_backend_cuts_is_complete():
         timing.mark(stage)
     assert statuses(timing) == ('complete', 'complete')
     assert timing.result()['backend_phases'] == []
+
+
+@pytest.mark.parametrize('clock', [0, 1])
+def test_boundary_failure_keeps_consecutive_evidence_and_stops_sampling(clock):
+    samples = [(i * 10, i * 10) for i in range(12)]
+    samples[8] = tuple(69 if index == clock else value
+                       for index, value in enumerate(samples[8]))
+    calls = []
+
+    def wall():
+        calls.append(samples[len(calls)])
+        return calls[-1][0]
+
+    timing = SetupTiming(None, backend_expected=True, wall_clock=wall,
+                         cpu_clock=lambda: calls[-1][1], thread_clock=lambda: 0)
+    for stage in STAGES[:4]:
+        timing.mark(stage)
+    for stage in BACKEND_STAGES:
+        timing.mark_backend(stage)
+    for stage in STAGES[4:]:
+        timing.mark(stage)
+
+    assert len(calls) == 9
+    for result in (timing.result(), timing.profile_result()):
+        assert result['status'] == 'partial'
+        assert [(row['from'], row['to']) for row in result['phases']] == list(zip(STAGES[:3], STAGES[1:4]))
+        assert [(row['from'], row['to']) for row in result['backend_phases']] == list(zip(BACKEND_STAGES, BACKEND_STAGES[1:]))
