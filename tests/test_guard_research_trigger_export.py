@@ -49,6 +49,9 @@ def test_trigger_members_can_raise_without_aborting_export(missing):
     assert catalog["technologies"]["automation"]["trigger"] is None
     tree = rc.Tree(catalog)
     current = tree.summary(set(), None, None, {})["current"]
+    if "type" in missing:
+        assert current is None
+        current = tree.summary(set(), "electronics", None, {})["current"]
     assert current is not None
     assert current["name"] == "electronics"
     assert current["on_path"] is True
