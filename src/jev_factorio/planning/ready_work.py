@@ -167,15 +167,19 @@ class ReadyWorkPlanner(EconomicProduction, FactoryPlanner):
         if (not role.startswith(("recipe:", "capacity:")) or not recipe
                 or machine.get("crafting") is not True):
             return plan
-        prototype = self.catalog.machines.get(machine.get("name"), {})
-        if not prototype or not (prototype.get("burner") or prototype.get("electric")):
+        prototype = self.catalog.machines.get(machine.get("name"))
+        if not isinstance(prototype, dict):
+            return plan
+        burner, electric = prototype.get("burner"), prototype.get("electric")
+        if (type(burner) is not bool or type(electric) is not bool
+                or not (burner or electric)):
             return plan
         fuel = machine.get("fuel")
-        if (prototype.get("burner") and (not isinstance(fuel, dict)
+        if (burner and (not isinstance(fuel, dict)
                 or type(fuel.get("coal")) is not int or fuel["coal"] < 5)):
             return plan
         energy = machine.get("energy")
-        if prototype.get("electric") and (not finite_number(energy) or energy <= 0):
+        if electric and (not finite_number(energy) or energy <= 0):
             return plan
         ingredients = recipe.get("ingredients")
         products = recipe.get("products")

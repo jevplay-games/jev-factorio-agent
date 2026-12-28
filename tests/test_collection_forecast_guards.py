@@ -100,3 +100,27 @@ def test_planner_path_preserves_pickup_for_duplicate_input():
     assert step.action == 'factory_extract'
     assert step.parameters['quantity'] == 1
     assert state == before
+
+
+@pytest.mark.parametrize('prototype', [
+    ['stone-furnace'],
+    {'burner': 'false', 'electric': False},
+    {'burner': False, 'electric': 'false'},
+    {'burner': True, 'electric': 0},
+    {'burner': 1, 'electric': True},
+    {'burner': True},
+    {'electric': True},
+    {'burner': False, 'electric': False},
+])
+def test_invalid_power_evidence_preserves_extraction(prototype):
+    catalog, state, planner, plan = setup_forecast()
+    catalog.machines['stone-furnace'] = prototype
+    state.factory['entities'][ROLE]['energy'] = 100
+    assert planner._batch_collection(plan, 20) is plan
+
+
+def test_fluid_input_with_malformed_prototype_preserves_extraction():
+    catalog, _, planner, plan = setup_forecast()
+    catalog.recipes[ITEM]['ingredients'][0]['type'] = 'fluid'
+    catalog.machines['stone-furnace'] = ['stone-furnace']
+    assert planner._batch_collection(plan, 20) is plan
