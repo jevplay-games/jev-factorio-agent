@@ -7,6 +7,7 @@ import math
 from copy import deepcopy
 from dataclasses import replace
 
+from .fuel_service import coal_capacity
 from .service_policy import ServiceBudget, carried_stock
 
 TRANSFER_ACTIONS = {'factory_insert', 'factory_extract'}
@@ -103,8 +104,15 @@ def service_visit(planner, plan, *, max_steps: int = 3):
         low, maximum = (2, 5) if name in {'burner-inserter', 'burner-mining-drill'} else (5, 50)
         fuel = machine.get('fuel', {}).get('coal', 0)
         if fuel < low and spendable.get('coal', 0):
+            try:
+                capacity = coal_capacity(machine.get('fuel_insertable'))
+            except ValueError:
+                continue
             count = min(maximum - fuel, spendable['coal'])
-            add(planner._transfer(target, 'coal', count).steps[0])
+            if capacity is not None:
+                count = min(count, capacity)
+            if count:
+                add(planner._transfer(target, 'coal', count).steps[0])
     # Feed only real carried solids for an already configured dedicated recipe.
     # Route ownership guards reject hand-feeding an automated input cell.
     for ingredient in recipe.get('ingredients', []):
