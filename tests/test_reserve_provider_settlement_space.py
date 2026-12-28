@@ -238,8 +238,6 @@ def test_legacy_dispatches_can_settle_with_less_than_full_reserve(tmp_path, monk
     monkeypatch.setattr(module, limit, boundary)
     reopened = ProviderDecisionWAL(path)
     with pytest.raises(WALCapacityError):
-        fail(reopened, 'a')  # Fits on disk but leaves the same deficit.
-    with pytest.raises(WALCapacityError):
         reopened.mark_may_have_been_sent(identity('c'), REQUEST)
     with pytest.raises(WALCapacityError):
         reopened.record_error(identity('c'), REQUEST, 'local_admission', module.NOT_SENT)
@@ -273,3 +271,34 @@ def test_dispatch_checks_projected_cooldown_depth(tmp_path, monkeypatch):
     with pytest.raises(WALCapacityError):
         wal.mark_may_have_been_sent(identity('a'), REQUEST)
     assert wal.inspect(identity('a'), REQUEST).state == 'reserved'
+
+
+def test_legacy_full_failure_preserves_unchanged_node_deficit(tmp_path, monkeypatch):
+    path = tmp_path / 'legacy-full-failure'
+    wal = ProviderDecisionWAL.initialize(path)
+    for actor in ('a', 'b', 'c'):
+        wal.reserve(identity(actor), REQUEST)
+    for actor in ('a', 'b'):
+        wal.mark_may_have_been_sent(identity(actor), REQUEST)
+
+    document = module._read_document(path)
+    del document['ledger_sha256']
+    current_nodes = module._check_json_shape(document, max_nodes=None)
+    monkeypatch.setattr(module, 'MAX_JSON_NODES', current_nodes + 18)
+    assert wal._reservation_deficit(module._read_document(path))[1] == 4
+    before = path.read_bytes()
+    with pytest.raises(WALCapacityError):
+        wal.record_error(identity('c'), REQUEST, 'local_admission', module.NOT_SENT)
+    assert path.read_bytes() == before
+
+    reopened = ProviderDecisionWAL(path)
+    assert reopened.record_error(identity('a'), REQUEST, 'rate_limit', RESPONSE_RECEIVED,
+                                 cooldown=COOLDOWN, http_status=429).state == 'failed'
+    assert reopened._reservation_deficit(module._read_document(path))[1] == 4
+    assert reopened.record_error(identity('b'), REQUEST, 'unknown_outcome',
+                                 module.MAY_HAVE_BEEN_SENT).state == 'ambiguous'
+    recovered = ProviderDecisionWAL(path).inspect(identity('a'), REQUEST)
+    assert recovered.error_category == 'rate_limit'
+    events = module._read_document(path)['records'][0]['events']
+    assert events[-1]['cooldown'] == COOLDOWN
+    assert events[-1]['http_status'] == 429

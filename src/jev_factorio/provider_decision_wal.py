@@ -816,7 +816,8 @@ class ProviderDecisionWAL:
             raise WALCapacityError("Projected provider failures exceed JSON bounds") from error
         return max(0, size - MAX_LEDGER_BYTES), max(0, nodes - MAX_JSON_NODES)
 
-    def _commit(self, document: dict, *, settling_dispatch: bool = False) -> None:
+    def _commit(self, document: dict, *, settling_dispatch: bool = False,
+                failure_settlement: bool = False) -> None:
         try:
             _seal_document(document)
         except ValueError as error:
@@ -826,13 +827,14 @@ class ProviderDecisionWAL:
 
         deficit = self._reservation_deficit(document)
         if any(deficit):
-            # Only a settlement can draw down a legacy deficit. Compare with
+            # Only a settlement can leave a legacy deficit. Compare with
             # the durable state under the same writer lock, without trading
             # a smaller byte shortfall for a larger node shortfall or vice versa.
             if not settling_dispatch:
                 raise WALCapacityError("Insufficient room for pending provider failures")
             previous = self._reservation_deficit(_read_document(self.path))
-            if deficit == previous or any(new > old for new, old in zip(deficit, previous)):
+            if ((deficit == previous and not failure_settlement)
+                    or any(new > old for new, old in zip(deficit, previous))):
                 raise WALCapacityError("Insufficient room for pending provider failures")
         atomic_json(self.path, document)
         observed = _read_document(self.path)
@@ -1071,7 +1073,8 @@ class ProviderDecisionWAL:
             )
             record["error_category"] = category
             _seal_record(record)
-            self._commit(document, settling_dispatch=view.state == "may_have_been_sent")
+            self._commit(document, settling_dispatch=view.state == "may_have_been_sent",
+                         failure_settlement=view.state == "may_have_been_sent")
             return self._view(record)
 
     def recover_response(self, identity: ProviderDecisionIdentity,
