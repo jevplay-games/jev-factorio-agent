@@ -322,6 +322,10 @@ class AsyncMockJevClient:
     async def evaluate(self, state: dict, questions: dict, *, identity: RequestIdentity,
                        deadline: float | None = None,
                        decision_lease=None) -> AsyncProviderResult:
+        if decision_lease is not None:
+            snapshot = self.prepare_decision_payload(state, questions)
+            payload_sha256 = request_payload_sha256(snapshot)
+            decision_lease.assert_transport_payload(identity, snapshot, payload_sha256)
         if deadline is not None:
             if (not isinstance(deadline, (int, float)) or isinstance(deadline, bool)
                     or not math.isfinite(deadline)):
@@ -332,17 +336,19 @@ class AsyncMockJevClient:
                 if decision_lease is not None:
                     decision_lease.record_failure(error, NOT_SENT)
                 raise error
-        snapshot = self.prepare_decision_payload(state, questions)
+        if decision_lease is None:
+            snapshot = self.prepare_decision_payload(state, questions)
+            payload_sha256 = request_payload_sha256(snapshot)
         if decision_lease is not None:
             decision_lease.mark_may_have_been_sent()
         answers = MockJevClient().evaluate(snapshot["state"], snapshot["questions"])
         if decision_lease is None:
             return make_result(identity, answers, None, self.model, self.model,
-                               request_payload_sha256(snapshot))
+                               payload_sha256)
         try:
             result = _validated_async_result(
                 identity, answers, None, self.model, self.model,
-                request_payload_sha256(snapshot), questions, 0,
+                payload_sha256, snapshot["questions"], 0,
             )
         except AsyncProviderPayloadError as error:
             if decision_lease is not None:
