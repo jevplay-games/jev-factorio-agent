@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import fcntl
 import hashlib
 import json
 import math
@@ -2464,6 +2463,8 @@ Only report repaired when every acceptance requirement is verified.
         return accepted and durable
 
     def run(self, manual_intervention: dict | None = None) -> int:
+        import fcntl
+
         self.config.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         with self.lock_path().open("a") as lock:
             try:

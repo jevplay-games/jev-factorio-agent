@@ -55,6 +55,29 @@ Timeouts and uncertain transport failures preserve the pending phase. Restarting
 does not grant another attempt. Completed records are archived by content hash
 before a new batch replaces them; normal storage admission limits remain.
 
+The offline `python -m jev_factorio.diagnostics CHECKPOINT --session-id ID
+--target TARGET` report separates native action evidence from model work. Its
+`model_obligations.two_stage` contains only the validated saved phase and
+settled outcome, or null when absent. Ready means a request was prepared;
+pending means delivery is uncertain; received means a validated answer was
+saved; settled records the protocol outcome, not proof of a native action.
+The report omits request bodies, answers, bindings and provider details.
+
+`async_pointer_present` indicates only that the checkpoint retains an async
+archive pointer. It does not establish remote delivery or settlement, even if
+the pointer itself has a disposition. With no native pending action or
+background job, an unresolved outer selection attempt, an unsettled two-stage
+phase or an async pointer produces `model_work_present`. A settled decision is
+not finalized until its matching outer attempt has a compatible terminal outcome;
+the report checks current and verified archived attempts, including legacy pending
+attempts. Initial checkpoint loading verifies archive segments; a missing or
+corrupt segment rejects the capture with exit 2 and no JSON report. If archive
+verification fails later during the ledger check, the selection is treated as
+unresolved.
+Existing native, background and stale capture assessments take precedence. `no_pending_action` describes the absence of a
+pending native action and does not establish that the whole campaign is complete.
+The report is read-only and never authorizes replay, retry, clearing or recovery.
+
 Fresh validated observations are required before assessment, between phases,
 and after choice. Changes in semantic native facts invalidate the decision;
 known observation clocks use the established normalization. This is conservative:
