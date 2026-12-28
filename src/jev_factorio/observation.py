@@ -9,6 +9,7 @@ from collections import Counter
 from copy import deepcopy
 from contextlib import contextmanager
 from pathlib import Path
+from .capacity_audit import MEM_COUNTERS, _memory, _parsed, _pressure
 from .iteration_timing import measured, span, native_io, request_size
 
 MAX_PAYLOAD_BYTES = 8 * 1024 * 1024
@@ -241,28 +242,25 @@ def parse_snapshot(raw: str, profile: ObservationProfile, *, schemas: tuple[int,
 
 
 def host_pressure(root: Path = Path("/proc")) -> dict:
-    """Read only fixed non-identifying host counters, never environment or argv."""
-    result = {"schema": 1, "sampled_monotonic_ns": time.monotonic_ns(), "available": False}
-    try:
-        memory = {}
-        for line in (root / "meminfo").read_text().splitlines():
-            key, value = line.split(":", 1)
-            if key in {"MemAvailable", "MemTotal", "SwapTotal", "SwapFree"}:
-                memory[key + "_kib"] = int(value.split()[0])
-        pressure = {}
-        for kind in ("cpu", "memory", "io"):
-            path = root / "pressure" / kind
-            if path.is_file():
-                rows = {}
-                for line in path.read_text().splitlines():
-                    parts = line.split()
-                    if parts and parts[0] in {"some", "full"}:
-                        values = dict(part.split("=", 1) for part in parts[1:])
-                        row = {key: float(values[key]) for key in ("avg10", "avg60", "avg300", "total") if key in values}
-                        if all(math.isfinite(v) and v >= 0 for v in row.values()):
-                            rows[parts[0]] = row
-                pressure[kind] = rows
-        result.update(available=True, memory=memory, pressure=pressure)
-    except (OSError, ValueError, IndexError):
+    """Read allowlisted counters using the capacity audit's validation rules."""
+    sampled = time.monotonic_ns()
+    memory_bytes = _parsed(root / "meminfo", _memory)
+    memory = None if memory_bytes is None else {
+        key.removesuffix("_bytes") + "_kib": value // 1024
+        for key, value in memory_bytes.items()
+    }
+    pressure = {}
+    for kind in ("cpu", "memory", "io"):
+        rows = _parsed(root / "pressure" / kind, _pressure)
+        pressure[kind] = ({name: {**{k: v for k, v in row.items() if k != "total_usec"},
+                                  "total": row["total_usec"]}
+                           for name, row in rows.items()} if rows else None)
+    available = bool(memory) or any(pressure.values())
+    result = {"schema": 1, "sampled_monotonic_ns": sampled,
+              "available": available, "memory": memory,
+              "memory_missing": sorted(MEM_COUNTERS - {
+                  key.removesuffix("_kib") for key in memory or {}}),
+              "pressure": pressure}
+    if not available:
         result["reason"] = "host_counters_unavailable"
     return result
