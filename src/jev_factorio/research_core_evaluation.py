@@ -15,6 +15,7 @@ def reduce_core_run(run: VerifiedRun, *, allow_mixed_treatments: bool = False) -
     tables = {name: [] for name in ("events", "decisions", "model_calls", "actions",
                                     "milestones", "interventions")}
     observations, decisions, calls, actions, milestones = {}, {}, {}, {}, {}
+    call_bindings = {}
     native_victory_observations, native_victory_milestones = set(), set()
     goal_checks = {}
     observation_decisions, action_payloads, action_returns = {}, {}, {}
@@ -110,6 +111,11 @@ def reduce_core_run(run: VerifiedRun, *, allow_mixed_treatments: bool = False) -
                 requested_models.add(text(requested, "requested_model"))
             if config.get("requested_model") is not None and requested != config["requested_model"]:
                 problems.add("changed:requested_model")
+            call_bindings[key] = {
+                "session_id": event.get("session_id") or payload.get("session_id"),
+                "observation_id": payload.get("observation_id"),
+                "requested_model": requested,
+            }
             calls[key] = {
                 "run_id": run_id, "model_call_id": reference(payload, "model_call_id"),
                 "segment_id": trace, "decision_id": row["decision_id"],
@@ -123,6 +129,15 @@ def reduce_core_run(run: VerifiedRun, *, allow_mixed_treatments: bool = False) -
                 raise EvidenceError("Unmatched or duplicate causal model response")
             if calls[key]["decision_id"] != row["decision_id"]:
                 raise EvidenceError("Causal model response changes decision identity")
+            response_bindings = {
+                "session_id": event.get("session_id") or payload.get("session_id"),
+                "observation_id": payload.get("observation_id"),
+                "requested_model": payload.get("requested_model"),
+            }
+            for field, requested in call_bindings[key].items():
+                observed = response_bindings[field]
+                if requested is not None and observed is not None and requested != observed:
+                    raise EvidenceError(f"Causal model response changes {field} identity")
             if payload.get("status") not in {"ok", "error"}:
                 raise EvidenceError("Invalid causal model response status")
             resolved = payload.get("resolved_model")
