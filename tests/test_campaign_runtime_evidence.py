@@ -85,3 +85,19 @@ def test_ordered_snapshots_still_check_each_runtime(tmp_path, snapshot):
     data[1]['state']['tick'] = data[1]['tick'] = 14
     with pytest.raises(ValueError, match='regression'):
         report(tmp_path, data)
+
+
+def test_invalid_initial_runtime_still_checks_row_timings(tmp_path):
+    rows = records()
+    middle = rows[1]
+    middle['state'] = deepcopy(middle['after_state'])
+    middle['state']['factory']['acceptance_runtime']['speed'] = True
+    path = tmp_path / 'capture.jsonl'
+
+    result = analyze(write(path, rows))
+    assert 'normal_speed_native_runtime' in result['issues']
+    assert result['timing_seconds']['phase:observe']['count'] == 3
+
+    middle['phases'][0]['seconds'] = True
+    with pytest.raises(ValueError, match='Invalid timing duration'):
+        analyze(write(path, rows))

@@ -33,11 +33,19 @@ CHECKPOINT_OPERATIONS = ({'capture_calls', 'serialization_calls', 'measured_call
 
 
 def distribution(values: list[int]) -> dict:
-    ordered = sorted(values)
-    return {'count': len(ordered), 'median_ns': statistics.median(ordered) if ordered else None,
-            'p95_ns': ordered[math.ceil(0.95 * len(ordered)) - 1] if ordered else None,
-            'total_ns': sum(ordered)}
-
+    try:
+        # Every published sample must fit the floating-point median path,
+        # including samples that happen not to be part of an even median.
+        for value in values:
+            nonnegative(value)
+            if not math.isfinite(float(value)):
+                raise ValueError('Invalid duration')
+        ordered = sorted(values)
+        return {'count': len(ordered), 'median_ns': statistics.median(ordered) if ordered else None,
+                'p95_ns': ordered[math.ceil(0.95 * len(ordered)) - 1] if ordered else None,
+                'total_ns': sum(ordered)}
+    except ArithmeticError:
+        raise ValueError('Invalid latency duration arithmetic') from None
 
 def nonnegative(value) -> int:
     if type(value) is not int or value < 0:
@@ -398,8 +406,8 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                         # These are aggregates for this record. Missing fields
                         # in legacy records are unknown, never zero samples.
                         samples['per_record_checkpoint:' + key].append(nonnegative(value))
-            except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as error:
-                raise ValueError(f'Invalid latency record at line {records}') from error
+            except (KeyError, TypeError, ValueError, AttributeError, ArithmeticError):
+                raise ValueError(f'Invalid latency record at line {records}') from None
     if not records:
         raise ValueError('Empty latency capture')
     for stage in NATIVE_STAGES:
@@ -582,8 +590,8 @@ def analyze_research_run(run_dir: Path, *, max_records: int = MAX_RECORDS,
                                 unavailable.add('model_inter_request_wall_or_process_cpu')
                             if gap['thread_cpu_ns'] is None:
                                 unavailable.add('model_inter_request_thread_cpu')
-            except (KeyError, TypeError, ValueError, AttributeError, UnicodeError, OverflowError) as error:
-                raise ValueError(f'Invalid verified latency event at record {records}') from error
+            except (KeyError, TypeError, ValueError, AttributeError, UnicodeError, ArithmeticError):
+                raise ValueError(f'Invalid verified latency event at record {records}') from None
     after = verify_run(run_dir, allow_incomplete=allow_incomplete,
                        max_events=max_records)
     if before != after or records != before['event_count']:

@@ -7,6 +7,33 @@ from .preflight_codes import CONNECTION_PREFLIGHT_CODES
 from .telemetry import WAIT_ACTIONS
 
 
+def _model_bindings(event: dict) -> dict[str, str | None]:
+    payload = event["payload"]
+    bindings = {
+        "session_id": event.get("session_id") or payload.get("session_id"),
+        "observation_id": payload.get("observation_id"),
+        "requested_model": payload.get("requested_model"),
+        "decision_id": payload.get("decision_id"),
+    }
+    for field in ("observation_id", "requested_model"):
+        if bindings[field] is not None:
+            text(bindings[field], field)
+
+    provider = payload.get("provider_identity")
+    if provider is None:
+        return bindings
+    if not isinstance(provider, dict):
+        raise EvidenceError("provider_identity must be an object")
+    for field in ("session_id", "observation_id", "decision_id"):
+        if provider.get(field) is None:
+            continue
+        value = text(provider[field], f"provider_identity.{field}")
+        if bindings[field] is not None and bindings[field] != value:
+            raise EvidenceError(f"provider_identity.{field} disagrees with causal event")
+        bindings[field] = value
+    return bindings
+
+
 def reduce_core_run(run: VerifiedRun, *, allow_mixed_treatments: bool = False) -> RunEvaluation:
     manifest = run.manifest
     config = manifest["configuration"]
@@ -15,6 +42,7 @@ def reduce_core_run(run: VerifiedRun, *, allow_mixed_treatments: bool = False) -
     tables = {name: [] for name in ("events", "decisions", "model_calls", "actions",
                                     "milestones", "interventions")}
     observations, decisions, calls, actions, milestones = {}, {}, {}, {}, {}
+    call_bindings = {}
     native_victory_observations, native_victory_milestones = set(), set()
     goal_checks = {}
     observation_decisions, action_payloads, action_returns = {}, {}, {}
@@ -52,6 +80,10 @@ def reduce_core_run(run: VerifiedRun, *, allow_mixed_treatments: bool = False) -
             sessions.add(event["session_id"])
             if payload.get("session_id") not in (None, event["session_id"]):
                 raise EvidenceError("Core envelope and causal session disagree")
+        if kind in {"model_request", "model_response"}:
+            bindings = _model_bindings(event)
+            if bindings["session_id"] is not None:
+                sessions.add(bindings["session_id"])
         for field, value in event["correlation"].items():
             if payload.get(field) is not None and payload[field] != value:
                 raise EvidenceError("Core envelope and causal correlation disagree")
@@ -110,6 +142,7 @@ def reduce_core_run(run: VerifiedRun, *, allow_mixed_treatments: bool = False) -
                 requested_models.add(text(requested, "requested_model"))
             if config.get("requested_model") is not None and requested != config["requested_model"]:
                 problems.add("changed:requested_model")
+            call_bindings[key] = bindings
             calls[key] = {
                 "run_id": run_id, "model_call_id": reference(payload, "model_call_id"),
                 "segment_id": trace, "decision_id": row["decision_id"],
@@ -123,6 +156,10 @@ def reduce_core_run(run: VerifiedRun, *, allow_mixed_treatments: bool = False) -
                 raise EvidenceError("Unmatched or duplicate causal model response")
             if calls[key]["decision_id"] != row["decision_id"]:
                 raise EvidenceError("Causal model response changes decision identity")
+            for field, requested in call_bindings[key].items():
+                observed = bindings[field]
+                if requested is not None and observed is not None and requested != observed:
+                    raise EvidenceError(f"Causal model response changes {field} identity")
             if payload.get("status") not in {"ok", "error"}:
                 raise EvidenceError("Invalid causal model response status")
             resolved = payload.get("resolved_model")

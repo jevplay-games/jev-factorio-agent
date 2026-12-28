@@ -39,8 +39,9 @@ class SetupTiming:
         self.thread_clock = (getattr(time, 'thread_time_ns', None)
                              if thread_clock is None else thread_clock)
         self.thread_valid = callable(self.thread_clock)
-        self._sampling_thread = None
         self._last_thread_sample = None
+        self._sampling_thread = None
+        self._last_sample = None
         self.cuts: list[tuple[str, int, int]] = []
         self.backend_cuts: list[tuple[str, int, int]] = []
         self.thread_cuts: list[tuple[int | None, ...]] = []
@@ -57,10 +58,10 @@ class SetupTiming:
             return None
         thread = None
         if self.thread_valid:
-            sampling_thread = threading.current_thread()
+            current_thread = threading.current_thread()
             if self._sampling_thread is None:
-                self._sampling_thread = sampling_thread
-            elif sampling_thread is not self._sampling_thread:
+                self._sampling_thread = current_thread
+            elif current_thread is not self._sampling_thread:
                 self.thread_valid = False
         if self.thread_valid:
             try:
@@ -79,42 +80,34 @@ class SetupTiming:
                     self._last_thread_sample = thread
         return wall, cpu, thread
 
-    def mark(self, stage: str) -> None:
-        if stage not in STAGES or (self.cuts and STAGES.index(stage) <= STAGES.index(self.cuts[-1][0])):
+    def _record(self, stage, stages, cuts, thread_cuts):
+        if not self.valid:
+            return
+        if len(cuts) >= len(stages) or stage != stages[len(cuts)]:
             self.valid = False
             return
         sample = self._sample()
-        if sample is None:
+        if sample is None or (self._last_sample is not None and
+                              (sample[0] < self._last_sample[0] or
+                               sample[1] < self._last_sample[1])):
             self.valid = False
             return
         wall, cpu, thread = sample
-        if self.cuts and (wall < self.cuts[-1][1] or cpu < self.cuts[-1][2]):
-            self.valid = False
-            return
-        if (self.backend_cuts and self.cuts and self.cuts[-1][0] == 'dashboard_ready'
-                and (wall < self.backend_cuts[-1][1] or cpu < self.backend_cuts[-1][2])):
-            self.valid = False
-            return
-        self.cuts.append((stage, wall, cpu))
-        self.thread_cuts.append((thread,))
+        self._last_sample = (wall, cpu)
+        cuts.append((stage, wall, cpu))
+        thread_cuts.append((thread,))
+
+    def mark(self, stage: str) -> None:
+        self._record(stage, STAGES, self.cuts, self.thread_cuts)
 
     def mark_backend(self, stage: str) -> None:
-        if (not self.cuts or self.cuts[-1][0] != 'dashboard_ready'
-                or stage not in BACKEND_STAGES or (self.backend_cuts and
-                BACKEND_STAGES.index(stage) <= BACKEND_STAGES.index(self.backend_cuts[-1][0]))):
+        if not self.valid:
+            return
+        if (not self.backend_expected or not self.cuts
+                or self.cuts[-1][0] != 'dashboard_ready'):
             self.valid = False
             return
-        sample = self._sample()
-        if sample is None:
-            self.valid = False
-            return
-        wall, cpu, thread = sample
-        previous = self.backend_cuts[-1] if self.backend_cuts else self.cuts[-1]
-        if wall < previous[1] or cpu < previous[2]:
-            self.valid = False
-            return
-        self.backend_cuts.append((stage, wall, cpu))
-        self.backend_thread_cuts.append((thread,))
+        self._record(stage, BACKEND_STAGES, self.backend_cuts, self.backend_thread_cuts)
 
     def result(self) -> dict:
         phases = []

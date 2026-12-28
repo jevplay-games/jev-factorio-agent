@@ -128,3 +128,112 @@ def test_failed_research_setup_publishes_partial_without_starting_step(tmp_path)
         ('setup_start', 'preflight_ready')]
     assert all(row['wall_ns'] >= 0 and row['process_cpu_ns'] >= 0
                for row in data['phases'])
+
+
+def _injected_timing(samples, *, backend_expected=True):
+    samples = iter(samples)
+    current = [None]
+
+    def wall():
+        current[0] = next(samples)
+        return current[0][0]
+
+    return SetupTiming(None, backend_expected=backend_expected, wall_clock=wall,
+                       cpu_clock=lambda: current[0][1], thread_clock=lambda: current[0][2])
+
+
+def _assert_prefixes(timing, outer, backend):
+    for result in (timing.result(), timing.profile_result()):
+        assert result['status'] == 'partial'
+        assert [(r['from'], r['to']) for r in result['phases']] == list(zip(outer, outer[1:]))
+        assert [(r['from'], r['to']) for r in result['backend_phases']] == list(zip(backend, backend[1:]))
+
+
+@pytest.mark.parametrize('clock', [0, 1])
+@pytest.mark.parametrize('boundary', ['attach_start', 'backend_ready'])
+def test_cross_boundary_clock_regression_keeps_only_valid_prefixes(clock, boundary):
+    samples = [[10 * i, 10 * i, 10 * i] for i in range(1, 13)]
+    # The backend's first sample follows dashboard; backend_ready follows fair_ready.
+    index = 4 if boundary == 'attach_start' else 8
+    samples[index][clock] = samples[index - 1][clock] - 1
+    timing = _injected_timing(samples)
+    for stage in STAGES[:4]:
+        timing.mark(stage)
+    for stage in BACKEND_STAGES:
+        timing.mark_backend(stage)
+    for stage in STAGES[4:]:
+        timing.mark(stage)
+    _assert_prefixes(timing, STAGES[:4], () if index == 4 else BACKEND_STAGES)
+
+
+@pytest.mark.parametrize('location', ['before_dashboard', 'after_backend', 'unexpected_backend'])
+def test_out_of_place_backend_marks_are_refused(location):
+    timing = _injected_timing([(i, i, i) for i in range(1, 20)],
+                              backend_expected=location != 'unexpected_backend')
+    if location == 'before_dashboard':
+        timing.mark('setup_start')
+        timing.mark_backend('attach_start')
+        _assert_prefixes(timing, STAGES[:1], ())
+    else:
+        for stage in STAGES[:4]:
+            timing.mark(stage)
+        if location == 'after_backend':
+            for stage in BACKEND_STAGES:
+                timing.mark_backend(stage)
+            timing.mark('backend_ready')
+        timing.mark_backend('attach_start')
+        _assert_prefixes(timing, STAGES[:5] if location == 'after_backend' else STAGES[:4],
+                         BACKEND_STAGES if location == 'after_backend' else ())
+
+
+def test_missing_boundary_never_creates_a_spanning_phase():
+    timing = _injected_timing([(i, i, i) for i in range(1, 10)], backend_expected=False)
+    for stage in ('setup_start', 'preflight_ready', 'dashboard_ready', 'backend_ready'):
+        timing.mark(stage)
+    _assert_prefixes(timing, STAGES[:2], ())
+
+
+@pytest.mark.parametrize('backend_expected', [False, True])
+def test_equal_timestamps_and_valid_nested_setup(backend_expected):
+    timing = _injected_timing([(10, 10, 10)] * 20, backend_expected=backend_expected)
+    for stage in STAGES:
+        timing.mark(stage)
+        if stage == 'dashboard_ready' and backend_expected:
+            for detail in BACKEND_STAGES:
+                timing.mark_backend(detail)
+    for result in (timing.result(), timing.profile_result()):
+        assert result['status'] == 'complete'
+        assert len(result['phases']) == len(STAGES) - 1
+        assert len(result['backend_phases']) == (len(BACKEND_STAGES) - 1 if backend_expected else 0)
+        assert all(row['wall_ns'] == row['process_cpu_ns'] == 0
+                   for row in result['phases'] + result['backend_phases'])
+
+
+def test_thread_switch_suppresses_thread_cpu_even_if_counter_increases(monkeypatch):
+    import jev_factorio.setup_timing as module
+
+    first, second = object(), object()
+    identities = iter([first, first, second, second, second, second, second, second])
+    monkeypatch.setattr(module.threading, 'current_thread', lambda: next(identities))
+    timing = _injected_timing([(i, i, i) for i in range(1, 9)], backend_expected=False)
+    for stage in STAGES:
+        timing.mark(stage)
+    assert timing.result()['status'] == 'complete'
+    profile = timing.profile_result()
+    assert profile['status'] == 'complete'
+    assert profile['clocks']['thread_cpu'] is None
+    assert all(row['thread_cpu_ns'] is None for row in profile['phases'])
+
+
+def test_refused_mark_does_not_sample_clocks_or_add_later_evidence():
+    calls = []
+    def clock():
+        calls.append(1)
+        return len(calls)
+
+    timing = SetupTiming(None, backend_expected=True, wall_clock=clock, cpu_clock=clock)
+    timing.mark('setup_start')
+    timing.mark_backend('attach_start')
+    timing.mark('preflight_ready')
+    assert len(calls) == 2
+    _assert_prefixes(timing, STAGES[:1], ())
