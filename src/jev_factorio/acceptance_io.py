@@ -88,8 +88,8 @@ def stable_read(path: Path, maximum: int = MAX_JSON, *, private: bool = False,
         raw = stream.read(maximum + 1)
         after = os.fstat(stream.fileno())
         same_entry = _same_regular_entry(path, after)
-        # A published marker can lose its staging link during this read. Only
-        # allow that transition after an identical, stable read of the same inode.
+        # Allow removal of a second hard link to a marker only after an
+        # identical, stable read of the same inode.
         unchanged = ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns',
                      'st_mode', 'st_uid', 'st_gid')
         if (marker_cleanup and same_entry and before.st_nlink == 2 and after.st_nlink == 1
@@ -159,10 +159,10 @@ def write_new_report(path: Path, report: dict) -> None:
         os.fsync(stream.fileno())
 
 
-def write_new(path: Path, raw: bytes, *, staging_dir: Path | None = None) -> None:
+def write_new(path: Path, raw: bytes) -> None:
     # An unnamed inode cannot be replaced through a shared parent directory.
     # Linking through procfs publishes that exact open inode without overwrite.
-    directory = (staging_dir or path.parent).resolve(strict=True)
+    directory = path.parent.resolve(strict=True)
     descriptor = os.open(directory, os.O_TMPFILE | os.O_WRONLY, 0o600)
     try:
         stream = os.fdopen(descriptor, 'wb')
