@@ -128,10 +128,11 @@ def test_directory_sync_failure_survives_close(tmp_path, monkeypatch, new_parent
         if is_dir:
             raise cleanup
 
-    monkeypatch.setattr(safety.os, 'fsync', fail_sync)
-    monkeypatch.setattr(safety.os, 'close', fail_close)
-    with pytest.raises(OSError) as raised:
-        safety.atomic_json(target, {'new': True})
+    with monkeypatch.context() as patch:
+        patch.setattr(safety.os, 'fsync', fail_sync)
+        patch.setattr(safety.os, 'close', fail_close)
+        with pytest.raises(OSError) as raised:
+            safety.atomic_json(target, {'new': True})
     assert raised.value is primary
     if new_parent:
         assert not target.exists()
@@ -186,9 +187,10 @@ def test_directory_close_failure_after_replace_is_reported(tmp_path, monkeypatch
         if is_dir:
             raise failure
 
-    monkeypatch.setattr(safety.os, 'close', fail_close)
-    with pytest.raises(OSError) as raised:
-        safety.atomic_json(target, {'new': True})
+    with monkeypatch.context() as patch:
+        patch.setattr(safety.os, 'close', fail_close)
+        with pytest.raises(OSError) as raised:
+            safety.atomic_json(target, {'new': True})
     assert raised.value is failure
     assert safety.read_json(target) == {'new': True}
 
@@ -355,12 +357,15 @@ def test_raw_close_failure_prevents_replace(tmp_path, monkeypatch, existing):
     def unexpected_replace(*args):
         pytest.fail('replacement attempted before successful close')
 
-    monkeypatch.setattr(safety.os, 'close', fail_file_close)
-    monkeypatch.setattr(safety.os, 'replace', unexpected_replace)
-    with pytest.raises(OSError) as raised:
-        safety.atomic_json(target, {'new': True})
+    with monkeypatch.context() as patch:
+        patch.setattr(safety.os, 'close', fail_file_close)
+        patch.setattr(safety.os, 'replace', unexpected_replace)
+        with pytest.raises(OSError) as raised:
+            safety.atomic_json(target, {'new': True})
     assert raised.value is failure
     assert len(closed) == 1
+    with pytest.raises(OSError):
+        os.fstat(closed[0])
     if existing:
         assert target.read_text() == 'old'
     else:
@@ -396,9 +401,10 @@ def test_directory_sync_with_one_descriptor_available(tmp_path, monkeypatch):
             owned.clear()
         close(fd)
 
-    monkeypatch.setattr(safety.tempfile, 'mkstemp', make_temp)
-    monkeypatch.setattr(safety.os, 'open', limited_open)
-    monkeypatch.setattr(safety.os, 'close', record_close)
-    safety.atomic_json(target, {'new': True})
+    with monkeypatch.context() as patch:
+        patch.setattr(safety.tempfile, 'mkstemp', make_temp)
+        patch.setattr(safety.os, 'open', limited_open)
+        patch.setattr(safety.os, 'close', record_close)
+        safety.atomic_json(target, {'new': True})
     assert events == ['file close', 'directory open']
     assert safety.read_json(target) == {'new': True}
