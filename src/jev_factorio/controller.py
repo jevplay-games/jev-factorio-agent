@@ -3179,6 +3179,10 @@ class HierarchicalLoop(AgentLoop):
 
     def _observe_snapshot(self) -> GameSnapshot:
         snapshot = self._trace.observe(self.backend, self._trace.observation_phase)
+        tick = getattr(snapshot, 'tick', None)
+        if type(tick) is not int or tick < 0:
+            self._capacity_history.observe(snapshot, self.catalog)
+            raise ValueError("Invalid observation tick")
         if 'solid_routes' in snapshot.factory and not getattr(self, '_solid_routes_enabled', False):
             raise ValueError('Existing solid-route runtime requires its explicit controller capability')
         if 'successors' in snapshot.factory and not getattr(self, '_successors_enabled', False):
@@ -3189,8 +3193,6 @@ class HierarchicalLoop(AgentLoop):
             raise ValueError("Hierarchical control requires identified backend/session telemetry")
         if self.policy != "deterministic" and getattr(self.jev, "is_mock", False) and snapshot.world_kind != "mock":
             raise ValueError("A mock model cannot control or benchmark a live backend")
-        if type(snapshot.tick) is not int or snapshot.tick < 0:
-            raise ValueError("Invalid observation tick")
         # Validate serialized facts rather than allowing NaN into conditions.
         json.dumps(snapshot.for_jev(), allow_nan=False)
         if self.memory is None:

@@ -84,3 +84,37 @@ def test_missing_tick_interrupts_history():
     assert capacity_evidence(state, data, ROLE) is None
     state.tick = 1210
     assert capacity_evidence(state, data, ROLE) is None
+
+
+@pytest.mark.parametrize('tick', INVALID_TICKS)
+def test_controller_rejects_invalid_tick_and_requires_fresh_window(tmp_path, tick):
+    from copy import deepcopy
+    from jev_factorio.controller import HierarchicalLoop
+
+    data, state = fixture()
+
+    class Backend:
+        def enable_factory(self):
+            return data
+
+        def observe(self):
+            return deepcopy(state)
+
+    loop = HierarchicalLoop(Backend(), policy='deterministic', factory_scheduling='ready-work',
+                            checkpoint=str(tmp_path / 'state.json'))
+    for i in range(3):
+        state.tick = 10 + i * 600
+        state.factory['entities'][ROLE]['products_finished'] = 100 + i
+        current = loop._observe()
+    assert candidate(data, current).steps[0].action == 'factory_place'
+
+    state.tick = tick
+    with pytest.raises(ValueError, match='Invalid observation tick'):
+        loop._observe()
+    assert not loop._capacity_history.rows and not loop._capacity_history.latest
+    for i in range(3, 6):
+        state.tick = 10 + i * 600
+        state.factory['entities'][ROLE]['products_finished'] = 100 + i
+        current = loop._observe()
+        action = candidate(data, current).steps[0].action
+        assert action == ('factory_place' if i == 5 else 'factory_wait')
