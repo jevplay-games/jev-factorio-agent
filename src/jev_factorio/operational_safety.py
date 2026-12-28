@@ -94,10 +94,7 @@ def atomic_json(path: Path, value: dict) -> None:
     with span("operational_encode"):
         payload = json.dumps(value, sort_keys=True, allow_nan=False).encode()
     fd, temporary = tempfile.mkstemp(prefix=".safety-", dir=path.parent)
-    identity = None
     try:
-        info = os.fstat(fd)
-        identity = (info.st_dev, info.st_ino)
         with _descriptor_stream(fd) as stream:
             with span("operational_write"):
                 stream.write(payload)
@@ -105,14 +102,8 @@ def atomic_json(path: Path, value: dict) -> None:
             with span("operational_file_sync"):
                 os.fsync(stream.fileno())
     except BaseException:
-        # Only attempt cleanup while the open descriptor pins the inode.
-        try:
-            if identity is not None:
-                info = os.stat(temporary, follow_symlinks=False)
-                if (info.st_dev, info.st_ino) == identity:
-                    os.unlink(temporary)
-        except BaseException:
-            pass
+        # Leave the entry for reconciliation. An open descriptor pins the
+        # inode, but the name can be replaced between stat and unlink.
         try:
             os.close(fd)
         except BaseException:

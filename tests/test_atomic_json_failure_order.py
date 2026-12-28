@@ -50,27 +50,22 @@ def test_stream_failure_survives_close(tmp_path, monkeypatch, phase):
         safety.atomic_json(target, {'new': True})
     assert raised.value is primary
     assert target.read_text() == 'old'
-    if os.name == 'posix':
-        assert list(tmp_path.glob('.safety-*')) == []
+    temporary, = tmp_path.glob('.safety-*')
+    assert temporary.is_file()
 
 
 @pytest.mark.parametrize('phase', ['write', 'file_sync'])
-def test_stream_failure_with_sharing_denial_retains_temporary(tmp_path, monkeypatch, phase):
+def test_stream_failure_closes_descriptor_without_unlink(tmp_path, monkeypatch, phase):
     target = tmp_path / 'state.json'
     target.write_text('old')
     primary = OSError('primary')
-    descriptors, closed, denied = [], [], []
+    descriptors, closed, unlinked = [], [], []
     mkstemp, fdopen, close = safety.tempfile.mkstemp, os.fdopen, os.close
 
     def make_temp(*args, **kwargs):
         fd, path = mkstemp(*args, **kwargs)
         descriptors.append(fd)
         return fd, path
-
-    def deny_unlink(path):
-        os.fstat(descriptors[0])  # The raw handle still blocks deletion.
-        denied.append(path)
-        raise PermissionError('sharing denial')
 
     def record_close(fd):
         if fd in descriptors:
@@ -82,14 +77,13 @@ def test_stream_failure_with_sharing_denial_retains_temporary(tmp_path, monkeypa
         fdopen(fd, mode, **kwargs), primary if phase == 'write' else None))
     if phase == 'file_sync':
         monkeypatch.setattr(safety.os, 'fsync', lambda fd: (_ for _ in ()).throw(primary))
-    monkeypatch.setattr(safety.os, 'unlink', deny_unlink)
+    monkeypatch.setattr(safety.os, 'unlink', unlinked.append)
     monkeypatch.setattr(safety.os, 'close', record_close)
     with pytest.raises(OSError) as raised:
         safety.atomic_json(target, {'new': True})
     assert raised.value is primary
     assert target.read_text() == 'old'
-    assert len(denied) == 1
-    assert Path(denied[0]).exists()
+    assert unlinked == []
     assert closed == descriptors
     with pytest.raises(OSError):
         os.fstat(descriptors[0])
@@ -252,29 +246,37 @@ def test_failed_fdopen_retains_raw_ownership_and_independent_reader(tmp_path, mo
             os.close(fd)
 
 
-def test_identity_failure_closes_raw_descriptor(tmp_path, monkeypatch):
-    primary = OSError('identity')
-    fstat = os.fstat
-    descriptors = []
-    mkstemp = safety.tempfile.mkstemp
+@pytest.mark.skipif(os.name != 'posix', reason='requires replacing an open file')
+def test_sync_failure_preserves_entry_swapped_after_stat(tmp_path, monkeypatch):
+    target = tmp_path / 'state.json'
+    target.write_text('old')
+    evidence = tmp_path / 'other'
+    evidence.write_text('evidence')
+    primary = OSError('sync')
+    real_stat = os.stat
 
-    def make_temp(*args, **kwargs):
-        fd, path = mkstemp(*args, **kwargs)
-        descriptors.append(fd)
-        return fd, path
+    def swap_after_stat(path, *args, **kwargs):
+        nonlocal evidence
+        info = real_stat(path, *args, **kwargs)
+        if isinstance(path, (str, Path)) and Path(path).name.startswith('.safety-'):
+            os.replace(evidence, path)
+            evidence = Path(path)
+        return info
 
-    def fail_identity(fd):
-        if fd in descriptors:
-            raise primary
-        return fstat(fd)
+    def fail_sync(fd):
+        raise primary
 
-    monkeypatch.setattr(safety.tempfile, 'mkstemp', make_temp)
-    monkeypatch.setattr(safety.os, 'fstat', fail_identity)
-    with pytest.raises(OSError) as raised:
-        safety.atomic_json(tmp_path / 'state.json', {'new': True})
+    with monkeypatch.context() as patch:
+        patch.setattr(safety.os, 'stat', swap_after_stat)
+        patch.setattr(safety.os, 'fsync', fail_sync)
+        with pytest.raises(OSError) as raised:
+            safety.atomic_json(target, {'new': True})
     assert raised.value is primary
-    with pytest.raises(OSError):
-        fstat(descriptors[0])
+    assert target.read_text() == 'old'
+    # If cleanup never inspects the name, the evidence stays at its original path.
+    assert evidence.read_text() == 'evidence'
+    temporary, = tmp_path.glob('.safety-*')
+    assert temporary.is_file()
 
 
 def test_replace_failure_keeps_substituted_temporary(tmp_path, monkeypatch):
