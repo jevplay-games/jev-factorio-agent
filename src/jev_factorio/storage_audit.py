@@ -98,6 +98,20 @@ def _inventory_path(value: object) -> Path:
     return Path(value)
 
 
+def _overlaps_named_root(path: Path, roots: set[Path]) -> bool:
+    # A named directory cannot be a symlink, so direct children overlap.
+    if path.name != "..":
+        return path.parent != path and path.parent in roots
+    # Each trailing .. selects an ancestor of the preceding directory.
+    # Stop at the first ordinary component, which could be an intermediate link.
+    if os.name == "posix":
+        while path.name == "..":
+            path = path.parent
+            if path in roots:
+                return True
+    return False
+
+
 def _validate_sample(sample: dict) -> None:
     """Reject malformed evidence before comparing any roots."""
     if not isinstance(sample, dict) or type(sample.get("schema")) is not int or sample["schema"] != 1:
@@ -157,10 +171,7 @@ def _validate_sample(sample: dict) -> None:
             raise ValueError("Too many scan errors for inventory entries")
         if row["complete"] and row["errors"]:
             raise ValueError("A scan with errors cannot be complete")
-    # The final component cannot be a symlink, so direct children overlap.
-    # Deeper paths may cross a link. Only scan-time evidence can settle those.
-    if any(path.name != ".." and path.parent != path and path.parent in seen_paths
-           for path in seen_paths):
+    if any(_overlaps_named_root(path, seen_paths) for path in seen_paths):
         raise ValueError("Overlapping inventory root paths")
     if resolved and len(resolved) != len(roots):
         raise ValueError("Missing resolved inventory root path")

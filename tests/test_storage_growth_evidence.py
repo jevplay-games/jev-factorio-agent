@@ -387,8 +387,30 @@ def test_leading_parents_cannot_hide_overlapping_roots(samples, side, legacy, pa
         growth(before, after)
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX parent semantics")
+@pytest.mark.parametrize("side", [0, 1])
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("paths", [
+    ("/data", "/data/.."),
+    ("/../site/data/../..", "/site/data"),
+])
+def test_named_root_overlaps_its_parents(samples, side, legacy, paths):
+    _, before, after = samples
+    rows = (before, after)[side]["roots"]
+    for label, path in zip(("controller", "other"), paths):
+        row = rows[label]
+        row["path"] = path
+        if legacy:
+            del row["resolved_path"]
+        else:
+            row["resolved_path"] = "/archive" if path.endswith("/..") else path
+    with pytest.raises(ValueError, match="Overlapping"):
+        growth(before, after)
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX symlink semantics")
-def test_parent_after_symlink_uses_scan_time_target(tmp_path):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_parent_after_symlink_uses_scan_time_target(tmp_path, legacy):
     data = tmp_path / "data"
     data.mkdir()
     archive = tmp_path / "archive"
@@ -400,6 +422,10 @@ def test_parent_after_symlink_uses_scan_time_target(tmp_path):
     after = snapshot(roots)
     after["at"] = before["at"] + 1
     assert before["roots"]["archive"]["resolved_path"] == str(archive.resolve())
+    if legacy:
+        for sample in (before, after):
+            for row in sample["roots"].values():
+                del row["resolved_path"]
     assert all(row["comparable"] for row in growth(before, after)["roots"].values())
 
 
