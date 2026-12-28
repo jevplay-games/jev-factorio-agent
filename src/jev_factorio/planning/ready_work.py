@@ -211,7 +211,7 @@ class ReadyWorkPlanner(EconomicProduction, FactoryPlanner):
             name, quantity = entry.get("name"), entry.get("amount")
             if (not isinstance(name, str) or not name or name in names
                     or entry.get("type") != "item" or type(quantity) is not int
-                    or quantity <= 0 or "probability" in entry or not deterministic_count(entry)):
+                    or quantity <= 0 or not deterministic_count(entry)):
                 return plan
             stock = inputs.get(name, 0)
             if type(stock) is not int or stock < 0:

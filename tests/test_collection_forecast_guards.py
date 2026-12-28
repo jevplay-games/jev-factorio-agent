@@ -140,6 +140,9 @@ def test_invalid_machine_name_preserves_extraction(name, fluid):
 
 @pytest.mark.parametrize('section', ['products', 'ingredients'])
 @pytest.mark.parametrize('field, value', [
+    ('probability', 0.5),
+    ('probability', True),
+    ('probability', None),
     ('independent_probability', 0.5),
     ('independent_probability', True),
     ('independent_probability', None),
@@ -163,7 +166,7 @@ def test_deterministic_count_fields_allow_batch_wait(one, zero):
     catalog, state = production_state(output=1, buffered=8)
     for section in ('products', 'ingredients'):
         catalog.recipes[ITEM][section][0].update(
-            independent_probability=one, extra_count_fraction=zero)
+            probability=one, independent_probability=one, extra_count_fraction=zero)
     planner = ReadyWorkPlanner(catalog, state, 'rocket_launch')
     step = planner._need(ITEM, 20).steps[0]
     assert step.action == 'factory_wait'
