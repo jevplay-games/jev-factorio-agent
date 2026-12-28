@@ -110,3 +110,18 @@ def test_cpu_coverage_is_checked_per_record_not_after_summing(tmp_path, compress
             stream.write(json.dumps(row) + '\n')
     with pytest.raises(ValueError, match=r'logical record \(index=1'):
         summarize(path)
+
+
+@pytest.mark.parametrize('invalid', ['cpu', 'checkpoint'])
+def test_cpu_and_checkpoint_coverage_both_checked(tmp_path, invalid):
+    counters = PerformanceCounters()
+    counters.call('observation', 1, cpu_ns=1)
+    row = {'action': 'observe', 'performance': counters.snapshot(), 'phases': []}
+    metrics = row['performance']
+    if invalid == 'cpu':
+        metrics['cpu_calls']['observation']['count'] = 2
+    else:
+        metrics['checkpoint_operations']['measured_calls'] = 1
+    path = write_record(tmp_path, False, row)
+    with pytest.raises(ValueError, match=r'logical record \(index=1'):
+        summarize(path)

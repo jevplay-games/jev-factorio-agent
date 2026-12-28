@@ -12,7 +12,7 @@ from jev_factorio.complete_capture import capture, verify
 from jev_factorio.integration_evidence import TRIAL_SCHEMA_V2
 from jev_factorio.treatment import SCHEMA, digest
 from solid_routes_fixtures import ROUTE
-from test_complete_capture import test_complete_capture_v2_admission_roundtrip as _fixture
+from test_complete_capture import seed_complete_trial as _fixture
 from test_solid_investment import make_loop
 from test_solid_kit_acquisition import kit_loop
 

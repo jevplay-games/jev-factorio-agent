@@ -12,8 +12,10 @@ from datetime import datetime, timedelta
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
+import stat
 import sys
 from typing import Any
 
@@ -91,6 +93,30 @@ def _identifier(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+def _open_regular(path: Path, *, optional: bool = False):
+    """Open first without waiting for a FIFO, then validate the opened object."""
+    try:
+        try:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+                         | getattr(os, "O_BINARY", 0))
+        except FileNotFoundError:
+            if optional:
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    return None
+            raise
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ReplayInputError("Replay input is not a regular file")
+            return os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            raise
+    except OSError:
+        raise ReplayInputError("Cannot read replay input") from None
+
+
 @dataclass
 class Finding:
     severity: str
@@ -151,7 +177,7 @@ def _read(path: Path, report: ReplayReport, max_line_bytes: int,
     digest = hashlib.sha256()
     consumed_all = True
     try:
-        with path.open("rb") as stream:
+        with _open_regular(path) as stream:
             line = 0
             while True:
                 raw = stream.readline(min(max_line_bytes, max_input_bytes - size) + 1)
@@ -707,9 +733,13 @@ truth or authorship. Missing evidence remains unknown and appears as a gap.
     seal = None
     if source.is_dir():
         seal_path = source / "integrity.json"
-        if seal_path.exists():
-            with seal_path.open("rb") as stream:
-                raw = stream.read(min(max_line_bytes, 1024 * 1024) + 1)
+        seal_stream = _open_regular(seal_path, optional=True)
+        if seal_stream is not None:
+            try:
+                with seal_stream as stream:
+                    raw = stream.read(min(max_line_bytes, 1024 * 1024) + 1)
+            except OSError:
+                raise ReplayInputError("Cannot read the integrity seal") from None
             if len(raw) > min(max_line_bytes, 1024 * 1024):
                 raise ReplayInputError("Integrity seal exceeds the supported limit")
             seal = _decode(raw)
@@ -717,9 +747,10 @@ truth or authorship. Missing evidence remains unknown and appears as a gap.
                                  ensure_ascii=True, allow_nan=False).encode("ascii") + b"\n":
                 report.add("error", "noncanonical_seal", "Producer seal bytes are not canonical")
         manifest_path = source / "manifest.json"
-        if manifest_path.exists():
+        manifest_stream = _open_regular(manifest_path, optional=True)
+        if manifest_stream is not None:
             try:
-                with manifest_path.open("rb") as stream:
+                with manifest_stream as stream:
                     raw = stream.read(min(max_line_bytes, 1024 * 1024) + 1)
                 if len(raw) > min(max_line_bytes, 1024 * 1024):
                     raise ReplayInputError("Manifest exceeds the supported limit")

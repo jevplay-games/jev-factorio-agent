@@ -97,8 +97,12 @@ def _names(value: Any, limit: int = MAX_TECHNOLOGIES) -> list[str]:
 
 
 def _count(value: Any) -> int | float | None:
-    if type(value) in (int, float) and math.isfinite(value) and value >= 0:
-        return value
+    try:
+        if type(value) in (int, float) and math.isfinite(value) and value >= 0:
+            return value
+    except OverflowError:
+        # Integers too large for float conversion are unknown, not progress.
+        pass
     return None
 
 
@@ -133,7 +137,7 @@ def parse(data: Any) -> dict:
         trigger = tech.get("trigger")
         if trigger is not None:
             trigger = {key: trigger[key] for key in ("type", "item", "entity", "fluid")
-                       if isinstance(trigger, dict) and isinstance(trigger.get(key), str) and NAME.match(trigger[key])}
+                       if isinstance(trigger, dict) and isinstance(trigger.get(key), str) and NAME.fullmatch(trigger[key])}
             count = _count(trigger and tech["trigger"].get("count"))
             if count is not None:
                 trigger["count"] = count
@@ -300,18 +304,20 @@ class Tree:
     def _milestones(self) -> list[dict]:
         """Essential technologies on the path (2.0+), else science-pack unlocks and goals (1.1)."""
         rows = {}
-        for pack in self.packs:
-            if self.unlocker[pack] is None and self.rank[pack] == 0:
-                rows[pack] = {"key": pack, "kind": "research", "title": pack_title(pack), "start": True, "depth": -1}
         keys = [t for t in self._essential() if t in self.path] or [
             t for t in self.unlocker.values() if t in self.path] + self.goals
         for name in keys:
             rows.setdefault(name, {"key": name, "kind": "research", "title": self._label(name),
                                    "depth": self._depth[name]})
+        for pack, info in self.catalog["science_packs"].items():
+            if info["from_start"]:
+                rows.setdefault(pack, {"key": pack, "kind": "research", "title": pack_title(pack),
+                                       "start": True, "depth": -1})
         return sorted(rows.values(), key=lambda r: (r["depth"], r["key"]))
 
     def _label(self, name: str) -> str:
-        packs = [pack for pack, tech in self.unlocker.items() if tech == name]
+        packs = [pack for pack, tech in self.unlocker.items() if tech == name
+                 and not self.catalog["science_packs"].get(pack, {}).get("from_start")]
         locations = self.techs[name]["locations"] if name in self.techs else []
         return pack_title(packs[0]) if packs else title(locations[0]) if locations else title(name)
 
@@ -324,7 +330,8 @@ class Tree:
                 tiers.append({"pack": pack, "title": pack_title(pack),
                               "done": sum(1 for t in members if t in researched), "total": len(members)})
         available = sorted(t for t in self.path if t not in researched
-                           and all(p in researched for p in self.techs[t]["prerequisites"] if p in self.techs))
+                           and all(p in self.catalog["technologies"] and p in researched
+                                   for p in self.techs[t]["prerequisites"]))
         milestones = []
         for row in self.milestones:
             row = {k: v for k, v in row.items() if k != "depth"}
@@ -334,7 +341,8 @@ class Tree:
             milestones.append(row)
         now = None
         if current is None and allow_trigger:
-            triggers = [name for name in available if self.techs[name]["trigger"] is not None]
+            triggers = [name for name in available
+                        if self.techs[name]["trigger"] and self.techs[name]["trigger"].get("type")]
             if triggers:
                 current = min(triggers, key=lambda name: (self._depth[name], name))
                 progress = None  # Eligibility does not establish trigger progress.

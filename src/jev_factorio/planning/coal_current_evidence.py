@@ -91,7 +91,9 @@ def verified_coal_deliveries(native: NativeEconomics, snapshot, memory: Campaign
     native gather receipt and a conservative actor-work lower bound.
     """
     if (type(native) is not NativeEconomics or not isinstance(memory, CampaignMemory)
-            or memory.session_id != snapshot.session_id != native.epoch.session_id
+            or memory.session_id != snapshot.session_id
+            or snapshot.session_id != native.epoch.session_id
+            or type(snapshot.tick) is not int or type(native.epoch.tick) is not int
             or snapshot.tick != native.epoch.tick or native.mutation_authorized is not False
             or not isinstance(receipt_ids, list) or len(receipt_ids) != len(native.sources)
             or any(not isinstance(value, str) or not 1 <= len(value) <= 128
@@ -112,6 +114,7 @@ def verified_coal_deliveries(native: NativeEconomics, snapshot, memory: Campaign
         if (not isinstance(row, dict) or set(row) != {'role', 'item', 'quantity',
                 'unit_number', 'extracting', 'tick'}
                 or row['role'] != source.target_role or row['item'] != 'coal'
+                or type(row['unit_number']) is not int
                 or row['unit_number'] != source.target_unit or row['extracting'] is not False
                 or type(row['quantity']) is not int or not 1 <= row['quantity'] <= 200
                 or type(row['tick']) is not int or not 0 <= row['tick'] <= snapshot.tick):
