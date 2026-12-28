@@ -1,6 +1,7 @@
 """Growth evidence validates snapshots without modifying inventory roots."""
 from copy import deepcopy
 import os
+from pathlib import Path
 import sys
 
 import pytest
@@ -439,6 +440,24 @@ def test_named_root_overlaps_its_parents(samples, side, legacy, paths):
             row["resolved_path"] = "/archive" if path.endswith("/..") else path
     with pytest.raises(ValueError, match="Overlapping"):
         growth(before, after)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX parent semantics")
+@pytest.mark.parametrize("reverse", [False, True])
+def test_consecutive_parents_after_named_root(tmp_path, monkeypatch, reverse):
+    monkeypatch.chdir(tmp_path)
+    nested = Path("base/nested")
+    nested.mkdir(parents=True)
+    Path("logs").mkdir()
+    base, logs = ("b", "a") if reverse else ("a", "b")
+    roots = {base: nested / "..", logs: nested / ".." / ".." / "logs"}
+    before = snapshot(roots)
+    after = snapshot(roots)
+    after["at"] = before["at"] + 1
+    assert before["roots"][base]["resolved_path"] == str(tmp_path.resolve() / "base")
+    assert before["roots"][logs]["resolved_path"] == str(tmp_path.resolve() / "logs")
+    rows = growth(before, after)["roots"]
+    assert rows[base]["comparable"] and rows[logs]["comparable"]
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX symlink semantics")

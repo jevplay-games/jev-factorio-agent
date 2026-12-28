@@ -118,7 +118,8 @@ def _reduce_known_parents(path: Path, directories: set[Path]) -> Path:
         return path
     parts = [path.anchor]
     for part in path.parts[1:]:
-        if part == ".." and Path(*parts) in directories:
+        # A named root can end in .., but two upward steps never cancel.
+        if part == ".." and parts[-1] != ".." and Path(*parts) in directories:
             if len(parts) > 1:
                 parts.pop()
         else:
