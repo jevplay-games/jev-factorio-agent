@@ -13,6 +13,7 @@ from uuid import uuid4
 from .iteration_timing import span
 from .preflight_codes import CONNECTION_PREFLIGHT_CODES
 
+MAX_PHASE_EVENTS = 64
 DISPATCH_STAGES = {"dispatch", "entity_lookup", "approach", "transfer_rpc"}
 STAGES = DISPATCH_STAGES | {"observe", "reconcile", "pre_dispatch_observe", "post_dispatch_observe",
                             "selection", "verification", "planning"}
@@ -94,6 +95,32 @@ def phase(stage: str, trace: Trace | None = None) -> Iterator[None]:
             raise
         else:
             trace({**event, "status": "returned", "seconds": time.perf_counter() - start})
+
+
+def trim_phases(events: list[dict]) -> None:
+    """Keep recent complete pairs and open starts in an overflowing step."""
+    starts = {}
+    oldest_pair = None
+    for index, event in enumerate(events):
+        key = event["stage"], event["at_utc"]
+        if event["status"] == "started":
+            starts.setdefault(key, []).append(index)
+        elif starts.get(key):
+            start = starts[key].pop()
+            if oldest_pair is None:
+                oldest_pair = start, index
+        else:
+            # More than 64 simultaneous starts can evict an open phase.
+            # Drop its eventual completion, even if space has since opened.
+            del events[index]
+            return
+    if len(events) > MAX_PHASE_EVENTS:
+        if oldest_pair is None:
+            del events[0]  # All starts are still open.
+        else:
+            start, end = oldest_pair
+            del events[end]
+            del events[start]
 
 
 def fingerprint(step: dict) -> str:
