@@ -302,9 +302,14 @@ PYTHONPATH=src python -m pytest tests/ -q
 python -m compileall -q src
 ```
 
-The first file tests synthetic v1/legacy evidence, integrity, causal mismatches,
-crash prefixes, malformed-field mutations, limits, output safety, and a fresh
-process with live-client imports, sockets, and process execution forbidden.
+`tests/test_replay_compact_waits.py` compares compact waits with full records
+and checks session changes, invalid references, and reconstruction limits.
+
+`tests/test_replay.py` runs replay in a fresh process with live-client imports,
+sockets, and process execution forbidden. It also tests synthetic v1/legacy
+evidence, integrity, causal mismatches, crash prefixes, malformed-field
+mutations, limits, and output safety.
+
 The integration file uses the repository's actual `MockBackend`,
 `MockJevClient`, flat loop, and hierarchical loop to generate legacy records,
 then forbids further client/backend calls while replaying them.
