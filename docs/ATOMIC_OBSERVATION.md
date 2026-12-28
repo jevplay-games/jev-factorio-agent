@@ -31,6 +31,10 @@ query bounds and cache counts before publishing the result. Craft-job inventory
 must match this same snapshot exactly; a decorator cannot overwrite it with a
 conflicting count. Receipts and all existing capability fields are preserved and
 still pass through the controller's ownership/receipt/action validators.
+The FLE backend publishes discovery, drill, pending-journal and native identity
+state only as part of an accepted complete read: decorator or final verification
+failure restores their exact previous values, including absent first-use fields.
+Attempted-read profiling remains available after a rejection.
 
 An isolated base-only Factorio 2.0.77 diagnostic on 2026-09-28 exposed its
 empty-sequence encoding: a bootstrap with no placed drills or chests emits
@@ -40,6 +44,9 @@ objects, malformed lists and missing pinned drills still fail before publication
 no legacy fallback occurs. A privacy-scrubbed native envelope is replayed offline by
 `tests/test_atomic_native_empty_sequences.py`. This establishes the empty-world
 wire contract, not paid gameplay, performance or complete native acceptance.
+The researched sequence accepts up to the catalog limit of 5,000 distinct names;
+duplicates and larger sequences fail before publication. Existing envelope byte
+limits and other map bounds still apply.
 
 The FLE actor-state RPC, standalone fair-control RPC, actor/chest inventory
 helpers, broad FLE entity conversion and water/oil `nearest` helpers are absent
@@ -60,11 +67,19 @@ The existing ownership contract alone authorizes production/route mutations.
 
 The five raw-resource positive targets retain the existing fair cursor-selectable
 search, over generated terrain around the campaign origin (maximum 1,024 tiles).
+The decoder requires each raw target to be inside the origin-centered circle of
+32 tiles per reported exploration chunk, including its boundary. A supplied
+radius must be an integer from 1 through 32; compatible envelopes that omit it
+use the 1,024-tile ceiling. These coordinates are discovery evidence only and
+do not authorize dispatch.
 Each cache hit rechecks validity, amount, minability, unit, surface and cursor
 selectability. Cache keys include session, actor, surface, force, exploration
 radius, generation and a 16-tile movement cell. Expiry is 1,800 ticks. Absence is
 not cached. Reattachment/restart drops the cache. Topology/mining/unknown action
-attempts invalidate generation before dispatch, including ambiguous failures.
+attempts invalidate generation before dispatch, including ambiguous failures. Direct
+input-route, output-buffer, mining-outpost, solid-route and cell-site construction
+validate locally and advance the observer epoch before native preparation;
+forwarding decorators propagate this to the observer without keeping a shadow epoch.
 
 Water and oil are fresh bounded witnesses, **not globally nearest resources**.
 Each query is capped at 129 results within 256 tiles of the actor. Oil overflow

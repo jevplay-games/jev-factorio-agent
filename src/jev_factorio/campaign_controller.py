@@ -58,9 +58,10 @@ def campaign_loop_type(base):
         def _record_extras(self):
             result = super()._record_extras()
             snapshot = self._campaign_snapshot
-            from .planning.scheduling import research_schedule, future_research_eligibility
-            schedule = research_schedule(snapshot, self.catalog) if snapshot and self.catalog else []
+            from .planning.scheduling import future_research_eligibility
             eligibility = future_research_eligibility(snapshot, self.catalog) if snapshot and self.catalog else {"reason": "no_catalog"}
+            # These are independent diagnostic views of the same evaluation.
+            schedule = deepcopy(eligibility.get("supplies", []))
             active = self.memory.active_plan or {}
             state = self.memory.capital_investment or {}
             role = state.get("spec", {}).get("role")

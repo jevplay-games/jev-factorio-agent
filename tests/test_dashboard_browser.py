@@ -1237,6 +1237,70 @@ def test_research_strip_describes_trigger_technologies_without_a_progress_bar(li
     assert not errors
 
 
+def test_research_strip_automatically_selects_trigger_and_recovers_from_version_mismatch(live):
+    from jev_factorio import research_catalog
+    from jev_factorio.dashboard import project_state
+    from test_research_catalog import DATA_20, raw_catalog
+
+    page, writer, url, errors = live
+    research_catalog.write(writer.path.with_name(research_catalog.FILENAME), raw_catalog(DATA_20))
+    page.goto(url + "/?studio=1")
+
+    def observe(tick, version, researched, current=None, progress=None):
+        state = {"session_id": "trigger-browser-test", "world_kind": "mock", "tick": tick,
+                 "game_version": version, "researched": researched,
+                 "factory": {"research": current, "research_progress": progress}}
+        writer.emit("observation", 2, state=project_state(state))
+        page.wait_for_function("tick => latest && latest.view.state && latest.view.state.tick === tick", arg=tick)
+
+    def view(tick):
+        response = page.request.get(f"{url}/api/snapshot")
+        assert response.ok
+        result = response.json()["view"]
+        assert result["state"]["tick"] == tick
+        return result
+
+    observe(400, "2.0.77", ["electronics"])
+    playwright.expect(page.locator("#research-strip")).to_be_visible()
+    playwright.expect(page.locator("#research-current")).to_have_text("Automation science pack")
+    playwright.expect(page.locator("#research-progress")).to_have_text("Craft 10 × iron gear wheel")
+    playwright.expect(page.locator("#research-bar-track")).to_be_hidden()
+    research = view(400)["research"]
+    assert (research["status"], research["source"], research["version_identity"]) == ("ok", "telemetry", "matched")
+    assert research["current"]["name"] == "automation-science-pack"
+    assert research["current"]["on_path"] is True
+    assert research["current"]["progress"] is None
+    assert research["current"]["trigger"] == {"type": "craft-item", "item": "iron-gear-wheel", "count": 10}
+
+    observe(401, "2.0.77", ["electronics", "automation-science-pack"], "automation", 0.42)
+    playwright.expect(page.locator("#research-current")).to_have_text("Automation")
+    playwright.expect(page.locator("#research-progress")).to_have_text("42%")
+    playwright.expect(page.locator("#research-progress")).not_to_contain_text("Craft")
+    playwright.expect(page.locator("#research-bar-track")).to_be_visible()
+    research = view(401)["research"]
+    assert research["status"] == "ok" and research["version_identity"] == "matched"
+    assert research["current"]["name"] == "automation"
+    assert research["current"]["progress"] == 0.42 and research["current"]["trigger"] is None
+
+    observe(402, "1.1.110", ["electronics", "automation-science-pack"], "automation", 0.42)
+    playwright.expect(page.locator("#research-strip")).to_be_hidden()
+    research = view(402)["research"]
+    assert research["status"] == "version mismatch"
+    assert research["version"] == "2.0.77" and research["observed_version"] == "1.1.110"
+    assert research.get("current") is None
+
+    observe(403, "2.0.77", ["electronics"])
+    playwright.expect(page.locator("#research-strip")).to_be_visible()
+    playwright.expect(page.locator("#research-current")).to_have_text("Automation science pack")
+    playwright.expect(page.locator("#research-progress")).to_have_text("Craft 10 × iron gear wheel")
+    playwright.expect(page.locator("#research-bar-track")).to_be_hidden()
+    research = view(403)["research"]
+    assert (research["status"], research["source"], research["version_identity"]) == ("ok", "telemetry", "matched")
+    assert research["current"]["name"] == "automation-science-pack"
+    assert research["current"]["on_path"] is True and research["current"]["progress"] is None
+    assert not errors
+
+
 def test_research_strip_stays_hidden_for_a_tree_from_another_version(live):
     from jev_factorio import research_catalog
     from test_research_catalog import DATA_20, raw_catalog

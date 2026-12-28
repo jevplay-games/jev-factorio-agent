@@ -20,6 +20,7 @@ from time import perf_counter_ns, process_time_ns
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tests'))
 from test_outpost_fuel_dependency_scope import mixed_fixture  # noqa: E402
+from jev_factorio import mining_outposts as outpost_roles  # noqa: E402
 from jev_factorio.planning import fuel_service, mining_outposts  # noqa: E402
 
 
@@ -30,6 +31,9 @@ def distribution(values: list[int]) -> dict:
 
 
 def run(repetitions: int) -> dict:
+    if type(repetitions) is not int or not 1 <= repetitions <= 1000:
+        raise ValueError('repetitions must be an integer in [1, 1000]')
+    drills = [outpost_roles.role(ore, 'drill') for ore in ('iron-ore', 'copper-ore')]
     cases = {
         'no_downstream_demand': dict(ready=100, plate_demand=0),
         'buffer_covers_demand': dict(ready=100_000, plate_demand=20),
@@ -38,6 +42,10 @@ def run(repetitions: int) -> dict:
     }
     results = {}
     for name, options in cases.items():
+        roles = drills + (['out:arm'] if name == 'genuine_downstream_shortfall' else [])
+        quantity = 12 if len(roles) == 3 else 8
+        expected = {'action': 'factory_gather', 'coal_requested': quantity,
+                    'consumer_count': len(roles), 'combined_deficit': quantity}
         wall, cpu, observed = [], [], []
         for iteration in range(repetitions + 1):
             # Independent fresh fixtures; setup is outside the measured _need.
@@ -46,14 +54,21 @@ def run(repetitions: int) -> dict:
             plan = planner._need('iron-ore', 20)
             elapsed_cpu = process_time_ns() - start_cpu
             elapsed_wall = perf_counter_ns() - start_wall
-            assert plan.steps[0].allowed(state)
+            if elapsed_cpu < 0 or elapsed_wall < 0:
+                raise ValueError(f'{name} sample {iteration}: clock went backwards')
+            if not plan.steps or not plan.steps[0].allowed(state):
+                raise ValueError(f'{name} sample {iteration}: plan is not allowed')
             row = {'action': plan.steps[0].action,
                    'coal_requested': plan.steps[0].parameters['quantity'],
                    'consumer_count': plan.materials['fuel_service']['consumer_count'],
                    'combined_deficit': plan.materials['fuel_service']['combined_deficit']}
+            consumers = plan.materials['fuel_service']['consumers']
+            actual_roles = [consumer['role'] for consumer in consumers]
+            if row != expected or sorted(actual_roles) != sorted(roles):
+                raise ValueError(f'{name} sample {iteration}: unexpected fuel scope: '
+                                 f'{row}, roles={actual_roles}; expected {expected}, roles={roles}')
             if iteration:
                 wall.append(elapsed_wall); cpu.append(elapsed_cpu); observed.append(row)
-        assert all(row == observed[0] for row in observed)
         results[name] = {**observed[0], 'wall': distribution(wall), 'process_cpu': distribution(cpu)}
     return {
         'schema': 'jev-factorio.outpost-fuel-scope-fixture.v1',
