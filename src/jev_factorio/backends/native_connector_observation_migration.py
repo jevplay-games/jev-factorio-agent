@@ -13,8 +13,9 @@ from ..connector_checkpoint import validate_binding
 from ..iteration_timing import decode_native
 from ..memory import load_checkpoint
 from .native_attachment import (
+    migration_base_assets,
     CALLBACKS_EXPR, LEGACY_MANUAL_CYCLE_PROFILE, MANUAL_CYCLE_PROFILE,
-    NATIVE_SCHEMA, PINNED_ASSETS, WATER_ORIGIN_OBSERVATION_SHA256,
+    NATIVE_SCHEMA, WATER_ORIGIN_OBSERVATION_SHA256,
     CONNECTOR_OBSERVER_WITNESS_NAME, CLOSED_WORLD_PROFILE,
     connector_observer_bridge_sha256, connector_ownership_sha256,
     connector_snapshot_sha256, manual_journal_sha256, readback,
@@ -49,10 +50,7 @@ def _manifest(attachment: dict) -> dict:
             or modules.get('coal_manual_cycle_v2') is not False
             or modules.get('connector_observer_bridge_v1') is not False):
         raise RuntimeError('Observer repair requires the exact legacy v5 installation')
-    expected = {name: (WATER_ORIGIN_OBSERVATION_SHA256 if name == 'observation_v2'
-                       else PINNED_ASSETS[name])
-                for name, enabled in modules.items()
-                if enabled and name in PINNED_ASSETS}
+    expected = migration_base_assets(modules, native, WATER_ORIGIN_OBSERVATION_SHA256)
     expected.update(connector_ownership=connector_ownership_sha256(),
                     coal_manual_journal_v1=manual_journal_sha256())
     if native.get('assets') != expected:
