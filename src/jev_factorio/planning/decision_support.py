@@ -4378,7 +4378,8 @@ def add_current_raw_bill_evidence(snapshot, catalog, plans, rows):
 
 
 def candidate_target_objective(plan, row, tick, goal, *, allow_power_promotion=False,
-                               qualified_direct_parent=False, respect_power_intent=True):
+                               qualified_direct_parent=False, respect_power_intent=True,
+                               require_direct_parent=False):
     """Return a candidate's exact, current local target when its producer binds it."""
     materials = plan.materials if isinstance(plan.materials, dict) else {}
     target = materials.get('local_objective')
@@ -4391,6 +4392,10 @@ def candidate_target_objective(plan, row, tick, goal, *, allow_power_promotion=F
             or intent.get('scope') not in {'immediate', 'lookahead'}
             or not isinstance(row, dict)
             or row.get('local_target') != target):
+        return None
+    if (require_direct_parent and not qualified_direct_parent
+            and ('direct_alternative_to_proposed_outpost' in materials
+                 or isinstance(row.get('direct_alternative_parent_demand_start_evidence'), dict))):
         return None
     if set(target) == {'item', 'inventory_target', 'ultimate_goal'}:
         promoted_power = False
@@ -4515,7 +4520,9 @@ def scheduling_context(snapshot, catalog, plans, goal: str) -> dict:
             plan, evidence.get(plan.id), snapshot.tick, goal, allow_power_promotion=True,
             qualified_direct_parent=_qualified_direct_parent_objective(
                 plan, evidence.get(plan.id, {}), plans,
-                {'tick': snapshot.tick, 'session_id': snapshot.session_id}))
+                {'tick': snapshot.tick, 'session_id': snapshot.session_id,
+                 'inventory': snapshot.inventory}),
+            require_direct_parent=True)
         if target is not None:
             candidate_targets[plan.id] = target
     target_identities = {
@@ -4546,6 +4553,6 @@ def scheduling_context(snapshot, catalog, plans, goal: str) -> dict:
         'deterministic_ranking': sorted(evidence, key=lambda key: ranking_key(evidence[key])),
         'selection_contract': {'schema': 1, 'observed_tick': snapshot.tick,
                                'power_intent_scope': 1,
-                               **({'candidate_objective_binding': 4} if scoped_frontier else {}),
+                               **({'candidate_objective_binding': 5} if scoped_frontier else {}),
                                'heuristics_are_not_native_timing_measurements': True},
     }
