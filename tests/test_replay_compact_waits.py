@@ -156,3 +156,21 @@ def test_deep_full_record_counts_canonical_bytes_toward_limit(tmp_path):
 
     assert any(f.code == "reconstructed_limit" and f.line == 1 for f in report.findings)
     assert not report.decisions
+
+
+@pytest.mark.parametrize("mode", ["auto", "legacy"])
+def test_reconstructed_marker_stops_replay_even_with_matching_hash(tmp_path, mode):
+    lines = encode([row(1), row(2), row(3)])
+    wire = json.loads(lines[1])
+    replacement = {**row(2), codec.MARKER: {"nested": "secret-token"}}
+    wire[codec.MARKER]["patch"] = {"k": "v", "v": replacement}
+    wire[codec.MARKER]["record_sha256"] = codec.digest(replacement)
+    lines[1] = codec.canonical(wire) + b"\n"
+
+    report = replay_log(write(tmp_path, "nested", lines), format=mode)
+
+    assert report.status == "invalid"
+    finding = next(f for f in report.findings if f.code == "invalid_wait_record")
+    assert finding.line == 2
+    assert "secret-token" not in finding.message
+    assert [frame["record"] for frame in report.decisions] == [row(1)]
