@@ -216,8 +216,8 @@ def test_complete_capture_roundtrip_retains_coal_and_rejects_tamper(tmp_path, mo
                 initial_checkpoint=paths['initial'], final_checkpoint=paths['final'],
                 save=save, preflight_path=preflight, output=output)
     paths['final'].write_bytes(canonical(final))
-    from test_publish_complete_acceptance_files import overlap_marker_cleanup
-    observed = overlap_marker_cleanup(monkeypatch, verify)
+    from test_publish_complete_acceptance_files import observe_marker_publication
+    observed = observe_marker_publication(monkeypatch, verify)
     manifest = capture(gameplay=gameplay, trial_path=paths['trial'],
                        initial_checkpoint=paths['initial'], final_checkpoint=paths['final'],
                        save=save, preflight_path=preflight, output=output)

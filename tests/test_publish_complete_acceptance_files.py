@@ -87,6 +87,30 @@ def test_competing_creator_wins_without_modification(tmp_path, monkeypatch):
     assert list(tmp_path.iterdir()) == [target]
 
 
+
+def test_staging_entry_replacement_cannot_change_publication(tmp_path, monkeypatch):
+    target = tmp_path / 'marker'
+    link = os.link
+    replacements = []
+
+    def replace_before_link(source, destination, *args, **kwargs):
+        # A visible staging entry in the shared directory is replaceable.
+        if not kwargs.get('src_dir_fd'):
+            os.unlink(source)
+            os.symlink('attacker', source)
+            replacements.append(source)
+        else:
+            replacement = tmp_path / '.acceptance-attacker'
+            replacement.write_bytes(b'attacker')
+            replacements.append(replacement)
+        return link(source, destination, *args, **kwargs)
+
+    monkeypatch.setattr(acceptance_io.os, 'link', replace_before_link)
+    acceptance_io.write_new(target, b'prepared')
+    assert target.is_file() and not target.is_symlink()
+    assert target.read_bytes() == b'prepared'
+    assert all(os.path.lexists(path) for path in replacements)
+
 def test_success_is_private_and_exact(tmp_path):
     target = tmp_path / 'marker'
     acceptance_io.write_new(target, b'complete\x00bytes')
@@ -142,71 +166,24 @@ def test_successful_capture_has_exact_checksums(tmp_path):
     assert acceptance_capture.verify(directory)['bundle_sha256'] == hashlib.sha256(expected).hexdigest()
 
 
-def test_marker_is_verifiable_at_publication_even_if_cleanup_fails(tmp_path, monkeypatch):
-    args, _ = source_files(tmp_path / 'inputs', span=1800)
-    link, unlink = os.link, os.unlink
+def observe_marker_publication(monkeypatch, verifier):
+    """Verify immediately after the marker is linked."""
+    link = os.link
     observed = []
 
     def verify_on_link(source, destination, *args, **kwargs):
         result = link(source, destination, *args, **kwargs)
         if destination.name == 'SHA256SUMS':
-            observed.append(acceptance_capture.verify(destination.parent))
+            observed.append(verifier(destination.parent))
         return result
 
-    def fail_marker_cleanup(path, *args, **kwargs):
-        if observed and os.path.basename(path).startswith('.acceptance-'):
-            raise OSError('injected cleanup failure')
-        return unlink(path, *args, **kwargs)
-
     monkeypatch.setattr(acceptance_io.os, 'link', verify_on_link)
-    monkeypatch.setattr(acceptance_io.os, 'unlink', fail_marker_cleanup)
-    with pytest.raises(OSError, match='cleanup failure'):
-        acceptance_capture.capture(**args, environ={})
-    assert len(observed) == 1
-    assert acceptance_capture.verify(args['output']) == observed[0]
-
-
-def overlap_marker_cleanup(monkeypatch, verifier):
-    """Run a verifier while the publisher removes the marker's staging link."""
-    link, unlink, fstat = os.link, os.unlink, os.fstat
-    observed = []
-    removed = []
-
-    def verify_on_link(source, destination, *args, **kwargs):
-        result = link(source, destination, *args, **kwargs)
-        if destination.name == 'SHA256SUMS':
-            marker = os.stat(destination)
-            calls = 0
-            def cleanup_during_read(fd):
-                nonlocal calls
-                current = fstat(fd)
-                if (current.st_dev, current.st_ino) == (marker.st_dev, marker.st_ino):
-                    calls += 1
-                    if calls == 2:
-                        time.sleep(0.01)  # Ensure the filesystem records a distinct ctime.
-                        unlink(source)
-                        removed.append(source)
-                        return fstat(fd)
-                return current
-            with monkeypatch.context() as patch:
-                patch.setattr(acceptance_io.os, 'fstat', cleanup_during_read)
-                observed.append(verifier(destination.parent))
-            assert calls >= 2 and removed
-        return result
-
-    def cleanup_once(path, *args, **kwargs):
-        if path in removed:
-            return
-        return unlink(path, *args, **kwargs)
-
-    monkeypatch.setattr(acceptance_io.os, 'link', verify_on_link)
-    monkeypatch.setattr(acceptance_io.os, 'unlink', cleanup_once)
     return observed
 
 
-def test_acceptance_verifier_overlaps_marker_cleanup(tmp_path, monkeypatch):
+def test_acceptance_marker_is_verifiable_at_publication(tmp_path, monkeypatch):
     args, _ = source_files(tmp_path / 'inputs', span=1800)
-    observed = overlap_marker_cleanup(monkeypatch, acceptance_capture.verify)
+    observed = observe_marker_publication(monkeypatch, acceptance_capture.verify)
     acceptance_capture.capture(**args, environ={})
     assert observed == [acceptance_capture.verify(args['output'])]
 

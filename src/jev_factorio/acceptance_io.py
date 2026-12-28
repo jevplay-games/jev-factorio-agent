@@ -7,7 +7,6 @@ import math
 import os
 from pathlib import Path
 import stat
-import tempfile
 
 MAX_JSON = 16 * 1024 * 1024
 MAX_LOG = 256 * 1024 * 1024
@@ -150,22 +149,22 @@ def records(raw: bytes) -> list[dict]:
 
 
 def write_new(path: Path, raw: bytes, *, staging_dir: Path | None = None) -> None:
-    # Follow directory symlinks before mkstemp normalizes any '..' components.
+    # An unnamed inode cannot be replaced through a shared parent directory.
+    # Linking through procfs publishes that exact open inode without overwrite.
     directory = (staging_dir or path.parent).resolve(strict=True)
-    descriptor, temporary = tempfile.mkstemp(prefix='.acceptance-', dir=directory)
+    descriptor = os.open(directory, os.O_TMPFILE | os.O_WRONLY, 0o600)
     try:
+        stream = os.fdopen(descriptor, 'wb')
+    except BaseException:
+        os.close(descriptor)
+        raise
+    with stream:
+        if stream.write(raw) != len(raw):
+            raise OSError('Incomplete acceptance file write')
+        stream.flush()
+        os.fsync(stream.fileno())
+        proc_fd = os.open('/proc/self/fd', os.O_RDONLY | os.O_DIRECTORY)
         try:
-            stream = os.fdopen(descriptor, 'wb')
-        except BaseException:
-            os.close(descriptor)
-            raise
-        with stream:
-            if stream.write(raw) != len(raw):
-                raise OSError('Incomplete acceptance file write')
-            stream.flush()
-            os.fsync(stream.fileno())
-        # A hard link installs the prepared inode atomically and fails if any
-        # destination entry already exists, including a dangling symlink.
-        os.link(temporary, path)
-    finally:
-        os.unlink(temporary)
+            os.link(str(stream.fileno()), path, src_dir_fd=proc_fd, follow_symlinks=True)
+        finally:
+            os.close(proc_fd)
