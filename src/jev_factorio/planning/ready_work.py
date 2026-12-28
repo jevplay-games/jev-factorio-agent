@@ -222,7 +222,9 @@ class ReadyWorkPlanner(EconomicProduction, FactoryPlanner):
                             self._transfer(role, item, min(missing, available), extracting=True),
                             amount,
                         )
-                        if alternative.steps[0].action == "factory_extract":
+                        step = alternative.steps[0]
+                        if (step.action == "factory_extract" and step.allowed(self.snapshot)
+                                and not step.satisfied(self.snapshot)):
                             return alternative
             return batched
         return plan

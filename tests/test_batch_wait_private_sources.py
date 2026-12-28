@@ -71,13 +71,15 @@ def test_successor_planner_retains_bounded_trial_and_exhaustion_falls_back():
     assert fallback.action == 'factory_wait' and fallback.verification['role'] == SOURCE
 
 
-def test_without_successor_extension_legacy_output_remains_collectible():
+def test_without_successor_extension_unqualified_growth_output_keeps_wait():
     from test_ready_work import production_state
 
     data, state = production_state(buffered=18)
     state.factory['entities']['growth:iron-plate'] = machine(
         output={'iron-plate': 7}, position={'x': 10000, 'y': 10000})
     state.factory['entities'][SOURCE]['position'] = {'x': 0, 'y': 0}
-    step = ReadyWorkPlanner(data, state, 'rocket_launch')._need('iron-plate', 20).steps[0]
-    assert step.action == 'factory_extract'
-    assert step.parameters['role'] == GROWTH and step.parameters['quantity'] == 7
+    planner = ReadyWorkPlanner(data, state, 'rocket_launch')
+    assert not planner._transfer(GROWTH, 'iron-plate', 7, extracting=True).steps[0].allowed(state)
+    step = planner._need('iron-plate', 20).steps[0]
+    assert step.action == 'factory_wait'
+    assert step.verification['role'] == SOURCE

@@ -86,3 +86,24 @@ def test_bytes_written_cannot_inflate_checkpoint_coverage(tmp_path, kind):
     write_rows(path, [row])
     with pytest.raises(ValueError, match='tick=30'):
         summarize(path)
+
+
+@pytest.mark.parametrize('corruption, error', [
+    ('call_total', 'Invalid nonnegative performance counter'),
+    ('checkpoint_coverage', 'Checkpoint coverage exceeds checkpoint count'),
+])
+def test_call_bounds_and_checkpoint_coverage_are_both_enforced(tmp_path, corruption, error):
+    counters = PerformanceCounters()
+    counters.call('observation', 10, cpu_ns=5)
+    counters.checkpoint(full_checkpoint('written'))
+    row = record(counters, 40)
+    metrics = row['performance']
+    if corruption == 'call_total':
+        metrics['calls']['observation'].update(count=2, total_ns=30, max_ns=10)
+    else:
+        metrics['checkpoint_operations']['measured_calls'] = 2
+    path = tmp_path / 'combined-validation.jsonl'
+    write_rows(path, [row])
+    with pytest.raises(ValueError, match='tick=40') as exc:
+        summarize(path)
+    assert str(exc.value.__cause__) == error

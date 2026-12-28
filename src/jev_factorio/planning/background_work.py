@@ -60,10 +60,10 @@ def independent_candidates(goal, snapshot, catalog, job: CraftJob | None = None,
             pass
     probes = 0
     if goal == "rocket_launch":
-        due_rows = {row["item"]: row for row in
-                    research_schedule(snapshot, catalog, early=job is not None)
-                    if row["due"]}
-        for item, amount in research_demands(snapshot, catalog, early=job is not None):
+        schedule = research_schedule(snapshot, catalog, early=job is not None)
+        due_rows = {row["item"]: row for row in schedule if row["due"]}
+        demands = [(row["item"], row["amount"]) for row in schedule if row["due"]]
+        for item, amount in demands:
             if job and item in job.outputs:
                 continue
             try:

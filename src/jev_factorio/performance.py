@@ -113,7 +113,7 @@ def _validate_call_table(table: dict, *, cpu: bool = False) -> None:
         count, total, maximum = value['count'], value['total_ns'], value['max_ns']
         if (not _nonnegative_int(count) or count < 1
                 or not _nonnegative_int(total) or not _nonnegative_int(maximum)
-                or maximum > total):
+                or maximum > total or total > count * maximum):
             raise ValueError('Invalid nonnegative performance counter')
         _mean_ns(total, count)
         if not cpu:
