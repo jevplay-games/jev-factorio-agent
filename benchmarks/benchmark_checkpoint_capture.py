@@ -10,6 +10,7 @@ import math
 import os
 import platform
 from pathlib import Path
+import stat
 import statistics
 import tempfile
 import time
@@ -42,6 +43,8 @@ def run(samples: int = 100) -> dict:
 
     def sync(fd):
         counts['fsync_calls'] += 1
+        kind = 'directory' if stat.S_ISDIR(os.fstat(fd).st_mode) else 'file'
+        counts[f'observed_{kind}_sync_calls'] += 1
         return original_sync(fd)
 
     memory = CampaignMemory('checkpoint-fixture', 'rocket_launch')
@@ -92,9 +95,10 @@ def run(samples: int = 100) -> dict:
                 for key in ('capture_calls', 'serialization_calls'):
                     if counts[key] - before[key] != metrics[key]:
                         raise RuntimeError(f'Observed {key} disagrees at sample {index}')
-                if counts['fsync_calls'] - before['fsync_calls'] != (
-                        metrics['file_sync_calls'] + metrics['directory_sync_calls']):
-                    raise RuntimeError(f'Observed fsync_calls disagree at sample {index}')
+                for key in ('file_sync_calls', 'directory_sync_calls'):
+                    observed = f'observed_{key}'
+                    if counts[observed] - before[observed] != metrics[key]:
+                        raise RuntimeError(f'Observed {key} disagree at sample {index}')
                 counts[metrics['status']] += 1
                 if metrics['status'] == 'written':
                     counts['bytes_written'] += metrics['bytes']

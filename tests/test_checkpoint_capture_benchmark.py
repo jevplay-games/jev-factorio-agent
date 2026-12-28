@@ -62,3 +62,19 @@ def test_restores_instrumentation_on_save_failure(monkeypatch):
     with pytest.raises(OSError, match='injected failure'):
         benchmark.run(10)
     assert (checkpoint.asdict, checkpoint.json.dumps, checkpoint.os.fsync) == originals
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='directory sync is POSIX-only')
+def test_rejects_file_sync_in_place_of_directory_sync(monkeypatch):
+    originals = checkpoint.asdict, checkpoint.json.dumps, checkpoint.os.fsync
+
+    def wrong_sync(directory, metrics, *, parent_entry=False):
+        assert not parent_entry
+        metrics['directory_sync_calls'] += 1
+        with (directory / 'checkpoint.json').open('rb') as stream:
+            checkpoint.os.fsync(stream.fileno())
+
+    monkeypatch.setattr(checkpoint, '_directory_sync', wrong_sync)
+    with pytest.raises(RuntimeError, match='Observed .*sync_calls disagree at sample 0'):
+        benchmark.run(10)
+    assert (checkpoint.asdict, checkpoint.json.dumps, checkpoint.os.fsync) == originals
