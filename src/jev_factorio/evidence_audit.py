@@ -77,7 +77,8 @@ def _time(value):
 
 
 def _number(value):
-    return type(value) in {int, float} and math.isfinite(value) and value >= 0
+    return (type(value) is int and value >= 0
+            or type(value) is float and math.isfinite(value) and value >= 0)
 
 
 def _position(value):
@@ -172,15 +173,16 @@ def measurements(rows: list[dict]) -> dict:
             transfer_units[kind + ':' + receipt['item']] += receipt['quantity']
             small += int(receipt['quantity'] <= 5)
     first, last = states[0], states[-1]
-    before = first.get('factory', {}).get('produced')
-    after = last.get('factory', {}).get('produced')
+    counters = [state.get('factory', {}).get('produced') for state in states]
     production = None
-    if isinstance(before, dict) and isinstance(after, dict):
-        if not all(_number(v) for v in (*before.values(), *after.values())):
+    for counter in counters:
+        if isinstance(counter, dict) and not all(_number(v) for v in counter.values()):
             raise ValueError('Invalid native production counters')
+    if (all(isinstance(counter, dict) for counter in counters)
+            and all(all(current.get(k, 0) >= v for k, v in previous.items())
+                    for previous, current in zip(counters, counters[1:]))):
+        before, after = counters[0], counters[-1]
         production = {k: after.get(k, 0) - before.get(k, 0) for k in before.keys() | after.keys()}
-        if any(v < 0 for v in production.values()):
-            production = None
     researched = None
     if isinstance(first.get('researched'), list) and isinstance(last.get('researched'), list):
         researched = sorted(set(last['researched']) - set(first['researched']))
