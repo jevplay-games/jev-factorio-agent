@@ -24,7 +24,9 @@ must persist. Missing/unsupported fields, counter regression, role disappearance
 replacement, tick regression or session changes discard old evidence. Even a
 short observed power/fuel/input outage between regular samples invalidates a
 healthy window. Duplicate ticks do not manufacture samples. Duplicate entity
-aliases cannot be counted twice.
+aliases across all recipe and capacity roles invalidate the affected window,
+including aliases beyond the 64 sampled roles. Fresh revalidation also rejects
+same-tick aliases; recovery requires a new productive window.
 
 The initial measurement policy supports only enabled deterministic solid recipes
 with one output of exactly one unit. It avoids assuming how a multi-product or
