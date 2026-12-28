@@ -7,6 +7,20 @@ from jev_factorio.memory import CampaignMemory
 import jev_factorio.checkpoint_io as checkpoint
 
 
+def _inject_file_sync(path):
+    with path.open('r+b') as stream:
+        # Windows requires a writable handle for fsync.
+        assert stream.writable()
+        checkpoint.os.fsync(stream.fileno())
+
+
+def test_injected_sync_preserves_checkpoint(tmp_path):
+    path = tmp_path / 'checkpoint.json'
+    path.write_bytes(b'{}')
+    _inject_file_sync(path)
+    assert path.read_bytes() == b'{}'
+
+
 @pytest.mark.parametrize(('samples', 'writes'), [(10, 1), (23, 3)])
 def test_workload_counts(samples, writes):
     report = benchmark.run(samples)
@@ -43,11 +57,11 @@ def test_rejects_invalid_evidence_and_restores_instrumentation(monkeypatch, faul
             elif fault == 'extra_encoding':
                 checkpoint.json.dumps({})
             elif fault == 'extra_sync':
-                with path.open('rb') as stream:
-                    checkpoint.os.fsync(stream.fileno())
+                _inject_file_sync(path)
 
     monkeypatch.setattr(CampaignMemory, 'save', faulty)
-    with pytest.raises((ValueError, RuntimeError, AssertionError)):
+    message = 'Observed file_sync_calls disagree at sample 1' if fault == 'extra_sync' else None
+    with pytest.raises(RuntimeError, match=message):
         benchmark.run(23)
     assert (checkpoint.asdict, checkpoint.json.dumps, checkpoint.os.fsync) == originals
 
@@ -71,8 +85,7 @@ def test_rejects_file_sync_in_place_of_directory_sync(monkeypatch):
     def wrong_sync(directory, metrics, *, parent_entry=False):
         assert not parent_entry
         metrics['directory_sync_calls'] += 1
-        with (directory / 'checkpoint.json').open('rb') as stream:
-            checkpoint.os.fsync(stream.fileno())
+        _inject_file_sync(directory / 'checkpoint.json')
 
     monkeypatch.setattr(checkpoint, '_directory_sync', wrong_sync)
     with pytest.raises(RuntimeError, match='Observed .*sync_calls disagree at sample 0'):
