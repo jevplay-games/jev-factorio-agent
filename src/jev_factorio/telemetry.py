@@ -298,7 +298,10 @@ def validate_attempt(attempt: dict, *, finished: bool = False) -> None:
               "receipt", "dispatch_phases", "observation_error"}
     if finished:
         fields |= {"outcome", "finished_tick", "finished_at_utc", "latency_seconds"}
-    if not isinstance(attempt, dict) or set(attempt) != fields:
+    if (not isinstance(attempt, dict)
+            or set(attempt) not in (fields, fields | {'cleared_capital_unpaid'})
+            or ('cleared_capital_unpaid' in attempt
+                and type(attempt['cleared_capital_unpaid']) is not bool)):
         raise ValueError("Invalid attempt fields")
     legacy = attempt["origin"] == "legacy"
     pattern = r"legacy:[0-9a-f]{64}" if legacy else r"[0-9a-f]{32}"
