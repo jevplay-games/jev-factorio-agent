@@ -31,12 +31,14 @@ def controller(monkeypatch):
             advance(1, 1, 1)
             with timing.span('observe'):
                 advance(2, 1, 1)
-                with timing.span('native_command'):
-                    advance(3, 2, 1)
-                with timing.span('native_command'):
+                timing.native_io('native_command', lambda: advance(3, 2, 1))
+
+                def second_command():
                     advance(4, 1, 1)
                     if error is not None:
                         raise error
+
+                timing.native_io('native_command', second_command)
                 advance(5, 2, 1)
             advance(1, 1, 1)
             return self.seen[-1]
@@ -49,6 +51,9 @@ def assert_sample(sample, index, failed):
     assert sample['iteration_index'] == index
     assert sample['status'] == ('error' if failed else 'returned')
     assert sample['partition_complete'] is True
+    assert sample['native_io']['command_calls'] == 2
+    assert sample['native_io']['batch_calls'] == 0
+    assert sample['native_io']['failed_calls'] == int(failed)
     assert set(sample['phases']) == {'iteration', 'observe', 'native_command'}
     expected = {
         'iteration': (1, int(failed), (10, 5, 4) if failed else (16, 8, 6),
