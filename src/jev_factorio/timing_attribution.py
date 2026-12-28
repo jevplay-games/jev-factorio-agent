@@ -26,15 +26,17 @@ def elapsed_clocks(start: dict | None, end: dict, scope: str) -> dict:
     def delta(key):
         before = start.get(key) if isinstance(start, dict) else None
         after = end.get(key) if isinstance(end, dict) else None
-        if type(before) is int and type(after) is int and after >= before:
+        if (type(before) is int and type(after) is int
+                and 0 <= before <= after):
             return after - before
         return None
 
     wall = delta('wall_ns')
     process = delta('process_cpu_ns')
-    same_thread = (isinstance(start, dict)
-                   and isinstance(end, dict)
-                   and start.get('_thread_id') == end.get('_thread_id'))
+    start_thread = start.get('_thread_id') if isinstance(start, dict) else None
+    end_thread = end.get('_thread_id') if isinstance(end, dict) else None
+    same_thread = (type(start_thread) is int and type(end_thread) is int
+                   and start_thread == end_thread)
     thread = delta('thread_cpu_ns') if same_thread else None
     return {
         'schema': 1,

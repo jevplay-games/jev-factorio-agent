@@ -6,6 +6,10 @@ objective, carried products, bounded batches, machine input and in-flight work.
 Current ownership, carried ingredient, machine recipe capability and burner fuel
 remain required. It proves a conditional contribution along one recursive branch;
 it does not prove the complete target bill or future native output.
+For machine recipes, buffered input is credited as observed, while an in-flight
+batch is credited only when the machine's crafting flag is boolean true. An
+absent flag retains legacy inactive behavior; a present non-boolean flag makes
+the chain invalid. Reconstruction applies the same rule to current facts.
 
 The model consumer independently reconstructs the chain and transfer start facts
 from the current catalog projection and native snapshot. Catalog recipes and

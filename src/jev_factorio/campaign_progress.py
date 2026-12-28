@@ -140,9 +140,15 @@ class ProgressMonitor:
                     if right.get(k, 0) != left.get(k, 0)}
         material, consumption, delivery = delta("produced"), delta("consumed"), delta("delivered")
         technology_progress = bool(current["researched"] - baseline["researched"])
+        research_known = bool(research) and all(
+            row["research"] == research and row["progress"] is not None
+            for row in self.history
+        ) and all(
+            left["progress"] <= right["progress"]
+            for left, right in zip(self.history, list(self.history)[1:])
+        )
         research_progress = technology_progress or (
-            research == baseline["research"] and progress is not None
-            and baseline["progress"] is not None and progress > baseline["progress"])
+            research_known and progress > baseline["progress"])
         science_consumed = sum(v for k, v in (consumption or {}).items() if k in SCIENCE)
         science_delivered = sum(v for k, v in (delivery or {}).items() if k in SCIENCE)
         from .planning.scheduling import research_schedule
@@ -178,9 +184,9 @@ class ProgressMonitor:
             "science_consumed_per_actor_minute": science_consumed * 60 / elapsed if elapsed and consumption is not None else None,
             "science_delivered_per_actor_minute": science_delivered * 60 / elapsed if elapsed else None,
             "science_consumed_per_decision": science_consumed / observed_decisions if observed_decisions and consumption is not None else None,
-            "research_progress_known": progress is not None and baseline["progress"] is not None and research == baseline["research"],
+            "research_progress_known": research_known,
             "no_research_progress_alert": complete and bool(research) and not research_progress
-                and progress is not None and baseline["progress"] is not None and research == baseline["research"],
+                and research_known,
             "no_material_progress_alert": complete and material is not None and not any(v > 0 for v in material.values()),
             "no_science_consumption_alert": complete and bool(research) and consumption is not None and science_consumed <= 0,
             "counter_epoch_reset": bool(reset), "native_victory": snapshot.victory is True and snapshot.world_kind == "fle"

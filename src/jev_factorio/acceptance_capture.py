@@ -81,7 +81,8 @@ def project_record(row: dict, redactor: Redactor, counts: Counter) -> dict:
     if unsupported:
         raise ValueError('Experimental solid-route evidence requires a qualified acceptance schema')
     result = {key: deepcopy(row[key]) for key in RECORD_FIELDS if key in row}
-    counts.update('top:' + k for k in row.keys() - RECORD_FIELDS - {'state', 'after_state', 'decision'})
+    counts.update('top:' + redactor.text(k)
+                  for k in sorted(row.keys() - RECORD_FIELDS - {'state', 'after_state', 'decision'}))
     for label in ('state', 'after_state'):
         state = row.get(label)
         if not isinstance(state, dict): raise ValueError('Missing before/after observation')
@@ -89,7 +90,7 @@ def project_record(row: dict, redactor: Redactor, counts: Counter) -> dict:
         factory = state.get('factory', {})
         if not isinstance(factory, dict): raise ValueError('Invalid factory observation')
         value['factory'] = {key: deepcopy(factory[key]) for key in FACTORY_FIELDS if key in factory}
-        counts.update('factory:' + k for k in factory.keys() - FACTORY_FIELDS)
+        counts.update('factory:' + redactor.text(k) for k in sorted(factory.keys() - FACTORY_FIELDS))
         result[label] = value
     decision = row.get('decision') or {}
     result['decision'] = {k: deepcopy(decision[k]) for k in ('plan_id', 'source') if k in decision}
@@ -164,8 +165,9 @@ def verify(directory: Path) -> dict:
     if directory.is_symlink(): raise ValueError('Capture directory cannot be a symlink')
     if {p.name for p in directory.iterdir()} != FILES | {'SHA256SUMS'}:
         raise ValueError('Unexpected or missing capture files')
+    checksum_bytes = stable_read(directory / 'SHA256SUMS')
     entries = {}
-    for line in stable_read(directory / 'SHA256SUMS').decode().splitlines():
+    for line in checksum_bytes.decode().splitlines():
         match = re.fullmatch(r'([0-9a-f]{64})  ([a-zA-Z0-9._-]+)', line)
         if not match or match[2] in entries: raise ValueError('Invalid checksum manifest')
         entries[match[2]] = match[1]
@@ -189,7 +191,9 @@ def verify(directory: Path) -> dict:
         raise ValueError('Capture record count mismatch')
     result = {name[:-5]: load_json(value) for name, value in content.items() if name.endswith('.json')}
     validate_trial(result['trial'])
-    result.update(rows=rows, bundle_sha256=sha256(stable_read(directory / 'SHA256SUMS')))
+    if stable_read(directory / 'SHA256SUMS') != checksum_bytes:
+        raise ValueError('Capture checksum file changed during verification')
+    result.update(rows=rows, bundle_sha256=sha256(checksum_bytes))
     return result
 
 
