@@ -87,3 +87,19 @@ def test_mismatched_final_receipt_retains_ownership_without_replacement(tmp_path
     assert again.memory.pending is not None
     assert again.memory.solid_commitments[ROUTE]["parts"] == owned
     assert len(backend.calls) == 4 and backend.state.inventory == inventory
+
+
+@pytest.mark.parametrize("receipt", ["unrelated-receipt", "receipt:other-part"])
+def test_final_receipt_mismatch_is_saved_as_uncertain_evidence(tmp_path, receipt):
+    backend, prefix, final = interrupted_final_placement(tmp_path)
+    row(backend.state)["parts"]["send"]["receipt"] = receipt
+    resumed = controller(backend, tmp_path, resume=True)
+    result = resumed.step()
+    assert not result["verified"]
+    assert resumed.memory.status == "uncertain"
+    assert resumed.memory.pending is not None
+    saved = Loop.memory_type.load(backend.checkpoint, backend.state.session_id, "rocket_launch")
+    assert {key: saved.solid_commitments[ROUTE]["parts"][key] for key in prefix} == prefix
+    assert saved.solid_commitments[ROUTE]["parts"]["send"]["receipt"] == receipt
+    assert saved.active_plan["steps"][0]["parameters"] == final
+    assert len(backend.calls) == 4
