@@ -187,9 +187,14 @@ such an operation was reconciled; retain it for native recovery review before
 using a clean measurement window. The analyzer does not perform reconciliation.
 
 Science output uses new, tick-bound receipts for every declared pack at the same
-owned lab, consumption deltas for every declared pack, and a newly completed
-declared milestone. Force
-consumption is only used while exactly one owned lab is observed. Sustained useful
+owned lab. A receipt's delivery tick must be no later than the first observation
+of its identity at either the before- or after-state boundary; a disappearance
+and later reappearance does not reset that first sighting. The same timing rule
+filters transfer receipts used by the downstream chain diagnostic. Existing
+measurement-window and ownership checks still apply, and unrelated receipt kinds
+need not contain transfer fields. The output also requires consumption deltas for
+every declared pack and a newly completed declared milestone. Force consumption is
+only used while exactly one owned lab is observed. Sustained useful
 progress requires consumption alongside advancing research within the predeclared
 stall limit. Plate accumulation and a last-minute science burst do not suffice.
 A legitimate science delivery batch may span multiple observations.

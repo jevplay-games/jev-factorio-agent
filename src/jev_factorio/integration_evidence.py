@@ -903,7 +903,7 @@ def analyze_rows(rows: list[dict], trial: dict, initial: dict, final: dict) -> d
     evidence_hash = hashlib.sha256()
     previous_tick = previous_time = None
     first_time = first_tick = last_time = last_tick = None
-    received_receipts, receipt_values, window_receipts = set(), {}, {}
+    received_receipts, receipt_values, receipt_first_ticks, window_receipts = set(), {}, {}, {}
     deliveries, consumptions = Counter(), Counter()
     first_consumed = previous_consumed = observed_consumed = None
     observed_research = set()
@@ -1167,6 +1167,7 @@ def analyze_rows(rows: list[dict], trial: dict, initial: dict, final: dict) -> d
                 reject(receipt_id in receipt_values and receipt_value != receipt_values[receipt_id],
                        'receipt_identity_rewritten')
                 receipt_values.setdefault(receipt_id, receipt_value)
+                receipt_first_ticks.setdefault(receipt_id, tick)
             lab = factory.get('entities', {}).get('utility:lab', {})
             unit = lab.get('unit_number') if isinstance(lab, dict) else None
             reject(not _integer(unit, 1) or lab.get('name') != 'lab', 'owned_lab_missing')
@@ -1195,12 +1196,14 @@ def analyze_rows(rows: list[dict], trial: dict, initial: dict, final: dict) -> d
                                 or not _integer(receipt.get('unit_number'), 1) or receipt['unit_number'] != unit
                                 or not _integer(receipt.get('tick'))
                                 or not first_tick < receipt['tick'] <= tick
+                                or receipt['tick'] > receipt_first_ticks[receipt_id]
                                 or prior_after_tick is not None and receipt['tick'] <= prior_after_tick):
                             issues.add('unbound_science_delivery')
                         else:
                             deliveries[receipt['item']] += receipt['quantity']
                 if (receipt_id not in received_receipts and index > 0
-                        and _integer(receipt.get('tick')) and first_tick < receipt['tick'] <= tick):
+                        and _integer(receipt.get('tick')) and first_tick < receipt['tick'] <= tick
+                        and receipt['tick'] <= receipt_first_ticks[receipt_id]):
                     window_receipts[receipt_id] = deepcopy(receipt)
                 received_receipts.add(receipt_id)
             consumed = _counter(factory.get('consumed'))
