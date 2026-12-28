@@ -1,0 +1,125 @@
+"""Publication exposes only fully prepared acceptance evidence."""
+import hashlib
+import os
+import stat
+
+import pytest
+
+from jev_factorio import acceptance_capture, acceptance_io
+from test_native_acceptance import source_files
+
+
+class FailingStream:
+    def __init__(self, stream, failure):
+        self.stream = stream
+        self.failure = failure
+
+    def __enter__(self):
+        self.stream.__enter__()
+        return self
+
+    def __exit__(self, *args):
+        return self.stream.__exit__(*args)
+
+    def write(self, raw):
+        if self.failure == 'write':
+            self.stream.write(raw[:2])
+            raise OSError('injected write failure')
+        if self.failure == 'short':
+            return self.stream.write(raw[:2])
+        return self.stream.write(raw)
+
+    def flush(self):
+        if self.failure == 'flush':
+            raise OSError('injected flush failure')
+        return self.stream.flush()
+
+    def fileno(self):
+        return self.stream.fileno()
+
+
+@pytest.mark.parametrize('failure', ['write', 'short', 'flush', 'sync'])
+def test_failure_never_publishes_and_cleans_only_own_temp(tmp_path, monkeypatch, failure):
+    target = tmp_path / 'marker'
+    other = tmp_path / 'unrelated'
+    other.write_bytes(b'untouched')
+    fdopen = acceptance_io.os.fdopen
+    monkeypatch.setattr(acceptance_io.os, 'fdopen',
+                        lambda fd, mode: FailingStream(fdopen(fd, mode), failure))
+    if failure == 'sync':
+        def fail_sync(fd):
+            raise OSError('injected sync failure')
+        monkeypatch.setattr(acceptance_io.os, 'fsync', fail_sync)
+    with pytest.raises(OSError):
+        acceptance_io.write_new(target, b'complete bytes')
+    assert not target.exists()
+    assert list(tmp_path.iterdir()) == [other]
+    assert other.read_bytes() == b'untouched'
+
+
+@pytest.mark.parametrize('symlink', [False, True])
+def test_existing_destination_is_preserved(tmp_path, symlink):
+    target = tmp_path / 'marker'
+    original = tmp_path / 'original'
+    original.write_bytes(b'original')
+    if symlink:
+        target.symlink_to(original)
+    else:
+        target.write_bytes(b'existing')
+    with pytest.raises(FileExistsError):
+        acceptance_io.write_new(target, b'new')
+    assert original.read_bytes() == b'original'
+    assert target.is_symlink() if symlink else target.read_bytes() == b'existing'
+    assert {p.name for p in tmp_path.iterdir()} == {'marker', 'original'}
+
+
+def test_competing_creator_wins_without_modification(tmp_path, monkeypatch):
+    target = tmp_path / 'marker'
+    link = os.link
+    def compete(source, destination, *args, **kwargs):
+        target.write_bytes(b'competitor')
+        return link(source, destination, *args, **kwargs)
+    monkeypatch.setattr(acceptance_io.os, 'link', compete)
+    with pytest.raises(FileExistsError):
+        acceptance_io.write_new(target, b'ours')
+    assert target.read_bytes() == b'competitor'
+    assert list(tmp_path.iterdir()) == [target]
+
+
+def test_success_is_private_and_exact(tmp_path):
+    target = tmp_path / 'marker'
+    acceptance_io.write_new(target, b'complete\x00bytes')
+    assert target.read_bytes() == b'complete\x00bytes'
+    assert stat.S_IMODE(target.stat().st_mode) & 0o077 == 0
+    assert list(tmp_path.iterdir()) == [target]
+
+
+def test_failed_completion_marker_rejects_capture(tmp_path, monkeypatch):
+    args, _ = source_files(tmp_path / 'inputs', span=1800)
+    write = acceptance_capture.write_new
+    def fail_marker(path, raw):
+        if path.name == 'SHA256SUMS':
+            with monkeypatch.context() as patch:
+                def fail_sync(fd):
+                    raise OSError('injected marker sync failure')
+                patch.setattr(acceptance_io.os, 'fsync', fail_sync)
+                write(path, raw)
+        else:
+            write(path, raw)
+    monkeypatch.setattr(acceptance_capture, 'write_new', fail_marker)
+    with pytest.raises(OSError, match='marker sync'):
+        acceptance_capture.capture(**args, environ={})
+    assert not (args['output'] / 'SHA256SUMS').exists()
+    assert {p.name for p in args['output'].iterdir()} == acceptance_capture.FILES
+    with pytest.raises(ValueError, match='missing capture files'):
+        acceptance_capture.verify(args['output'])
+
+
+def test_successful_capture_has_exact_checksums(tmp_path):
+    args, _ = source_files(tmp_path / 'inputs', span=1800)
+    acceptance_capture.capture(**args, environ={})
+    directory = args['output']
+    expected = ''.join(hashlib.sha256((directory / name).read_bytes()).hexdigest()
+                       + '  ' + name + '\n' for name in sorted(acceptance_capture.FILES)).encode()
+    assert (directory / 'SHA256SUMS').read_bytes() == expected
+    assert acceptance_capture.verify(directory)['bundle_sha256'] == hashlib.sha256(expected).hexdigest()

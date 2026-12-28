@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import stat
+import tempfile
 
 MAX_JSON = 16 * 1024 * 1024
 MAX_LOG = 256 * 1024 * 1024
@@ -124,8 +125,20 @@ def records(raw: bytes) -> list[dict]:
 
 
 def write_new(path: Path, raw: bytes) -> None:
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(descriptor, 'wb') as stream:
-        stream.write(raw)
-        stream.flush()
-        os.fsync(stream.fileno())
+    descriptor, temporary = tempfile.mkstemp(prefix='.acceptance-', dir=path.parent)
+    try:
+        try:
+            stream = os.fdopen(descriptor, 'wb')
+        except BaseException:
+            os.close(descriptor)
+            raise
+        with stream:
+            if stream.write(raw) != len(raw):
+                raise OSError('Incomplete acceptance file write')
+            stream.flush()
+            os.fsync(stream.fileno())
+        # A hard link installs the prepared inode atomically and fails if any
+        # destination entry already exists, including a dangling symlink.
+        os.link(temporary, path)
+    finally:
+        os.unlink(temporary)
