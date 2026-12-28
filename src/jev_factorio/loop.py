@@ -140,7 +140,8 @@ class AgentLoop:
         if self.log_file:
             with self.log_file.open("a") as output:
                 output.write(json.dumps(record) + "\n")
-        print(f"[t={record['tick']:>4}] {source:>8} -> {action:<20} "
+        tick_label = "?" if record['tick'] is None else str(record['tick'])
+        print(f"[t={tick_label:>4}] {source:>8} -> {action:<20} "
               f"(conf {record['confidence']:.2f})  {outcome}", flush=True)
         return record
 

@@ -76,3 +76,18 @@ def test_unavailable_model_action_uses_fallback_and_logs_state(tmp_path):
     logged = json.loads(log_file.read_text())
     assert logged["state"]["nearby_resources"]["coal"] == 12.0
     assert logged["after_state"]["nearby_resources"]["coal"] == 0.0
+
+
+def test_flat_step_with_omitted_play_api_tick(tmp_path, capsys):
+    from jev_factorio.backends.play_api import PlayApiBackend
+
+    backend = PlayApiBackend(str(tmp_path))
+    backend.out_dir.mkdir()
+    (backend.out_dir / 'agent-gamestate.json').write_text('{}')
+    actions = []
+    backend.act = lambda action: actions.append(action) or 'done'
+    record = AgentLoop(backend, jev=MockJevClient()).step()
+    assert record['tick'] is None and record['state']['tick'] is None
+    assert record['after_state']['tick'] is None
+    assert actions == [record['action']]
+    assert '[t=   ?]' in capsys.readouterr().out

@@ -224,3 +224,52 @@ def test_play_api_preserves_missing_tick_and_explicit_zero(tmp_path):
     assert backend.observe().tick is None
     path.write_text('{"tick": 0}')
     assert backend.observe().tick == 0
+
+
+@pytest.mark.parametrize('tick', [None, -1, 1.5, 'missing'])
+def test_backend_rejection_clears_capacity_proofs_and_requires_new_window(tmp_path, monkeypatch, tick):
+    from copy import deepcopy
+    from jev_factorio.controller import HierarchicalLoop
+    from test_atomic_observation import setup
+
+    data, state = fixture()
+    native_backend, _, payload, _ = setup(monkeypatch)
+
+    class Backend:
+        reject = False
+
+        def enable_factory(self):
+            return data
+
+        def observe(self):
+            if self.reject:
+                return native_backend.observe()
+            return deepcopy(state)
+
+    backend = Backend()
+    loop = HierarchicalLoop(backend, policy='deterministic', factory_scheduling='ready-work',
+                            checkpoint=str(tmp_path / 'state.json'))
+    for i in range(3):
+        state.tick = 10 + i * 600
+        state.factory['entities'][ROLE]['products_finished'] = 100 + i
+        current = loop._observe()
+    saved = deepcopy(current)
+    assert capacity_evidence(saved, data, ROLE) is not None
+    if tick == 'missing':
+        del payload['tick']
+    else:
+        payload['tick'] = tick
+    backend.reject = True
+    with pytest.raises(ValueError, match='Invalid atomic tick'):
+        loop._observe()
+    assert not loop._capacity_history.rows and not loop._capacity_history.latest
+    assert loop._capacity_history.session is None and loop._capacity_history.last_tick == -1
+    assert capacity_evidence(saved, data, ROLE) is None
+    backend.reject = False
+    for i in range(3, 6):
+        state.tick = 10 + i * 600
+        state.factory['entities'][ROLE]['products_finished'] = 100 + i
+        current = loop._observe()
+        assert candidate(data, current).steps[0].action == (
+            'factory_place' if i == 5 else 'factory_wait')
+    assert capacity_evidence(saved, data, ROLE) is None

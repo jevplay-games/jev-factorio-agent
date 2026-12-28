@@ -3182,7 +3182,11 @@ class HierarchicalLoop(AgentLoop):
         self._reevaluate_blocked_once = False
 
     def _observe_snapshot(self) -> GameSnapshot:
-        snapshot = self._trace.observe(self.backend, self._trace.observation_phase)
+        try:
+            snapshot = self._trace.observe(self.backend, self._trace.observation_phase)
+        except BaseException:
+            self._capacity_history.reset()
+            raise
         if not valid_tick(observation_tick(snapshot)):
             self._capacity_history.observe(snapshot, self.catalog)
             raise ValueError("Invalid observation tick")

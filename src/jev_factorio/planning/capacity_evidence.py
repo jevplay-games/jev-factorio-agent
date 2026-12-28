@@ -101,15 +101,21 @@ class CapacityHistory:
         self.latest: dict[str, dict] = {}
         self.proof = None
 
+    def reset(self) -> None:
+        if self.proof is not None:
+            self.proof.current = False
+        self.proof = None
+        self.rows.clear()
+        self.latest.clear()
+        self.session, self.last_tick = None, -1
+
     def observe(self, snapshot, catalog) -> dict:
         if self.proof is not None:
             self.proof.current = False
         self.proof = _ProofValidity()
         tick = observation_tick(snapshot)
         if not valid_tick(tick):
-            self.rows.clear()
-            self.latest.clear()
-            self.session, self.last_tick = None, -1
+            self.reset()
             evidence = {'schema': 1, 'session_id': snapshot.session_id, 'tick': tick,
                         'basis': 'sampled_observations_not_continuous_utilization', 'producers': {}}
             snapshot._capacity_evidence = evidence
