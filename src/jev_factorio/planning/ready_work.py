@@ -153,6 +153,16 @@ class ReadyWorkPlanner(EconomicProduction, FactoryPlanner):
             except OverflowError:
                 return False
 
+        def deterministic_count(entry):
+            if any(key in entry for key in ("amount_min", "amount_max", "shared_probability")):
+                return False
+            for key, expected in (("probability", 1), ("independent_probability", 1),
+                                  ("extra_count_fraction", 0)):
+                value = entry.get(key, expected)
+                if not finite_number(value) or value != expected:
+                    return False
+            return True
+
         step = plan.steps[0]
         if step.action != "factory_extract":
             return plan
@@ -201,8 +211,7 @@ class ReadyWorkPlanner(EconomicProduction, FactoryPlanner):
             name, quantity = entry.get("name"), entry.get("amount")
             if (not isinstance(name, str) or not name or name in names
                     or entry.get("type") != "item" or type(quantity) is not int
-                    or quantity <= 0 or any(key in entry for key in
-                                            ("amount_min", "amount_max", "probability"))):
+                    or quantity <= 0 or "probability" in entry or not deterministic_count(entry)):
                 return plan
             stock = inputs.get(name, 0)
             if type(stock) is not int or stock < 0:
@@ -215,11 +224,9 @@ class ReadyWorkPlanner(EconomicProduction, FactoryPlanner):
         if len(matching) != 1:
             return plan
         product = matching[0]
-        probability = product.get("probability", 1)
         output = product.get("amount")
         if (product.get("type") != "item" or type(output) is not int or output <= 0
-                or type(probability) not in (int, float) or probability != 1
-                or "amount_min" in product or "amount_max" in product):
+                or not deterministic_count(product)):
             return plan
         available = outputs.get(item, 0)
         if type(available) is not int or available < 0:

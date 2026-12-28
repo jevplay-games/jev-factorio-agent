@@ -136,3 +136,35 @@ def test_invalid_machine_name_preserves_extraction(name, fluid):
     before = deepcopy(state)
     assert planner._batch_collection(plan, 20) is plan
     assert state == before
+
+
+@pytest.mark.parametrize('section', ['products', 'ingredients'])
+@pytest.mark.parametrize('field, value', [
+    ('independent_probability', 0.5),
+    ('independent_probability', True),
+    ('independent_probability', None),
+    ('shared_probability', 1),
+    ('shared_probability', None),
+    ('extra_count_fraction', 0.25),
+    ('extra_count_fraction', False),
+    ('extra_count_fraction', None),
+])
+def test_uncertain_recipe_count_preserves_pickup(section, field, value):
+    catalog, state = production_state(output=1, buffered=8)
+    catalog.recipes[ITEM][section][0][field] = value
+    planner = ReadyWorkPlanner(catalog, state, 'rocket_launch')
+    step = planner._need(ITEM, 20).steps[0]
+    assert step.action == 'factory_extract'
+    assert step.parameters['quantity'] == 1
+
+
+@pytest.mark.parametrize('one, zero', [(1, 0), (1.0, 0.0)])
+def test_deterministic_count_fields_allow_batch_wait(one, zero):
+    catalog, state = production_state(output=1, buffered=8)
+    for section in ('products', 'ingredients'):
+        catalog.recipes[ITEM][section][0].update(
+            independent_probability=one, extra_count_fraction=zero)
+    planner = ReadyWorkPlanner(catalog, state, 'rocket_launch')
+    step = planner._need(ITEM, 20).steps[0]
+    assert step.action == 'factory_wait'
+    assert step.threshold == 10
