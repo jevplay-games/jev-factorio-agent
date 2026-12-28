@@ -83,12 +83,17 @@ class SetupTiming:
         if self.cuts and (wall < self.cuts[-1][1] or cpu < self.cuts[-1][2]):
             self.valid = False
             return
+        if (self.backend_cuts and self.cuts and self.cuts[-1][0] == 'dashboard_ready'
+                and (wall < self.backend_cuts[-1][1] or cpu < self.backend_cuts[-1][2])):
+            self.valid = False
+            return
         self.cuts.append((stage, wall, cpu))
         self.thread_cuts.append((thread,))
 
     def mark_backend(self, stage: str) -> None:
-        if stage not in BACKEND_STAGES or (self.backend_cuts and
-                BACKEND_STAGES.index(stage) <= BACKEND_STAGES.index(self.backend_cuts[-1][0])):
+        if (not self.cuts or self.cuts[-1][0] != 'dashboard_ready'
+                or stage not in BACKEND_STAGES or (self.backend_cuts and
+                BACKEND_STAGES.index(stage) <= BACKEND_STAGES.index(self.backend_cuts[-1][0]))):
             self.valid = False
             return
         sample = self._sample()
@@ -96,8 +101,8 @@ class SetupTiming:
             self.valid = False
             return
         wall, cpu, thread = sample
-        if (self.backend_cuts
-                and (wall < self.backend_cuts[-1][1] or cpu < self.backend_cuts[-1][2])):
+        previous = self.backend_cuts[-1] if self.backend_cuts else self.cuts[-1]
+        if wall < previous[1] or cpu < previous[2]:
             self.valid = False
             return
         self.backend_cuts.append((stage, wall, cpu))
