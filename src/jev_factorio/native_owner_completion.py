@@ -1,10 +1,10 @@
 """Read-only completion preflight for an existing native owner."""
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 from . import coal_supply, input_routes, mining_outposts, output_buffers, solid_routes, successors
+from .acceptance_io import load_json
 from .memory import CampaignMemory, load_checkpoint_bytes
 from .supervisor import Supervisor
 
@@ -41,10 +41,15 @@ def _check_furnace_identities(memory: CampaignMemory) -> None:
         components.extend(receipt['input'].values())
         components.extend(receipt['output'].values())
 
+    # Input, output and successor owners all require stone furnaces. A fuel
+    # corridor alone can also serve a steel furnace.
+    stone_roles = set(furnaces)
     # Each coal source already matches a solid corridor with the same target.
     for route in getattr(memory, 'solid_commitments', {}).values():
         target = route['target']
         if target['name'] in ('stone-furnace', 'steel-furnace'):
+            if target['role'] in stone_roles and target['name'] != 'stone-furnace':
+                raise CompletionRefused("Fuel target disagrees with a retained stone furnace")
             bind(target['role'], target['unit_number'])
         else:
             components.append(target)
@@ -60,13 +65,14 @@ def _check_furnace_identities(memory: CampaignMemory) -> None:
     if any(part['unit_number'] in units or part['role'] in furnaces for part in components):
         raise CompletionRefused("A route component reuses a furnace identity")
     if memory.connector_ownership is not None:
+        route_units = units | {part['unit_number'] for part in components}
         for route in memory.connector_ownership['routes'].values():
             for side in ('source', 'target'):
                 role, unit = route[side], route[side + '_unit']
                 if (role in furnaces or unit in units) and furnaces.get(role) != unit:
                     raise CompletionRefused("Connector endpoint disagrees with a retained furnace")
-            if any(cell['unit_number'] in units for cell in route['cells']):
-                raise CompletionRefused("A connector cell reuses a furnace unit")
+            if any(cell['unit_number'] in route_units for cell in route['cells']):
+                raise CompletionRefused("A connector cell reuses a retained route unit")
 
 
 def _check_construction(memory: CampaignMemory) -> None:
@@ -106,7 +112,11 @@ def _check_construction(memory: CampaignMemory) -> None:
             raise CompletionRefused("Growth input lacks a successor project")
     if any(saved['parts'].keys() != output_buffers.PARTS.keys() for saved in outputs.values()):
         raise CompletionRefused("Output buffer construction remains unfinished")
-    for source, project in projects.items():
+    # Work backwards so both the production window and craft completion
+    # are bounded by the next project's start, or by the capture for the last.
+    proof_cutoff = memory.last_tick
+    for source in sorted(projects, key=lambda role: projects[role]['started_tick'], reverse=True):
+        project = projects[source]
         receipt = memory.successor_receipts.get(source)
         if (project['status'] != 'qualified' or not receipt
                 or not project['source_unit']
@@ -120,10 +130,11 @@ def _check_construction(memory: CampaignMemory) -> None:
             raise CompletionRefused("Growth input differs from successor receipts")
         successors.validate_proofs(
             receipt['use'], receipt['qualification'], role=source, source_unit=project['source_unit'],
-            started_tick=project['started_tick'], tick=memory.last_tick, required=True,
+            started_tick=project['started_tick'], tick=proof_cutoff, required=True,
         )
         if receipt['use']['input_layout'] != receipt['input_layout']:
             raise CompletionRefused("Successor proof belongs to another input route")
+        proof_cutoff = project['started_tick']
     _check_furnace_identities(memory)
 
 
@@ -139,9 +150,11 @@ def check_completion(checkpoint_path: Path, decision_bytes: bytes,
         path = Path(checkpoint_path)
         if not isinstance(decision_bytes, bytes) or path.read_bytes() != decision_bytes:
             raise CompletionRefused("Checkpoint changed or is unavailable")
+        # Reject duplicate keys at every depth before the typed loader selects
+        # checkpoint extensions or follows archive pointers.
+        checkpoint = load_json(decision_bytes)
         memory = load_checkpoint_bytes(decision_bytes, session_id, target,
                                        checkpoint_path=path)
-        checkpoint = json.loads(decision_bytes)
         if memory.status != "completed":
             raise CompletionRefused("Checkpoint is not completed")
         # Even a terminal disposition can precede provider acknowledgment.

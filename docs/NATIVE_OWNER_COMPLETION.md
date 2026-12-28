@@ -19,7 +19,8 @@ except CompletionRefused:
 The names are placeholders for the actual owner's retained path, captured bytes,
 and independently established session and target; use its existing stop/error
 return convention. Capture bytes once for the owner's status decision and this
-call, never reserialize the parsed checkpoint. Keep the original source,
+call. Never reserialize the parsed checkpoint. The preflight rejects duplicate
+JSON keys at every level before loading the checkpoint. Keep the original source,
 attachment, single-writer lock, identity and cutoff checks in force. Hold the
 lock through validation and the report: the read-only preflight checks the file
 before and after validation but cannot prevent changes by an uncooperative
@@ -32,8 +33,11 @@ Each retained connector must be complete with no pending cell. The preflight
 checks solid routes, coal sources, mining outposts, input routes and output
 buffers for missing parts. Each furnace role must identify one distinct unit
 across input routes, output buffers, successor projects and fuel corridors.
+Fuel corridors may serve steel furnaces. A fuel target that also serves as an
+input or output producer, successor or predecessor must be a stone furnace.
 Connector endpoints that reference those furnaces must agree on role and unit.
-No route component or connector cell may reuse a furnace identity.
+No route component may reuse a furnace identity. Connector cells must have
+units distinct from furnaces and route components.
 
 Each coal source must have exactly one corridor matching its paid wooden
 chest, including the chest inventory and empty recipe, as well as its
@@ -49,10 +53,12 @@ unit, layout and paid parts. The preflight checks the craft job's exact recipe y
 plates consumed directly by the recipe count toward the claim, up to the
 batch debit and the 200-plate trial limit. The preflight compares the
 production window with the project start, craft completion and checkpoint
-ticks. It applies the same sampling and progress bounds as live
-observations. Fully built ownership receipts may remain. These checks establish construction
-from saved parts and cannot verify live material flow. The preflight does
-not authorize a child, a retry, or a state change.
+ticks. Both the qualification window and the craft must finish by the start
+of the next project. The preflight applies the same sampling and progress
+bounds as live observations. Fully built ownership receipts may remain.
+These checks establish construction from saved parts and cannot verify live
+material flow. The preflight does not authorize a child, a retry, or a state
+change.
 
 The private wrapper and its generator are absent here. This is a handoff, not an
 integration or proof of the owner's actual public main or retained-resume path.

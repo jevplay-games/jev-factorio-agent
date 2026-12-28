@@ -1,5 +1,6 @@
 import asyncio
 import json
+from copy import deepcopy
 from dataclasses import asdict
 import pytest
 
@@ -54,6 +55,24 @@ def test_idle_and_status_identity_and_bad_bytes(tmp_path):
     path.unlink()
     with pytest.raises(CompletionRefused):
         check(path, b'{', value)
+
+
+@pytest.mark.parametrize('key, hidden', [
+    (b'"status"', b'"running"'),
+    (b'"async_decision"', b'{"disposition":"pending"}'),
+    (b'"source_unit"', b'999'),
+])
+def test_duplicate_checkpoint_keys(tmp_path, key, hidden):
+    from test_cross_family_paid_identity import _input_memory
+
+    value = asdict(_input_memory())
+    value['status'] = 'completed'
+    path = tmp_path / 'checkpoint.json'
+    original = save(path, value)
+    raw = original.replace(key, key + b':' + hidden + b',' + key, 1)
+    assert raw != original and json.loads(raw) == value
+    path.write_bytes(raw)
+    unchanged(path, raw, value, allowed=False)
 
 
 def test_async_response_awaiting_reconciliation(tmp_path):
@@ -411,6 +430,7 @@ def test_non_furnace_components_cannot_claim_furnace_unit(tmp_path, family):
 
 
 @pytest.mark.parametrize('source, unit, cell, allowed', [
+    ('utility:boiler', 11, 100, False),
     ('utility:boiler', 11, 17, False), ('utility:boiler', 17, 200, False),
     ('recipe:iron-plate', 11, 200, False), ('recipe:iron-plate', 17, 200, True),
 ])
@@ -430,6 +450,37 @@ def test_connector_furnace_references(tmp_path, source, unit, cell, allowed):
     memory.session_id = snapshot.session_id
     memory.connector_ownership = owner.connector_ownership
     check_retained_owners(tmp_path, asdict(memory), allowed=allowed)
+
+
+@pytest.mark.parametrize('owner', [None, 'input', 'output', 'successor', 'predecessor'])
+@pytest.mark.parametrize('name', ['stone-furnace', 'steel-furnace'])
+def test_fuel_target_furnace_type(tmp_path, owner, name):
+    from test_acceptance_regression_gates import successor_boundary, GROWTH
+    from test_cross_family_paid_identity import _input_memory, _output_owner, _solid_memory
+
+    role, unit = 'recipe:iron-plate', 17
+    value = asdict(_solid_memory())
+    if owner in ('successor', 'predecessor'):
+        successor, _ = successor_boundary()
+        value.update(successor)
+        if owner == 'successor':
+            role = GROWTH
+        else:
+            unit = value['successor_projects'][GROWTH]['predecessor_unit']
+    elif owner == 'input':
+        value.update(asdict(_input_memory()))
+    elif owner == 'output':
+        value['output_commitments'] = _output_owner(source=role, source_unit=unit)
+
+    _, route = value['solid_commitments'].popitem()
+    route.update(route=f'solid:5001:{unit}:coal:fuel', item='coal')
+    route['source'].update(role='fuel-chest', name='wooden-chest', inventory='chest', recipe='')
+    route['target'].update(role=role, unit_number=unit, name=name, inventory='fuel', recipe='')
+    for part, paid in route['parts'].items():
+        paid.update(role=f"{route['route']}:{part}", receipt=f'fuel:{part}')
+    value['solid_commitments'][route['route']] = route
+    value['solid_intents'] = [dict(source='fuel-chest', target=role, item='coal', destination='fuel')]
+    check_retained_owners(tmp_path, value, allowed=owner is None or name == 'stone-furnace')
 
 
 @pytest.mark.parametrize('collision', [None, 'target', 'chest', 'drill'])
@@ -490,6 +541,44 @@ def test_successor_project_holds_and_qualified_receipts(tmp_path, status):
     raw = save(path, value)
     load_checkpoint_bytes(raw, value['session_id'], value['target'], checkpoint_path=path)
     unchanged(path, raw, value, allowed=status == 'qualified')
+
+
+@pytest.mark.parametrize('copper_first', [True, False])
+@pytest.mark.parametrize('second_start, first_completed, allowed', [
+    (0, 300, False),
+    (36299, 300, False),
+    (36300, 300, True),
+    (36300, 36301, False),
+    (36301, 36301, True),
+])
+def test_successors_must_qualify_in_sequence(tmp_path, copper_first, second_start, first_completed, allowed):
+    from test_acceptance_regression_gates import successor_boundary, GROWTH
+
+    value, _ = successor_boundary()
+    projects, receipts = value['successor_projects'], value['successor_receipts']
+    copper = 'growth:copper-plate'
+    projects[copper] = dict(projects[GROWTH], anchor='cell-site:copper:8:0',
+                            source_unit=27, predecessor_unit=501)
+    receipt = receipts[copper] = deepcopy(receipts[GROWTH])
+    receipt.update(input_layout='input:27:1', output_layout='output:27')
+    for side in ('input', 'output'):
+        for part in receipt[side].values():
+            part.update(role='copper:' + part['role'], receipt='copper:' + part['receipt'],
+                        unit_number=part['unit_number'] + 1000)
+    receipt['use'].update(source_unit=27, input_layout=receipt['input_layout'], job_id='copper-job',
+                          recipe='copper-cable', quantity=3, outputs={'copper-cable': 6})
+    receipt['qualification'].update(source_unit=27, input_layout=receipt['input_layout'],
+                                    use_job_id='copper-job')
+
+    # The saved JSON sorts copper before iron, regardless of start time.
+    first, second = (copper, GROWTH) if copper_first else (GROWTH, copper)
+    receipts[first]['use']['completed_tick'] = first_completed
+    projects[second]['started_tick'] += second_start
+    projects[second]['deadline_tick'] += second_start
+    receipts[second]['use']['completed_tick'] += second_start
+    for field in ('first_tick', 'last_tick', 'last_progress_tick'):
+        receipts[second]['qualification'][field] += second_start
+    check_retained_owners(tmp_path, value, allowed=allowed)
 
 
 @pytest.mark.parametrize('section, changes', [
