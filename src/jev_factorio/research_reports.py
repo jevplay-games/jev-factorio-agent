@@ -94,9 +94,10 @@ def _metadata_issues(summary: dict) -> list[str]:
     return issues
 
 
-def _pair_key(summary: dict) -> str:
-    return (summary["pair_id"] if summary.get("pair_id") else
-            canonical([summary["world_seed"], summary["replicate"]]).decode())
+def _pair_key(summary: dict) -> tuple[str, str]:
+    if summary.get("pair_id"):
+        return ("explicit", summary["pair_id"])
+    return ("implicit", canonical([summary["world_seed"], summary["replicate"]]).decode())
 
 
 def experiment_summary(evaluations: list[RunEvaluation], *, pair: tuple[str, str] | None = None,
@@ -164,7 +165,8 @@ def experiment_summary(evaluations: list[RunEvaluation], *, pair: tuple[str, str
         if baseline == treatment:
             raise EvidenceError("Paired comparison requires two distinct condition labels")
         matched, unmatched = [], []
-        pair_keys = sorted({(exp, key) for exp, condition, key in indexed if condition in pair})
+        pair_keys = sorted({(exp, key) for exp, condition, key in indexed if condition in pair},
+                           key=lambda item: (item[0], item[1][1], item[1][0]))
         if not pair_keys:
             raise EvidenceError("No runs with the requested comparison labels and complete pairing metadata")
         for exp, key in pair_keys:
@@ -190,18 +192,19 @@ def experiment_summary(evaluations: list[RunEvaluation], *, pair: tuple[str, str
                     elif canonical(a) != canonical(b):
                         reasons.append(f"mismatched_pair_provenance:{field}")
             if reasons:
-                unmatched.append({"experiment_id": exp, "pair_id": key,
+                unmatched.append({"experiment_id": exp, "pair_id": key[1],
                                   "baseline_run_id": left["run_id"] if left else None,
                                   "treatment_run_id": right["run_id"] if right else None,
                                   "reasons": sorted(set(reasons))})
                 continue
             for metric in METRICS:
                 a, b = left[metric], right[metric]
-                matched.append({"experiment_id": exp, "pair_id": key,
+                # Preserve integer differences before projecting into DOUBLE columns.
+                matched.append({"experiment_id": exp, "pair_id": key[1],
                                 "baseline_run_id": left["run_id"], "treatment_run_id": right["run_id"],
                                 "metric": metric, "baseline": float(a) if a is not None else None,
                                 "treatment": float(b) if b is not None else None,
-                                "delta": float(b) - float(a) if a is not None and b is not None else None})
+                                "delta": float(b - a) if a is not None and b is not None else None})
         comparison = {
             "baseline": baseline, "treatment": treatment, "delta_definition": "treatment - baseline",
             "matched_pairs": len(matched) // len(METRICS), "unmatched": unmatched, "rows": matched,

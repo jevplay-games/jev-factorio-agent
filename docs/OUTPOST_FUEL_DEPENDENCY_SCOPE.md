@@ -60,9 +60,12 @@ alias accounting versus topology permission, and a real composed controller
 reconstructed after a synthetic lost acknowledgment. These additional cases
 also pass on unmodified #121: they add coverage, not 38 new behavior fixes.
 
-For a paired benchmark, use the same benchmark and test fixture files with
-`PYTHONPATH` pointing to the unmodified base's `src` and then the candidate's
-`src`. Fixture setup is excluded; each scenario has one excluded warmup, separate
+The benchmark validates each plan against the expected action, quantity, deficit
+and exact consumer roles, including the excluded warmup. It rejects disallowed
+plans, invalid repetition counts and reversed clocks. Validation and fixture setup
+are excluded from timing. Running it against the unmodified base now fails for
+the unneeded-arm scenarios instead of reporting that incorrect policy as a valid
+benchmark. Each scenario has one excluded warmup, separate
 wall/process-CPU measurements, and nearest-rank p95. Report the exact module
 hashes. Quantities change from 12 to 8 only in the unneeded-arm scenarios;
 the genuine-shortfall control remains 12. These are changed policy workloads,

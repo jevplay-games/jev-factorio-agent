@@ -164,3 +164,90 @@ def test_primary_operation_failure_is_preserved_if_trace_emission_also_fails():
     assert result['calls']['observation']['failed'] == 1
     assert result['calls']['trace_emit']['failed'] == 1
     assert 'private' not in json.dumps(result)
+
+
+def assert_incomplete(result):
+    assert result['partition_complete'] is False
+    assert result['wall_partition_ns'] is None
+    assert result['process_cpu_partition_ns'] is None
+    assert result['unattributed_wall_ns'] is None
+
+
+@pytest.mark.parametrize('clock_name', ['wall', 'cpu'])
+@pytest.mark.parametrize('where', ['entry', 'exit', 'summary'])
+def test_regression_at_each_boundary_stays_incomplete_after_recovery(clock_name, where):
+    clocks = Clocks()
+    clocks.advance(10, 10)
+    profile = profile_for(clocks)
+    old = profile.summary()
+    clocks.advance(10, 10)
+    profile.rpc('other', lambda: None)
+    if where == 'entry':
+        setattr(clocks, clock_name, 15)
+        assert profile.rpc('secret-label', lambda: 'result') == 'result'
+    elif where == 'exit':
+        def backwards():
+            setattr(clocks, clock_name, 15)
+            return 'result'
+        assert profile.rpc('secret-label', backwards) == 'result'
+    else:
+        setattr(clocks, clock_name, 15)
+        assert_incomplete(profile.summary())
+    clocks.advance(100, 100)
+    result = profile.summary()
+    assert_incomplete(result)
+    assert old['partition_complete'] is True
+    if where != 'summary':
+        assert result['calls']['other']['count'] == 2
+        assert 'secret-label' not in json.dumps(result)
+
+
+@pytest.mark.parametrize('clock_name', ['wall', 'cpu'])
+def test_nested_child_overrun_stays_incomplete_after_recovery(clock_name):
+    clocks = Clocks()
+    profile = profile_for(clocks)
+    def parent():
+        # Simulate an impossible child sum independently of clock ordering.
+        profile._stack[-1]['children' if clock_name == 'wall' else 'child_cpu'] = 2
+        clocks.advance(1, 1)
+    profile.subcall('other', parent)
+    clocks.advance(100, 100)
+    assert_incomplete(profile.summary())
+
+
+def test_nested_decode_and_rpc_failures_preserve_exceptions_and_invalidity():
+    clocks = Clocks()
+    profile = profile_for(clocks)
+    error = ValueError('private-error')
+    def rpc_failure():
+        clocks.advance(5, 5)
+        profile.summary()
+        clocks.wall -= 3
+        profile.summary()  # detect a regression inside a still-active RPC
+        raise error
+    def helper():
+        with pytest.raises(json.JSONDecodeError):
+            profile.decode('{')
+        return profile.rpc('sensitive', rpc_failure)
+    with pytest.raises(ValueError) as caught:
+        profile.subcall('entities', helper)
+    assert caught.value is error
+    clocks.advance(100, 100)
+    result = profile.summary()
+    assert_incomplete(result)
+    assert result['calls']['other']['failed'] == 1
+    assert result['subcalls']['entities']['failed'] == 1
+    assert 'private-error' not in json.dumps(result)
+
+
+def test_zero_duration_and_mid_call_summary_remain_valid():
+    clocks = Clocks()
+    profile = profile_for(clocks)
+    mid = []
+    assert profile.rpc('other', lambda: (mid.append(profile.summary()), 42)[1]) == 42
+    assert_incomplete(mid[0])
+    result = profile.summary()
+    assert result['partition_complete'] is True
+    assert result['wall_partition_ns'] == dict(rpc=0, helpers=0, decode=0, unattributed=0)
+    assert result['process_cpu_partition_ns'] == result['wall_partition_ns']
+    assert_incomplete(mid[0])

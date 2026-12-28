@@ -49,7 +49,10 @@ def dependency_chain(snapshot, catalog, local, path):
             if not isinstance(machine, dict):
                 raise ValueError('Missing current recipe machine')
             buffered = machine.get('input', {}).get(ingredient, 0)
-            in_flight = inputs[0] if machine.get('crafting') else 0
+            crafting = machine.get('crafting', False)
+            if type(crafting) is not bool:
+                raise ValueError('Invalid current machine crafting flag')
+            in_flight = inputs[0] if crafting is True else 0
             if type(buffered) not in (int, float) or not math.isfinite(buffered) or buffered < 0:
                 raise ValueError('Invalid current machine input')
         child = max(0, math.ceil(inputs[0] * batches - buffered - in_flight))
