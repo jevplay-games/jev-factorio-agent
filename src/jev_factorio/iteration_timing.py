@@ -205,6 +205,21 @@ def previous_timing(loop) -> dict | None:
     return deepcopy(value) if value is not None else None
 
 
+def record_requested_sleep(pending: dict, delay: float) -> None:
+    """Accumulate bounded nanoseconds, or retain None when the total is unknown."""
+    total = pending['requested_sleep_ns']
+    if total is None:
+        return
+    try:
+        requested = round(delay * 1e9)
+        if delay < 0 or requested < 0 or total + requested > 2**63 - 1:
+            raise ValueError('unrepresentable requested sleep')
+    except (ValueError, OverflowError, TypeError):
+        pending['requested_sleep_ns'] = None
+    else:
+        pending['requested_sleep_ns'] = total + requested
+
+
 def loop_sleep(loop, delay: float, operation: Callable[[], object]):
     pending = getattr(loop, '_timing_pending', None)
     if pending is None:
@@ -234,10 +249,7 @@ def loop_sleep(loop, delay: float, operation: Callable[[], object]):
         end = read()
         pending['sleep_calls'] += 1
         pending['sleep_failed'] += int(failed)
-        try:
-            pending['requested_sleep_ns'] += round(delay * 1e9)
-        except (ValueError, OverflowError, TypeError):
-            pending['sleep_valid'] = False
+        record_requested_sleep(pending, delay)
         if start is not None and end is not None:
             values = [b - a for a, b in zip(start, end)]
             if any(v < 0 for v in values) or pending['end'] is None or any(a < b for a, b in zip(start, pending['end'])):
@@ -247,7 +259,7 @@ def loop_sleep(loop, delay: float, operation: Callable[[], object]):
 
 
 def validate_timing(value: object) -> dict:
-    """Validate the fixed numeric report shape; never echo arbitrary values."""
+    """Validate the report; requested sleep may be unknown when unrepresentable."""
     fields = {'schema','iteration_index','status','clock','cpu_clock','thread_clock',
               'partition_complete','totals_ns','phases','native_io','scope','inclusive_values_are_not_additive','gap'}
     if not isinstance(value, dict) or set(value) != fields:
@@ -303,7 +315,9 @@ def validate_timing(value: object) -> dict:
     if (not isinstance(gap,dict) or set(gap)!=gap_keys or type(gap['complete']) is not bool
             or gap['scope']!='previous_decorated_step_end_to_current_decorated_step_start'):
         raise ValueError('Invalid timing gap')
-    numeric({k:gap[k] for k in ('sleep_calls','sleep_failed','requested_sleep_ns')}, ('sleep_calls','sleep_failed','requested_sleep_ns'))
+    numeric({k:gap[k] for k in ('sleep_calls','sleep_failed')}, ('sleep_calls','sleep_failed'))
+    if gap['requested_sleep_ns'] is not None:
+        numeric({'requested_sleep_ns': gap['requested_sleep_ns']}, ('requested_sleep_ns',))
     if gap['sleep_failed']>gap['sleep_calls']:raise ValueError('Invalid sleep counters')
     if gap['sleep_calls'] == 0 and gap['requested_sleep_ns'] != 0:
         raise ValueError('Sleep requested without a call')
