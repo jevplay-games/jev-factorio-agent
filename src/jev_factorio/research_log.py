@@ -61,6 +61,7 @@ _OPTIONAL_CONFIGURATION_FIELDS = _TREATMENT_FIELDS | {
     "reevaluate_blocked_once", "exact_checkpoint_sha256", "blocked_source_revision",
     "profile_latency", "persist_recoverable_blocks", "persistent_idle_observations",
     "initialize_persistent_campaign", "two_stage_decisions",
+    "async_decisions", "async_decision_timeout_seconds",
 }
 
 
@@ -140,6 +141,9 @@ class RunConfiguration:
     # None means this setting was inapplicable or absent in a historical run.
     persistent_idle_observations: int | None = None
     two_stage_decisions: bool = False
+    async_decisions: bool = False
+    # None also preserves the unknown deadline of historical manifests.
+    async_decision_timeout_seconds: float | None = None
 
 
 def canonical_bytes(value: object) -> bytes:
@@ -431,6 +435,26 @@ def _configuration(configuration: dict) -> None:
                  else configuration[key])
         if type(value) is not bool:
             raise ValueError("Invalid run configuration flag")
+    async_fields = {"async_decisions", "async_decision_timeout_seconds"}
+    present_async_fields = async_fields & configuration.keys()
+    if present_async_fields and present_async_fields != async_fields:
+        raise ValueError("Async configuration fields must be recorded together")
+    async_decisions = configuration.get("async_decisions", False)
+    deadline = configuration.get("async_decision_timeout_seconds")
+    if type(async_decisions) is not bool:
+        raise ValueError("Invalid async decision flag")
+    if async_decisions:
+        if (type(deadline) not in (int, float) or not 0 < deadline <= 30
+                or not math.isfinite(deadline)):
+            raise ValueError("Invalid async decision deadline")
+        if (configuration["controller"] != "hierarchical"
+                or not configuration["checkpoint_enabled"]
+                or configuration["policy"] not in ("jev", "hybrid")
+                or configuration.get("reconcile_only", False)
+                or configuration.get("two_stage_decisions", False)):
+            raise ValueError("Invalid async decision configuration")
+    elif deadline is not None:
+        raise ValueError("Async decision deadline requires async decisions")
     until_complete = configuration.get("until_complete", False)
     reconcile_only = configuration.get("reconcile_only", False)
     reevaluate_blocked_once = configuration.get("reevaluate_blocked_once", False)
