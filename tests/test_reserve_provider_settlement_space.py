@@ -190,3 +190,86 @@ def test_capacity_refusal_never_enters_http_transport(tmp_path, monkeypatch):
             await client.aclose()
 
     asyncio.run(exercise())
+
+
+def test_dispatch_reserves_json_nodes_for_failure(tmp_path):
+    wal = ProviderDecisionWAL.initialize(tmp_path / 'nodes')
+    wal.reserve(identity('a'), REQUEST)
+    wal.mark_may_have_been_sent(identity('a'), REQUEST)
+    result = {'answers': {'items': [0] * 16_312}, 'usage': {},
+              'requested_model': 'model', 'resolved_model': None}
+    wal.save_response(identity('a'), REQUEST, result)
+    wal.reserve(identity('b'), REQUEST)
+    before = wal.path.read_bytes()
+    with pytest.raises(WALCapacityError):
+        wal.mark_may_have_been_sent(identity('b'), REQUEST)
+    assert wal.path.read_bytes() == before
+
+
+@pytest.mark.parametrize('limit', ['MAX_LEDGER_BYTES', 'MAX_JSON_NODES'])
+def test_legacy_dispatches_can_settle_with_less_than_full_reserve(tmp_path, monkeypatch, limit):
+    path = tmp_path / 'legacy'
+    wal = ProviderDecisionWAL.initialize(path)
+    for actor in ('a', 'b', 'c'):
+        wal.reserve(identity(actor), REQUEST)
+    for actor in ('a', 'b'):
+        wal.mark_may_have_been_sent(identity(actor), REQUEST)
+    pending = path.read_bytes()
+
+    def settle(actor):
+        return ProviderDecisionWAL(path).record_error(
+            identity(actor), REQUEST, 'unknown_outcome', module.MAY_HAVE_BEEN_SENT,
+        )
+
+    for actor in ('a', 'b'):
+        settle(actor)
+    settled = path.read_bytes()
+    if limit == 'MAX_LEDGER_BYTES':
+        boundary = len(settled)
+    else:
+        def nodes(value):
+            children = value.values() if isinstance(value, dict) else (
+                value if isinstance(value, list) else ()
+            )
+            return 1 + sum(nodes(child) for child in children)
+
+        boundary = nodes(module._read_document(path)) - 1  # unsigned ledger
+    path.write_bytes(pending)
+    monkeypatch.setattr(module, limit, boundary)
+    reopened = ProviderDecisionWAL(path)
+    with pytest.raises(WALCapacityError):
+        fail(reopened, 'a')  # Fits on disk but leaves the same deficit.
+    with pytest.raises(WALCapacityError):
+        reopened.mark_may_have_been_sent(identity('c'), REQUEST)
+    with pytest.raises(WALCapacityError):
+        reopened.record_error(identity('c'), REQUEST, 'local_admission', module.NOT_SENT)
+    assert path.read_bytes() == pending
+    for actor in ('a', 'b'):
+        assert settle(actor).state == 'ambiguous'
+    assert path.read_bytes() == settled
+
+
+@pytest.mark.parametrize('count', [16_306, 16_317, 16_350])
+def test_response_cannot_exhaust_ledger_nodes(tmp_path, count, monkeypatch):
+    monkeypatch.setattr(module, 'MAX_RESULT_BYTES', 33_000)
+    wal = ProviderDecisionWAL.initialize(tmp_path / 'responses')
+    for actor in ('a', 'b'):
+        wal.reserve(identity(actor), REQUEST)
+        wal.mark_may_have_been_sent(identity(actor), REQUEST)
+    before = wal.path.read_bytes()
+    # Overflow the projection, unsigned document or individual record.
+    result = {'answers': {'items': [0] * count}, 'usage': {},
+              'requested_model': 'model', 'resolved_model': None}
+    with pytest.raises(WALCapacityError):
+        wal.save_response(identity('a'), REQUEST, result)
+    assert wal.path.read_bytes() == before
+    assert fail(wal, 'b').state == 'failed'
+
+
+def test_dispatch_checks_projected_cooldown_depth(tmp_path, monkeypatch):
+    wal = ProviderDecisionWAL.initialize(tmp_path / 'depth')
+    wal.reserve(identity('a'), REQUEST)
+    monkeypatch.setattr(module, 'MAX_JSON_DEPTH', 5)
+    with pytest.raises(WALCapacityError):
+        wal.mark_may_have_been_sent(identity('a'), REQUEST)
+    assert wal.inspect(identity('a'), REQUEST).state == 'reserved'
