@@ -97,8 +97,12 @@ def _names(value: Any, limit: int = MAX_TECHNOLOGIES) -> list[str]:
 
 
 def _count(value: Any) -> int | float | None:
-    if type(value) in (int, float) and math.isfinite(value) and value >= 0:
-        return value
+    try:
+        if type(value) in (int, float) and math.isfinite(value) and value >= 0:
+            return value
+    except OverflowError:
+        # Integers too large for float conversion are unknown, not progress.
+        pass
     return None
 
 
@@ -367,7 +371,10 @@ def read(path: Path) -> dict:
         state = raw.get("state")
         if catalog["state"] is not None and isinstance(state, dict):
             current = state.get("current")
-            if current is not None and (not isinstance(current, str) or current not in catalog["technologies"]):
+            researched = _names(state.get("researched", []))
+            if (any(name not in catalog["technologies"] for name in researched)
+                    or (current is not None and
+                        (not isinstance(current, str) or current not in catalog["technologies"]))):
                 catalog["state"] = None
         return catalog
 

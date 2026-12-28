@@ -11,6 +11,7 @@ import stat
 MAX_JSON = 16 * 1024 * 1024
 MAX_LOG = 256 * 1024 * 1024
 MAX_RECORDS = 50000
+MAX_JSON_DEPTH = 64
 
 
 def canonical(value: object) -> bytes:
@@ -22,6 +23,29 @@ def sha256(raw: bytes) -> str:
 
 
 def load_json(raw: bytes | str):
+    # Match json.loads' byte encoding detection before scanning structural tokens.
+    # Count containers, ignoring quoted content and escaped quotes. A root
+    # container is at depth zero, so 65 nested empty containers are permitted.
+    text = raw if isinstance(raw, str) else raw.decode(json.detect_encoding(raw), 'surrogatepass')
+    nesting = 0
+    quoted = escaped = False
+    for char in text:
+        if quoted:
+            if escaped:
+                escaped = False
+            elif char == '\\':
+                escaped = True
+            elif char == '"':
+                quoted = False
+        elif char == '"':
+            quoted = True
+        elif char in '[{':
+            nesting += 1
+            if nesting > MAX_JSON_DEPTH + 1:
+                raise ValueError('JSON nesting budget exceeded')
+        elif char in ']}':
+            nesting = max(0, nesting - 1)
+
     def pairs(items):
         result = {}
         for key, value in items:
@@ -33,7 +57,7 @@ def load_json(raw: bytes | str):
         raise ValueError('Non-finite JSON value')
     value = json.loads(raw, object_pairs_hook=pairs, parse_constant=invalid)
     def validate(node, depth=0):
-        if depth > 64:
+        if depth > MAX_JSON_DEPTH:
             raise ValueError('JSON nesting budget exceeded')
         if type(node) is float and not math.isfinite(node):
             raise ValueError('Non-finite JSON value')

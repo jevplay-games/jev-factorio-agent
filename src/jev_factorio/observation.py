@@ -221,22 +221,35 @@ def parse_snapshot(raw: str, profile: ObservationProfile, *, schemas: tuple[int,
     if not isinstance(raw, str) or len(raw.encode("utf-8")) > MAX_PAYLOAD_BYTES:
         raise ValueError("Invalid bounded native observation")
     payloads = []
+    stages: dict[str, int | None] = {}
     for line in raw.splitlines():
         if line.startswith("JEV_SNAPSHOT|"):
             payloads.append(line.removeprefix("JEV_SNAPSHOT|"))
         elif line.startswith("JEV_NATIVE_PROFILE|"):
+            name = line.removeprefix("JEV_NATIVE_PROFILE|").partition("|")[0]
+            if name not in {"campaign_snapshot", "discovery", "serialize"}:
+                continue
+            if name in stages:
+                stages[name] = None
+                continue
+            stages[name] = None
             match = re.fullmatch(r"JEV_NATIVE_PROFILE\|(campaign_snapshot|discovery|serialize)\|\s*([0-9]+(?:\.[0-9]+)?)\s*(ms|us|s)", line)
             if match:
                 name, amount, unit = match.groups()
                 value = float(amount) * {"s": 1e9, "ms": 1e6, "us": 1e3}[unit]
                 if math.isfinite(value) and 0 <= value <= 1e15:
-                    profile.native_ns[name] = round(value)
+                    stages[name] = round(value)
             # Unrecognized localized profiler output is unknown, never zero.
     if len(payloads) != 1:
         raise ValueError("Missing or ambiguous native observation envelope")
     result = profile.decode(payloads[0])
     if not isinstance(result, dict) or type(result.get("schema")) is not int or result["schema"] not in schemas:
         raise ValueError("Unsupported native observation envelope")
+    for name, value in stages.items():
+        if value is None:
+            profile.native_ns.pop(name, None)
+        else:
+            profile.native_ns[name] = value
     return result
 
 

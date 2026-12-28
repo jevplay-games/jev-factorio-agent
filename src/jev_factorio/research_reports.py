@@ -199,11 +199,12 @@ def experiment_summary(evaluations: list[RunEvaluation], *, pair: tuple[str, str
                 continue
             for metric in METRICS:
                 a, b = left[metric], right[metric]
+                # Preserve integer differences before projecting into DOUBLE columns.
                 matched.append({"experiment_id": exp, "pair_id": key[1],
                                 "baseline_run_id": left["run_id"], "treatment_run_id": right["run_id"],
                                 "metric": metric, "baseline": float(a) if a is not None else None,
                                 "treatment": float(b) if b is not None else None,
-                                "delta": float(b) - float(a) if a is not None and b is not None else None})
+                                "delta": float(b - a) if a is not None and b is not None else None})
         comparison = {
             "baseline": baseline, "treatment": treatment, "delta_definition": "treatment - baseline",
             "matched_pairs": len(matched) // len(METRICS), "unmatched": unmatched, "rows": matched,

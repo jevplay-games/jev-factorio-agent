@@ -4047,7 +4047,8 @@ class HierarchicalLoop(AgentLoop):
             self._fail_plan(reason)
             return self._record(snapshot, "reconcile", reason)
         boiler = snapshot.factory.get("entities", {}).get("utility:boiler", {})
-        if step.action == "factory_wait" and boiler and boiler.get("fuel", {}).get("coal", 0) < 5:
+        if (step.action == "factory_wait" and pending.get("dispatch") == "returned"
+                and boiler and boiler.get("fuel", {}).get("coal", 0) < 5):
             self._finish_attempt(snapshot, "wait_replanned")
             details = {"reason": "boiler fuel", "tick": snapshot.tick}
             if getattr(self, "async_decisions", False):
