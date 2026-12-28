@@ -10,7 +10,7 @@ from jev_factorio.planning.ready_work import ReadyWorkPlanner
 from jev_factorio.planning.scheduling import ready_research_work
 from test_capacity_evidence import ROLE, fixture, warm
 from test_economic_production import economic_catalog, economic_state
-from test_factory import recipe
+from test_factory import machine, recipe
 
 
 def invalid_case(data, state, case):
@@ -22,9 +22,8 @@ def invalid_case(data, state, case):
         tech['ingredients'].append({'name': 'unknown-science-pack', 'amount': 1})
     elif case == 'disabled': tech['enabled'] = False
     elif case == 'overflowing_shortage':
-        tech['ingredients'][0]['amount'] = 10 ** 305
         data.recipes['automation-science-pack']['ingredients'].append(
-            {'name': 'wood', 'type': 'item', 'amount': 10.0})
+            {'name': 'wood', 'type': 'item', 'amount': 1e307})
     elif case == 'completed': state.factory['research_progress'] = 1
     elif case == 'researched': state.researched.append('study')
     elif case == 'catalog_researched': tech['researched'] = True
@@ -93,6 +92,45 @@ def test_fractional_progress_multi_pack_and_shared_stock():
     assert result['automation-science-pack'] == 8
     assert result['logistic-science-pack'] == 17
     assert result['iron-plate'] == 37
+
+
+@pytest.mark.parametrize('progress, stock, amount, needed', [
+    (0, 2**60, 2**60 + 129, 129),
+    (0.0, float(2**60), 2**60 + 129, 129),
+    (0.5, 2**60, 2 * (2**60 + 129), 129),
+    (0, 2**60, 2**60 + 131, 131),
+])
+def test_large_lab_stock_preserves_capacity_threshold(progress, stock, amount, needed):
+    data, state = fixture()
+    warm(data, state)
+    pack = 'automation-science-pack'
+    tech = data.technologies['study']
+    tech['count'] = 1
+    tech['ingredients'][0]['amount'] = amount
+    state.factory['research_progress'] = progress
+    state.factory['entities']['utility:lab']['input'] = {pack: stock}
+
+    products = remaining_products(state, data)
+    assert products[pack] == needed
+    # Carried stock, queued batches and the in-flight plate all count once.
+    assert products['iron-plate'] == needed - 20 - 30 - 1
+    assert expansion_ready(state, data, ROLE) == (products['iron-plate'] >= 80)
+
+
+@pytest.mark.parametrize('collectible', [0, 127])
+def test_inexact_pack_demand_cannot_inflate_work_after_shared_stock(collectible):
+    data, state = fixture()
+    warm(data, state)
+    pack = 'automation-science-pack'
+    tech = data.technologies['study']
+    tech['count'] = 1
+    # Either the demand rounds up or adding collectible packs loses their credit.
+    tech['ingredients'][0]['amount'] = 2**60 + collectible + 129
+    state.inventory[pack] = 2**60
+    state.factory['entities']['recipe:' + pack] = machine(
+        'assembling-machine-1', unit_number=25, recipe=pack, output={pack: collectible})
+    assert remaining_products(state, data) == {}
+    assert not expansion_ready(state, data, ROLE)
 
 
 def test_fully_supplied_lab_needs_no_products_or_extra_placement():

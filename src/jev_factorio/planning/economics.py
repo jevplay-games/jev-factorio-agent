@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import replace
+from fractions import Fraction
 
 from ..campaign_progress import SCIENCE
 from .capacity_evidence import capacity_evidence
@@ -16,6 +17,7 @@ RAW_FLUIDS = {'water', 'crude-oil'}
 RECURRING = {'iron-gear-wheel', 'copper-cable', 'electronic-circuit', 'advanced-circuit',
              'processing-unit', 'transport-belt', 'inserter'}
 MAX_RESEARCH_UNITS = 200
+MAX_SAFE_INTEGER = 2**53 - 1
 MAX_PRODUCT_HORIZON = 2000
 MAX_EXTRA_CELLS = 1
 
@@ -108,14 +110,25 @@ def remaining_products(snapshot, catalog):
         inputs = lab.get('input', {})
         if not isinstance(inputs, dict):
             return {}
-        if any(type(value) not in {int, float} or not math.isfinite(value)
-               or value < 0 or value % 1 != 0 for value in inputs.values()):
+        if any(not isinstance(name, str) or not name
+               or type(value) not in {int, float} or not math.isfinite(value)
+               or value < 0 or value % 1 != 0 for name, value in inputs.items()):
             return {}
-        inputs = quantities(inputs)
         units = min(MAX_RESEARCH_UNITS, count * (1 - progress))
-        demand = {row['name']: max(0, math.ceil(units * row['amount']
-                                                 - inputs.get(row['name'], 0)))
-                  for row in ingredients}
+        demand = {}
+        for row in ingredients:
+            name, amount = row['name'], row['amount']
+            # Keep ordinary progress rounding, but avoid losing whole packs
+            # when the bounded bill can exceed float's exact integer range.
+            if min(count, MAX_RESEARCH_UNITS) * amount > MAX_SAFE_INTEGER:
+                required = min(MAX_RESEARCH_UNITS, count * (1 - Fraction(progress))) * amount
+            else:
+                required = units * amount
+            demand[name] = max(0, math.ceil(required) - int(inputs.get(name, 0)))
+            # Shared stock and material expansion use floats. Even an exact
+            # large demand can lose credits when separate stocks are added.
+            if demand[name] > MAX_SAFE_INTEGER:
+                return {}
         bill = catalog.material_demands(demand, SupplyLedger.capture(snapshot, catalog).forecast_stock(),
                                         snapshot.researched or [])
         shortages = quantities(bill.shortages)
