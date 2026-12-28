@@ -85,6 +85,17 @@ def test_equal_noninteger_actor_is_rejected(readback, location, substitute):
         decode(raw)
 
 
+@pytest.mark.parametrize('substitute', [float, bool])
+def test_equal_noninteger_proof_tick_is_rejected(readback, substitute):
+    _, raw = readback
+    attempt = raw['rows'][0]
+    # Keep the attempt and proof numerically equal, including for True.
+    attempt['tick'] = 1
+    attempt['admission']['tick'] = substitute(1)
+    with pytest.raises(ValueError):
+        decode(raw)
+
+
 @pytest.mark.parametrize('field', ['paid', 'current_payment'])
 @pytest.mark.parametrize('substitute', [True, 1.0, 2])
 def test_bad_paid_quantity_is_rejected(readback, field, substitute):

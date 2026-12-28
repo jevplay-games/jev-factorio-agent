@@ -765,7 +765,8 @@ def _admission_journal(value, expected_epoch, expected_profile=None):
         proof_epoch = {'session_id': attempt['session_id'],
                        'actor_unit': attempt['actor_unit'], 'tick': tick}
         require(isinstance(attempt['admission'], dict)
-                and type(attempt['admission'].get('actor_unit')) is int,
+                and type(attempt['admission'].get('actor_unit')) is int
+                and type(attempt['admission'].get('tick')) is int,
                 'coal_native_admission_attempt_proof')
         proof = _native_admission(attempt['admission'], proof_epoch,
                                   NATIVE_ADMISSION_SOURCE_SHA256)
