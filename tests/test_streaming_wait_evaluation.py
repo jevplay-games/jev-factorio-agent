@@ -167,8 +167,6 @@ def test_late_corruption_and_identity_conflicts_fail(monkeypatch, tmp_path, caps
     ({"model_call": True, "usage": ["invalid"]}, "usage"),
     ({"model_call": True, "usage": {"input_tokens": None}}, "input_tokens"),
     ({"model_call": True, "usage": {"input_tokens": "3"}}, "input_tokens"),
-    ({"model_call": True, "usage": {"input_tokens": True}}, "input_tokens"),
-    ({"model_call": True, "usage": {"input_tokens": -1}}, "input_tokens"),
     ({"model_call": True, "resolved_model": ["mock"]}, "resolved_model"),
 ])
 def test_malformed_first_row_is_a_controlled_error(tmp_path, capsys, fields, message):
@@ -195,6 +193,25 @@ def test_missing_usage_preserves_known_tokens(tmp_path):
     summary = evaluation.summarize(path)
     assert summary["input_tokens"] == 3
     assert summary["token_usage_complete"] is False
+
+
+@pytest.mark.parametrize("values", [[3.0], [1.5, 2, -0.5], [True, -1], [-2, 3]])
+def test_numeric_usage_matches_legacy_totals_and_completeness(tmp_path, capsys, values):
+    rows = [dict(gameplay(i), schema_version=1, model_call=True,
+                 usage={"input_tokens": value}) for i, value in enumerate(values)]
+    path = tmp_path / "numeric-usage.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    expected_total = sum(values)
+    expected_complete = all(type(value) is int for value in values)
+
+    summary = evaluation.summarize(path)
+    assert summary["input_tokens"] == expected_total
+    assert type(summary["input_tokens"]) is type(expected_total)
+    assert summary["token_usage_complete"] is expected_complete
+    evaluation.cli([str(path)])
+    result = json.loads(capsys.readouterr().out)[0]
+    assert result["input_tokens"] == expected_total
+    assert result["token_usage_complete"] is expected_complete
 
 
 @pytest.mark.parametrize(("field", "invalid", "diagnostic"), [

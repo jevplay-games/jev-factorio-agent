@@ -190,10 +190,11 @@ def _summarize_legacy(path: Path) -> dict:
                 if not isinstance(usage, dict):
                     raise ValueError("Invalid model usage")
                 tokens = usage.get("input_tokens", 0)
-                if type(tokens) is not int or tokens < 0:
-                    raise ValueError("Invalid model usage input_tokens")
-                input_tokens += tokens
-                token_usage_complete &= "input_tokens" in usage
+                try:
+                    input_tokens += tokens
+                except (TypeError, OverflowError) as exc:
+                    raise ValueError("Invalid model usage input_tokens") from exc
+                token_usage_complete &= type(usage.get("input_tokens")) is int
                 model = record.get("resolved_model")
                 if model is not None and not isinstance(model, str):
                     raise ValueError("Invalid resolved_model")
