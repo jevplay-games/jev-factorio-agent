@@ -58,6 +58,7 @@ def test_monitor_research_catalog_version_change_invalid_and_return(tmp_path):
         assert (other_view["status"], other_view["source"], other_view["version_identity"]) == (
             "ok", "telemetry", "matched")
         assert other_view["path_done"] == 3
+        assert monitor.research_seen["automation-science-pack"] is None
 
         invalid = copy.deepcopy(other)
         invalid["science_packs"] = ["not-a-pack-table"]
@@ -72,6 +73,7 @@ def test_monitor_research_catalog_version_change_invalid_and_return(tmp_path):
 
         observe(30, "2.0.77", ["electronics", "finite-formula"])
         restored = poll()
+        assert "automation-science-pack" not in monitor.research_seen
         assert (restored["status"], restored["source"], restored["version_identity"]) == (
             "ok", "telemetry", "matched")
         assert restored["path_total"] == 8 and restored["path_done"] == 2
