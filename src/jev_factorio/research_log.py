@@ -36,6 +36,7 @@ RESEARCH_ROOT_FD_ENV = "JEV_RESEARCH_ROOT_FD"
 _HASH = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _EVENT_TYPE = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
 _UTC = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z\Z")
+_SURROGATE_PAIR = re.compile(r"[\ud800-\udbff][\udc00-\udfff]")
 _SENSITIVE = re.compile(
     r"password|secret|api[_-]?key|authorization|cookie|credential|private[_-]?key"
     r"|access[_-]?token|refresh[_-]?token|(?:^|[_-])token(?:$|[_-])", re.I
@@ -157,8 +158,17 @@ def digest(value: object) -> str:
     return "sha256:" + hashlib.sha256(canonical_bytes(value)).hexdigest()
 
 
+def _validate_json_string(value: str) -> None:
+    # JSON decoding combines adjacent escaped surrogates into one scalar.
+    if _SURROGATE_PAIR.search(value):
+        raise ValueError("Evidence contains an ambiguous Unicode surrogate pair")
+
+
 def _json_value(value: object) -> None:
-    if value is None or type(value) in (str, bool, int):
+    if type(value) is str:
+        _validate_json_string(value)
+        return
+    if value is None or type(value) in (bool, int):
         return
     if type(value) is float and math.isfinite(value):
         return
@@ -167,7 +177,8 @@ def _json_value(value: object) -> None:
             _json_value(item)
         return
     if type(value) is dict and all(type(key) is str for key in value):
-        for item in value.values():
+        for key, item in value.items():
+            _validate_json_string(key)
             _json_value(item)
         return
     raise ValueError("Evidence must contain only finite JSON values and string keys")
