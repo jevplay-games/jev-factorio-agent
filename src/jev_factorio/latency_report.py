@@ -57,6 +57,24 @@ def label_counter(value) -> int:
     return value
 
 
+def _validate_label_leaf(profile, partition, inclusive, exclusive, duration):
+    if not duration or profile[partition]['decode']:
+        return
+    # The deepest positive-duration frame has no positive-duration children.
+    # Only the other calls of its label can contribute child time.
+    for group in ('calls', 'subcalls'):
+        if group not in profile:
+            return
+        for entry in profile[group].values():
+            if inclusive not in entry or exclusive not in entry:
+                return
+            limit = entry.get('max_ns', duration) if inclusive == 'total_ns' else duration
+            child_time = entry[inclusive] - entry[exclusive]
+            if entry[exclusive] and child_time <= (entry['count'] - 1) * limit:
+                return
+    raise ValueError('No possible positive-duration leaf call')
+
+
 def _validate_clock_window(value: object, *, scope: str) -> dict:
     fields = {'schema', 'complete', 'clocks', 'wall_ns', 'process_cpu_ns',
               'thread_cpu_ns', 'scope', 'cpu_scope'}
@@ -366,6 +384,11 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                                 # inclusive time leaves the upper bound unavailable.
                                 if remaining < 0 or (None not in missing and remaining > sum(missing)):
                                     raise ValueError('Label totals do not reconcile with partition')
+                    if attributed:
+                        _validate_label_leaf(profile, 'wall_partition_ns', 'total_ns',
+                                             'exclusive_ns', attributed['total_ns'])
+                        _validate_label_leaf(profile, 'process_cpu_partition_ns', 'process_cpu_ns',
+                                             'exclusive_process_cpu_ns', attributed['process_cpu_ns'])
                 prior = row.get('previous_iteration_timing')
                 if prior is None:
                     missing_prior += 1

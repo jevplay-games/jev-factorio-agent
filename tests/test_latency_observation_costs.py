@@ -188,3 +188,45 @@ def test_legacy_partition_fields_do_not_trigger_reconciliation(tmp_path, profile
     result = capture(tmp_path, [profile])
     assert result['legacy_profiles_without_cpu_partition'] == 1
     assert result['distributions']['observation_calls:other:exclusive_aggregate']['total_ns'] == 13
+
+
+@pytest.mark.parametrize('clock', ['cpu', 'wall'])
+@pytest.mark.parametrize('count', [1, 2])
+def test_positive_time_requires_a_possible_leaf(tmp_path, clock, count):
+    ticks = [0, 0, 5, 10, 10, 10] if count == 1 else [0, 0, 0, 5, 10, 10, 10, 10]
+    p = ObservationProfile(iter(ticks).__next__, iter(ticks).__next__)
+
+    def nested_pair():
+        p.subcall('entities', lambda: p.rpc('other', lambda: None))
+
+    if count == 1:
+        nested_pair()
+    else:
+        p.rpc('other', nested_pair)
+    profile = p.summary()
+    rpc = profile['calls']['other']
+    field = 'process_cpu_ns' if clock == 'cpu' else 'total_ns'
+    assert capture(tmp_path, [profile])['reconciled_partitions'] == 1
+
+    # Every RPC now claims the entire observation, leaving no possible leaf.
+    rpc[field] = 10 * count
+    if clock == 'wall':
+        rpc['max_ns'] = 10
+    with pytest.raises(ValueError, match='Invalid latency record'):
+        capture(tmp_path, [profile])
+
+
+def test_zero_time_label_cannot_supply_missing_cpu_leaf(tmp_path, profile):
+    profile['calls']['other']['process_cpu_ns'] = 20
+    profile['calls']['inventory'] = {
+        'count': 1, 'total_ns': 0, 'exclusive_ns': 0,
+        'process_cpu_ns': 0, 'exclusive_process_cpu_ns': 0,
+    }
+    with pytest.raises(ValueError, match='Invalid latency record'):
+        capture(tmp_path, [profile])
+
+
+def test_decode_can_be_the_only_positive_leaf(tmp_path):
+    p = ObservationProfile(iter(range(6)).__next__, iter(range(6)).__next__)
+    p.rpc('other', lambda: p.decode('{}'))
+    assert capture(tmp_path, [p.summary()])['reconciled_partitions'] == 1
