@@ -163,6 +163,16 @@ class _DigestingReader:
         return raw
 
 
+def _valid_runtime(snapshot: object, session_id: str) -> bool:
+    factory = snapshot.get("factory") if isinstance(snapshot, dict) else None
+    runtime = factory.get("acceptance_runtime") if isinstance(factory, dict) else None
+    return (type(runtime) is dict
+            and type(runtime.get("speed")) in {int, float}
+            and runtime["speed"] == 1
+            and runtime.get("tick_paused") is False
+            and runtime.get("session_id") == session_id)
+
+
 def _snapshots(row: dict, previous_tick: int | None) -> dict:
     """Validate available observations in producer order and return the last."""
     snapshots = []
@@ -231,10 +241,9 @@ def analyze(path: Path) -> dict:
             for key in ("produced", "consumed"):
                 if current[key] is None:
                     unknown.add(key)
-            runtime = factory.get("acceptance_runtime", {})
-            if (runtime.get("speed") != 1 or runtime.get("tick_paused") is not False
-                    or runtime.get("session_id") != row["session_id"]):
-                unknown.add("normal_speed_native_runtime")
+            for key in ("state", "after_state"):
+                if key in row and not _valid_runtime(row[key], row["session_id"]):
+                    unknown.add("normal_speed_native_runtime")
             _timing_samples(row, samples, phase_names)
             if _model_identity(row, models):
                 unknown.add("model_identity_invalid")

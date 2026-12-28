@@ -99,3 +99,172 @@ def test_bad_captures_fail_closed(tmp_path,damage):
     path=write(tmp_path/'log',[first,second])
     if damage=='truncated': path.write_text(path.read_text().rstrip())
     with pytest.raises(ValueError): analyze(path,max_records=1 if damage=='budget' else 100)
+
+
+def test_label_aggregates_nested_repeated_failed_and_legacy(tmp_path):
+    row = record()
+    p = row['observation_profiles'][0]
+    # Two helper calls aggregated into one observation, one containing two RPCs.
+    p.update(total_ns=100, process_cpu_ns=70, unattributed_wall_ns=50,
+             wall_partition_ns={'rpc': 20, 'helpers': 30, 'decode': 0, 'unattributed': 50},
+             process_cpu_partition_ns={'rpc': 10, 'helpers': 20, 'decode': 0, 'unattributed': 40})
+    p['calls'] = {'other': {'count': 2, 'failed': 1, 'total_ns': 20, 'max_ns': 15,
+                            'exclusive_ns': 20, 'process_cpu_ns': 10, 'exclusive_process_cpu_ns': 10}}
+    p['subcalls'] = {'entities': {'count': 2, 'failed': 1, 'total_ns': 50, 'max_ns': 40,
+                                  'exclusive_ns': 30, 'process_cpu_ns': 30, 'exclusive_process_cpu_ns': 20}}
+    legacy = {'schema': 1, 'total_ns': 10, 'calls': {'other': {'count': 1, 'total_ns': 0}}}
+    partial = deepcopy(p)
+    del partial['calls']['other']['exclusive_ns']
+    del partial['subcalls']['entities']['process_cpu_ns']
+    row['observation_profiles'] = [p, legacy, partial]
+    result = analyze(write(tmp_path/'log', [row]))
+    d, c = result['distributions'], result['counts']
+    assert d['observation_subcalls:entities:exclusive_aggregate']['total_ns'] == 60
+    assert d['observation_subcalls:entities:process_cpu_aggregate']['count'] == 1
+    assert d['observation_calls:other:inclusive_aggregate']['count'] == 3
+    assert d['observation_calls:other:exclusive_aggregate']['count'] == 1
+    assert c['observation_calls:other:count'] == 5
+    assert c['observation_calls:other:failed'] == 2
+    assert c['observation_calls:other:exclusive_aggregate:unavailable'] == 2
+    assert c['observation_subcalls:process_cpu_aggregate:incomplete_profiles'] == 1
+    assert 'overlap' in result['scopes']['observation_labels']
+    assert 'helper_retry_and_backoff' in result['unavailable']
+    assert 'opaque_helper_transport_decomposition' in result['unavailable']
+    assert 'private-' not in json.dumps(result) and 'sensitive' not in json.dumps(result)
+
+
+@pytest.mark.parametrize('group,label', [('calls', 'other'), ('subcalls', 'entities')])
+@pytest.mark.parametrize('missing', ['table', 'label'])
+@pytest.mark.parametrize('reverse', [False, True])
+def test_absent_label_and_table_count_as_unavailable(tmp_path, group, label, missing, reverse):
+    row = record()
+    present = {'schema': 1, 'total_ns': 10, group: {label: {
+        'count': 1, 'total_ns': 0, 'exclusive_ns': 0,
+        'process_cpu_ns': 0, 'exclusive_process_cpu_ns': 0}}}
+    absent = {'schema': 1, 'total_ns': 10}
+    if missing == 'label':
+        absent[group] = {}
+    row['observation_profiles'] = [present, absent][:: -1 if reverse else 1]
+    result = analyze(write(tmp_path/'log', [row]))
+    for metric in ('inclusive_aggregate', 'exclusive_aggregate',
+                   'process_cpu_aggregate', 'exclusive_process_cpu_aggregate'):
+        key = f'observation_{group}:{label}:{metric}'
+        assert result['distributions'][key] == distribution([0])
+        assert result['counts'][key + ':unavailable'] == 1
+
+
+@pytest.mark.parametrize('field,value', [
+    ('exclusive_ns', -1), ('exclusive_ns', True), ('exclusive_ns', 10**15+1),
+    ('exclusive_ns', 21), ('process_cpu_ns', '1'), ('exclusive_process_cpu_ns', 11),
+    ('count', 10**15+1), ('total_ns', 10**15+1), ('failed', 3),
+])
+def test_bad_label_counters_rejected(tmp_path, field, value):
+    row = record()
+    entry = row['observation_profiles'][0]['calls']['other']
+    entry.update(count=2, failed=0, total_ns=20, exclusive_ns=20,
+                 process_cpu_ns=10, exclusive_process_cpu_ns=10)
+    entry[field] = value
+    with pytest.raises(ValueError, match='Invalid latency record'):
+        analyze(write(tmp_path/'log', [row]))
+
+
+@pytest.mark.parametrize('group,field', [('calls','exclusive_ns'),
+                                         ('subcalls','exclusive_ns'),
+                                         ('calls','exclusive_process_cpu_ns'),
+                                         ('subcalls','exclusive_process_cpu_ns')])
+def test_complete_label_sets_must_match_partitions(tmp_path, group, field):
+    row = record()
+    entry = next(iter(row['observation_profiles'][0][group].values()))
+    entry[field] = max(0, entry[field] - 1)
+    # Guarantee a mismatch even when the clock sampled zero.
+    part = 'wall_partition_ns' if field == 'exclusive_ns' else 'process_cpu_partition_ns'
+    category = 'rpc' if group == 'calls' else 'helpers'
+    if entry[field] == row['observation_profiles'][0][part][category]:
+        entry[field] += 1
+    with pytest.raises(ValueError, match='Invalid latency record'):
+        analyze(write(tmp_path/'log', [row]))
+
+
+@pytest.mark.parametrize('group,field', [('calls', 'exclusive_ns'),
+                                         ('subcalls', 'exclusive_ns'),
+                                         ('calls', 'exclusive_process_cpu_ns'),
+                                         ('subcalls', 'exclusive_process_cpu_ns')])
+@pytest.mark.parametrize('subtotal', [14, 15, 19, 20, 21])
+def test_partial_label_subtotals_must_allow_partition_reconciliation(tmp_path, group, field, subtotal):
+    row = record()
+    profile = row['observation_profiles'][0]
+    category = 'rpc' if group == 'calls' else 'helpers'
+    parts = {'rpc': 0, 'helpers': 0, 'decode': 0, 'unattributed': 80}
+    parts[category] = 20
+    profile.update(total_ns=100, process_cpu_ns=100, unattributed_wall_ns=80,
+                   wall_partition_ns=parts.copy(), process_cpu_partition_ns=parts.copy(),
+                   calls={}, subcalls={})
+    profile[group] = {
+        'other': {'count': 2, 'total_ns': 25, 'process_cpu_ns': 25, field: subtotal},
+        'inventory': {'count': 1, 'total_ns': 5, 'process_cpu_ns': 5},
+    }
+    path = write(tmp_path/'log', [row])
+    if subtotal > 20 or subtotal + 5 < 20:
+        with pytest.raises(ValueError, match='Invalid latency record'):
+            analyze(path)
+    else:
+        result = analyze(path)
+        metric = 'exclusive_aggregate' if field == 'exclusive_ns' else 'exclusive_process_cpu_aggregate'
+        assert result['distributions'][f'observation_{group}:other:{metric}']['total_ns'] == subtotal
+        assert result['counts'][f'observation_{group}:{metric}:incomplete_profiles'] == 1
+
+
+def test_profiled_nested_calls_and_failures_reach_report(tmp_path):
+    wall = iter(range(0, 1000, 10))
+    cpu = iter(range(0, 1000, 3))
+    profile = ObservationProfile(lambda: next(wall), lambda: next(cpu))
+
+    def failed():
+        raise RuntimeError('private-command')
+
+    def helper():
+        profile.rpc('other', lambda: 'private-response')
+        try:
+            profile.rpc('other', failed)
+        except RuntimeError:
+            pass
+    profile.subcall('entities', helper)
+    profile.subcall('entities', lambda: None)
+    row = record()
+    row['observation_profiles'] = [profile.summary()]
+    result = analyze(write(tmp_path/'log', [row]))
+    assert result['counts']['observation_calls:other:count'] == 2
+    assert result['counts']['observation_calls:other:failed'] == 1
+    assert result['counts']['observation_subcalls:entities:count'] == 2
+    assert result['distributions']['observation_calls:other:exclusive_aggregate']['count'] == 1
+    assert 'private-' not in json.dumps(result)
+
+
+@pytest.mark.parametrize('group,method', [('calls', 'rpc'), ('subcalls', 'subcall')])
+@pytest.mark.parametrize('clock', ['wall', 'cpu'])
+def test_incomplete_label_timings_excluded_but_zero_and_legacy_kept(tmp_path, group, method, clock):
+    ordered = [0, 10, 14, 15]
+    regressed = [0, 10, 5, 15]
+    zero = [0, 10, 10, 15]
+
+    def measured(wall, cpu):
+        profile = ObservationProfile(iter(wall).__next__, iter(cpu).__next__)
+        getattr(profile, method)('other', lambda: None)
+        return profile.summary()
+
+    bad = measured(regressed, ordered) if clock == 'wall' else measured(ordered, regressed)
+    assert bad['partition_complete'] is False
+    legacy = measured(ordered, ordered)
+    del legacy['attribution_schema']
+    del legacy['partition_complete']
+    row = {'observation_profiles': [bad, measured(zero, zero), legacy]}
+    result = analyze(write(tmp_path/'log', [row]))
+    counts = result['counts']
+    assert counts[f'observation_{group}:other:count'] == 3
+    for metric in ('inclusive_aggregate', 'exclusive_aggregate',
+                   'process_cpu_aggregate', 'exclusive_process_cpu_aggregate'):
+        label = f'observation_{group}:other:{metric}'
+        assert result['distributions'][label] == distribution([0, 4])
+        assert counts[label + ':unavailable'] == 1
+        assert counts[f'observation_{group}:{metric}:complete_profiles'] == 2
+        assert counts[f'observation_{group}:{metric}:incomplete_profiles'] == 1

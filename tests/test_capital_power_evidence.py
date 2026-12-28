@@ -40,9 +40,16 @@ def evidence(state, catalog, plan):
     return scheduling_context(state, catalog, [plan], 'rocket_launch')['candidate_evidence'][plan.id]
 
 
+def bound_recorded_steps(state, recorded):
+    step, = recorded.steps
+    assert 'site' not in step.parameters
+    site = state.factory['fair_resource_targets']['wood']
+    return (replace(step, parameters={**step.parameters, 'site': site}),)
+
+
 def test_native_rejection_keeps_exact_paid_step_and_requires_missing_wood_capacity():
     state, catalog, plan, recorded, _ = case()
-    assert plan.id == recorded.id and plan.steps == recorded.steps
+    assert plan.id == recorded.id and plan.steps == bound_recorded_steps(state, recorded)
     assert recorded.materials['utility_power_prerequisite']['planner_path'] == []
     assert plan.materials['utility_power_prerequisite']['planner_path'] == ['item:copper-cable']
     assert evidence(state, catalog, plan)['utility_power_prerequisite_start_evidence'] is None
@@ -57,7 +64,7 @@ def test_bound_capital_power_child_qualifies_only_with_complete_current_facts():
     assert proof['next_action_kind'] == 'utility_chain_raw_gather_start'
     assert proof['does_not_establish_electricity_or_research_completion'] is True
     assert _qualified_utility_power_dependency(plan, row, state.tick)
-    assert state.inventory == inventory and plan.steps == recorded.steps
+    assert state.inventory == inventory and plan.steps == bound_recorded_steps(state, recorded)
     class Recorded:
         answer_quantum = .01
         def evaluate(self, state, questions):
@@ -99,6 +106,15 @@ def test_paid_producer_after_capital_expiry_can_bootstrap_its_own_power(wood):
     assert plan.materials['utility_power_prerequisite']['planner_path'] == ['item:copper-cable']
     assert not getattr(planner, '_economic_acquiring', False)
     assert _qualified_utility_power_dependency(plan, evidence(state, catalog, plan), state.tick)
+
+
+def test_power_gather_requires_the_current_tree():
+    state, catalog, plan, _, _ = case(simulated_capacity=True)
+    row = evidence(state, catalog, plan)
+    assert _qualified_utility_power_dependency(plan, row, state.tick, state.for_jev())
+    state.factory['fair_resource_targets']['wood']['name'] = 'replacement-tree'
+    assert evidence(state, catalog, plan)['utility_power_prerequisite_start_evidence'] is None
+    assert not _qualified_utility_power_dependency(plan, row, state.tick, state.for_jev())
 
 
 def test_power_bootstrap_still_rejects_a_real_infrastructure_cycle():

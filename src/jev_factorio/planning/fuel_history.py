@@ -115,9 +115,15 @@ class FuelHistory:
                 span = samples[-1][0] - samples[0][0]
                 drops = sum(left[1] > right[1] for left, right in zip(samples, list(samples)[1:]))
                 if span >= MIN_SPAN_TICKS and drops >= 2 and fuel > 0:
-                    rates[unit] = {'rate_per_tick': (samples[0][1] - samples[-1][1]) / span,
-                                   'span_ticks': span, 'samples': len(samples),
-                                   'consumer': value}
+                    depletion = samples[0][1] - samples[-1][1]
+                    # Bound the integer before division to avoid float overflow.
+                    if depletion > span:
+                        samples.clear()
+                        samples.append((snapshot.tick, fuel))
+                    else:
+                        rates[unit] = {'rate_per_tick': depletion / span,
+                                       'span_ticks': span, 'samples': len(samples),
+                                       'consumer': value}
         snapshot._fuel_service_history = {'schema': 1, 'context': identity,
                                           'observed_tick': snapshot.tick,
                                           'basis': BASIS, 'rates': rates}

@@ -15,19 +15,18 @@ import math
 import hashlib
 from pathlib import Path
 import re
-import tempfile
 from types import SimpleNamespace
 
 from . import (input_routes, mining_outposts, solid_routes, coal_supply, treatment,
                downstream_recipe_witness, output_buffers)
-from .acceptance_io import MAX_JSON, MAX_LOG, canonical, load_json, records, sha256, stable_read, write_new
+from .acceptance_io import MAX_JSON, MAX_LOG, canonical, load_json, records, sha256, stable_read, write_new_report
 from .acceptance_boundaries import (final_successor_issues, project_history_issues,
                                     successor_history_issues)
 from .backends.solid_routes import validate_intents
 from .campaign_progress import SCIENCE
 from .iteration_timing import NAMES, validate_timing
 from .latency_report import distribution
-from .memory import load_checkpoint, load_checkpoint_data
+from .memory import load_checkpoint_data
 from .solid_funding_evidence import funding_history_issues
 from .planning import capital
 from .telemetry import validate_phase
@@ -224,10 +223,7 @@ def _checkpoint(raw):
     value = load_json(raw)
     if not isinstance(value, dict):
         raise ValueError('Invalid checkpoint')
-    with tempfile.TemporaryDirectory(prefix='jev-evidence-check-') as directory:
-        path = Path(directory) / 'checkpoint.json'
-        write_new(path, canonical(value))
-        load_checkpoint(path, value.get('session_id'), 'rocket_launch')
+    load_checkpoint_data(value, value.get('session_id'), 'rocket_launch')
     return value
 
 
@@ -1577,7 +1573,7 @@ def main(argv: list[str] | None = None) -> None:
             result = compare_files(baseline, {name: getattr(args, name) for name in names})
         else:
             result = analyze(args.gameplay, args.trial, args.initial_checkpoint, args.final_checkpoint)
-        write_new(args.output, canonical(result))
+        write_new_report(args.output, result)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
         parser.exit(2, 'Integration evidence invalid; no native acceptance or deployment authorization.\n')
     passed = result.get('paired_measurement_checks_passed', result.get('measurement_checks_passed', False))

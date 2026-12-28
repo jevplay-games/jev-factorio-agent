@@ -1,10 +1,12 @@
 """Publication interruptions leave either an unverifiable or a verified bundle."""
 import json
+import os
+from pathlib import Path
 
 import pytest
 
 from jev_factorio import acceptance_capture, complete_capture
-from test_complete_capture import test_complete_capture_v2_admission_roundtrip as build_complete_source
+from test_complete_capture import seed_complete_trial
 from test_native_acceptance import source_files
 
 
@@ -20,7 +22,7 @@ def exporter(request, tmp_path):
     else:
         source = tmp_path / 'inputs'
         source.mkdir()
-        build_complete_source(source)
+        seed_complete_trial(source)
         args = {
             'gameplay': source / 'gameplay.jsonl',
             'trial_path': source / 'trial.json',
@@ -35,6 +37,23 @@ def exporter(request, tmp_path):
 
 def snapshot(directory):
     return {path.name: path.read_bytes() for path in directory.iterdir()}
+
+
+def test_all_files_are_prepared_in_capture_directory(exporter, monkeypatch):
+    module, args = exporter
+    output = args['output']
+    original_open = os.open
+    directories = []
+
+    def record_open(path, flags, *args, **kwargs):
+        if flags & os.O_TMPFILE == os.O_TMPFILE:
+            directories.append(Path(path))
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, 'open', record_open)
+    module.capture(**args)
+    assert directories == [output.resolve()] * (len(module.FILES) + 1)
+    module.verify(output)
 
 
 @pytest.mark.parametrize('boundary', ['payload', 'manifest', 'before_marker', 'after_marker'])

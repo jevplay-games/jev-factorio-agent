@@ -170,7 +170,7 @@ def _validate_performance_record(row: dict) -> tuple[dict, list[tuple[str, int]]
         _validate_call_table(cpu_calls, cpu=True)
         for name, value in cpu_calls.items():
             if name not in calls or value['count'] > calls[name]['count']:
-                raise ValueError('CPU samples exceed corresponding wall samples')
+                raise ValueError('CPU samples do not match wall calls')
     if 'cpu_clock' in metrics and metrics['cpu_clock'] != CPU_CLOCK:
         raise ValueError('Unsupported CPU clock')
 
