@@ -4112,46 +4112,9 @@ class HierarchicalLoop(AgentLoop):
         return self._record(snapshot, "observe", "Waiting for the in-flight postcondition")
 
     def _gather_remainder_plan(self, plan: Plan, snapshot: GameSnapshot) -> Plan:
-        if len(plan.steps) != 1 or plan.steps[0].action != "factory_gather":
-            return plan
-        step = plan.steps[0]
-        requested = (step.parameters or {}).get("quantity")
-        observed = snapshot.inventory.get(step.item)
-        if (type(requested) is not int or requested <= 0
-                or type(observed) is not int or observed < 0
-                or requested != step.threshold - observed):
-            return plan
-        for receipt in reversed(self.memory.history):
-            if receipt.get("kind") != "gather_partial_progress":
-                continue
-            try:
-                original = Plan.from_dict(receipt["plan"])
-                previous = original.steps[0]
-                quantity = (previous.parameters or {}).get("quantity")
-                valid = (
-                    receipt.get("session_id") == snapshot.session_id == self.memory.session_id
-                    and len(original.steps) == 1 and type(receipt.get("step_index")) is int
-                    and receipt["step_index"] == 0
-                    and type(receipt.get("tick")) is int
-                    and type(receipt.get("started_tick")) is int
-                    and 0 <= receipt["started_tick"] <= receipt["tick"] <= snapshot.tick
-                    and isinstance(receipt.get("attempt_id"), str) and bool(receipt["attempt_id"])
-                    and type(receipt.get("observed_inventory")) is int
-                    and receipt["observed_inventory"] == observed
-                    and original.goal == plan.goal
-                    and previous.action == step.action and previous.effect == step.effect == "inventory"
-                    and previous.item == step.item
-                    and previous.threshold == step.threshold
-                    and type(quantity) is int and requested < quantity
-                    and 0 <= previous.threshold - quantity < observed < previous.threshold
-                    and (previous.parameters or {}).get("resource") == step.item
-                    and original.id in {plan.id, f"{plan.id}:remainder-quantity:{quantity}"}
-                )
-            except (KeyError, TypeError, ValueError, AttributeError, IndexError):
-                continue
-            if valid:
-                return replace(plan, id=f"{plan.id}:remainder-quantity:{requested}")
-        return plan
+        from .planning.gather_remainder import gather_remainder_plan
+
+        return gather_remainder_plan(plan, snapshot, self.memory.history, self.memory.session_id)
 
     def _plan_failure_count(self, plan: Plan) -> int:
         from .planning.connection_identity import connection_failures

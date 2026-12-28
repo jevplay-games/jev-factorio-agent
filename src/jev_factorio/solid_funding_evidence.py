@@ -263,6 +263,30 @@ def _has_route_commitments(source):
             or connector is not None and (not isinstance(connector, dict) or connector.get('routes') != {}))
 
 
+def _bounded_demands_match(demands, local):
+    """Check horizon_demands bounds without the research or machine catalog."""
+    item, amount = local['item'], local['inventory_target']
+    if not isinstance(demands, dict) or item not in demands:
+        return False
+    if local['ultimate_goal'] != 'rocket_launch':
+        return _same(demands, {item: amount})
+    # Only the local coal objective can be raised by burner demand.
+    local_limit = max(amount, 50) if item == 'coal' else amount
+    research_items = 0
+    for name, count in demands.items():
+        if not isinstance(name, str) or not name or type(count) is not int or count <= 0:
+            return False
+        if name == item:
+            if count < amount:
+                return False
+            if count <= local_limit:
+                continue
+        if count > 40:
+            return False
+        research_items += 1
+    return research_items <= 8
+
+
 def _bill_deferral_matches(record, selected):
     """Check the visible prerequisites without reconstructing the missing gather or catalog."""
     if (record.get('factory_scheduling', 'ready-work') != 'ready-work'
@@ -318,7 +342,9 @@ def _bill_deferral_matches(record, selected):
     # Its native output and bounded demand must agree with the plan.
     evidence = record['planning_diagnostics'].get('candidate_evidence')
     row = evidence.get(selected.id) if isinstance(evidence, dict) else None
-    if (not isinstance(row, dict) or not _same(row.get('local_target'), local)
+    if (not isinstance(row, dict) or set(evidence) != {selected.id}
+            or not _same(row.get('compiler_order'), 0)
+            or not _same(row.get('local_target'), local)
             or row.get('work_scope') != 'lookahead' or row.get('unknowns') != []
             or type(row.get('urgency')) is not int or row['urgency'] != 0
             or row.get('research_deadline_tick') is not None):
@@ -327,9 +353,7 @@ def _bill_deferral_matches(record, selected):
     start = row.get('craft_start_evidence')
     demands = shared.get('bounded_workload_demands') if isinstance(shared, dict) else None
     return (isinstance(shared, dict) and isinstance(start, dict)
-            and isinstance(demands, dict)
-            and type(demands.get(local['item'])) is int
-            and demands[local['item']] >= local['inventory_target']
+            and _bounded_demands_match(demands, local)
             and shared.get('basis') == 'current_catalog_shared_material_bill_and_native_recipe'
             and shared.get('forecast_is_not_paid_stock_or_completed_output') is True
             and shared.get('background_overlap_requires_native_admission') is True
@@ -350,33 +374,54 @@ def _bill_deferral_matches(record, selected):
             and _same(start.get('expected_products_after_native_verification'), {step.item: produced}))
 
 
-def _deferred_gather_matches(record, plan_id, selected):
+def _deferred_gather_matches(record, plan_id, selected, selection_memory):
     """Check identity facts retained for the otherwise uncaptured gather."""
     from .planning.factory import FactoryPlanner
+    from .planning.gather_remainder import gather_remainder_plan
+    from .skills import Plan
 
-    match = re.fullmatch(
-        r'factory:factory_gather:(wood|coal|iron-ore|copper-ore|stone):target:([1-9][0-9]*):site:(.+?)(?::remainder-quantity:([1-9][0-9]*))?',
+    # Recover only the inputs. Compare the entire ID, including the site and
+    # any remainder suffix, with the one the planner and controller produce.
+    match = re.match(
+        r'factory:factory_gather:(wood|coal|iron-ore|copper-ore|stone):target:([1-9][0-9]*):site:',
         plan_id)
     if not match:
         return False
-    resource, target_text, site, remainder = match.groups()
+    resource, target_text = match.groups()
     snapshot = GameSnapshot(**record['state'])
     carried = snapshot.inventory.get(resource, 0)
     target = int(target_text)
-    if (resource not in snapshot.nearby_resources or resource == selected.steps[0].item
-            or type(carried) is not int or carried < 0 or not 0 < target - carried <= (1 if resource == 'wood' else 50)
-            or remainder is not None and int(remainder) != target - carried):
+    if (resource == selected.steps[0].item or type(carried) is not int or carried < 0
+            or not 0 < target - carried <= (1 if resource == 'wood' else 50)):
         return False
-    # Use the planner's canonical site encoding and validation, including wood.
     planner = FactoryPlanner.__new__(FactoryPlanner)
     planner.factory = snapshot.factory
     identity = planner._fair_resource_identity(resource, target)
-    return identity == f'{resource}:target:{target}:site:{site}'
+    if identity is None:
+        return False
+    step = Step('factory_gather', 'inventory', resource, target,
+                parameters={'resource': resource, 'quantity': target - carried})
+    if not step.allowed(snapshot) or step.satisfied(snapshot):
+        return False
+    gather = Plan(f'factory:factory_gather:{identity}', selected.goal, 'Deferred gather', (step,))
+    if selection_memory is None:
+        history = record.get('history', [])
+        # Standalone frontier checks only have the captured record suffix.
+        for index in range(len(history) - 1, -1, -1):
+            event = history[index]
+            if event.get('kind') == 'plan_committed' and event.get('plan') == selected.id:
+                history = history[:index]
+                break
+        session_id = snapshot.session_id
+    else:
+        history = selection_memory.history
+        session_id = selection_memory.session_id
+    return gather_remainder_plan(gather, snapshot, history, session_id).id == plan_id
 
 
 def _ordinary_frontier_matches(record: dict, definition: dict, budgets: dict,
                                initial_attribution: dict, final_attribution: dict,
-                               funding, *, committed=False) -> bool:
+                               funding, *, committed=False, selection_memory=None) -> bool:
     from .planning import connection_identity, fuel_failure_budget
     from .skills import Plan
     diagnostics = record.get('planning_diagnostics')
@@ -493,7 +538,7 @@ def _ordinary_frontier_matches(record: dict, definition: dict, budgets: dict,
                 or deferred[0] == key or len(selected.steps) != 1
                 or selected.steps[0].action != 'factory_craft_job'
                 or committed or not _bill_deferral_matches(record, selected)
-                or not _deferred_gather_matches(record, deferred[0], selected)):
+                or not _deferred_gather_matches(record, deferred[0], selected, selection_memory)):
             return False
     elif reason is not None:
         return False
@@ -1161,7 +1206,12 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
         background_job = deepcopy(initial.get('background_job'))
         background_attempt = deepcopy(initial.get('background_attempt'))
         previous_routes = initial.get('solid_commitments', {})
+        from .memory import CampaignMemory, ordinary_history
         previous_history = initial.get('history', [])
+        # Records expose only the last eight events. Replay the checkpoint's
+        # ordinary ring so receipts survive until the controller evicts them.
+        replay_memory = CampaignMemory(initial.get('session_id'), initial.get('target'),
+                                       history=ordinary_history(previous_history))
         reservations = deepcopy(initial.get('reservations', {}))
         outcomes = deepcopy(initial.get('attempt_outcomes', []))
         ordinary_plan = deepcopy(initial.get('active_plan')) if policy else None
@@ -1238,6 +1288,14 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
             selected_kits = {value.get('key') for value in fresh if value.get('kind') == 'solid_kit_committed'}
             ordinary_commits = [value for value in fresh if value.get('kind') == 'plan_committed'
                                 and policy and value.get('plan') not in selected_kits]
+            selection_memory = None
+            for entry in fresh:
+                if ordinary_commits and entry is ordinary_commits[0]:
+                    # CampaignMemory.event replaces its history on each append.
+                    selection_memory = SimpleNamespace(history=replay_memory.history,
+                                                       session_id=replay_memory.session_id)
+                if entry.get('kind') != 'paid_duplicate_selection_reconciled':
+                    replay_memory.event(**entry)
             if ordinary_commits:
                 if ordinary_plan is not None or active_kit or previous_pending is not None or len(ordinary_commits) != 1:
                     issues.add('solid_funding_ordinary_plan_replaced')
@@ -1260,6 +1318,7 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
                         record, event['definition'], previous_budgets,
                         initial.get('connection_failure_attribution', {}),
                         final.get('connection_failure_attribution', {}), funding_at_selection,
+                        selection_memory=selection_memory,
                         committed=bool(reservations or dispatch_job or recovery
                                        or _has_route_commitments(initial))):
                     issues.add('solid_funding_ordinary_frontier_unproven')

@@ -422,3 +422,102 @@ def test_bill_deferral_allows_additional_horizon_demand(bill_deferral):
     shared = record['planning_diagnostics']['candidate_evidence'][plan['id']]['shared_bill_craft']
     shared['bounded_workload_demands'] = {'lab': 2, 'other': 3}
     assert _ordinary_frontier_matches(record, plan, {}, {}, {}, None)
+
+
+@pytest.mark.parametrize('shortfall', [0, 1, 3])
+def test_deferred_gather_requires_remaining_capacity(bill_deferral, shortfall):
+    record, plan = bill_deferral
+    record['state']['inventory']['iron-ore'] = 1
+    record['state']['factory']['inventory_insertable'] = {'iron-ore': 3 - shortfall}
+    assert _ordinary_frontier_matches(record, plan, {}, {}, {}, None) == (shortfall == 0)
+
+
+@pytest.mark.parametrize('change', ['zero', 'missing', 'wrong_site', 'valid', 'removed'])
+def test_deferred_gather_remainder_requires_progress(bill_deferral, change):
+    from test_bill_craft_defer import frontier
+
+    state, _, (gather, _) = frontier()
+    record, plan = bill_deferral
+    carried = 0 if change == 'zero' else 1
+    record['state']['inventory']['iron-ore'] = carried
+    receipt = dict(kind='gather_partial_progress', session_id=state.session_id,
+                   tick=state.tick, started_tick=0, attempt_id='partial', step_index=0,
+                   observed_inventory=carried, plan=gather.to_dict())
+    if change == 'wrong_site':
+        receipt['plan']['id'] += '-other'
+    record['history'] = [] if change == 'missing' else [receipt]
+    if change != 'removed':
+        d = record['planning_diagnostics']
+        for field in ('generated_plan_ids', 'eligible_plan_ids', 'deferred_plan_ids'):
+            d[field][0] += f':remainder-quantity:{gather.steps[0].threshold - carried}'
+    assert _ordinary_frontier_matches(record, plan, {}, {}, {}, None) == (change == 'valid')
+
+
+@pytest.mark.parametrize('change', ['both', 'extra', 'order', 'boolean', 'float'])
+def test_deferral_requires_rebuilt_schedule(bill_deferral, change):
+    from test_bill_craft_defer import context, frontier
+
+    record, plan = bill_deferral
+    state, data, plans = frontier()
+    before = context(state, data, plans)['candidate_evidence']
+    evidence = record['planning_diagnostics']['candidate_evidence']
+    if change in ('both', 'extra'):
+        evidence[plans[0].id] = before[plans[0].id]
+    if change in ('both', 'order'):
+        evidence[plan['id']] = before[plan['id']]
+    if change in ('boolean', 'float'):
+        evidence[plan['id']]['compiler_order'] = False if change == 'boolean' else 0.0
+    assert not _ordinary_frontier_matches(record, plan, {}, {}, {}, None)
+
+
+@pytest.mark.parametrize('item, amount, demands, valid', [
+    ('lab', 1, {'lab': 41}, False),
+    ('lab', 1, {'lab': 40, 'science': 40}, True),
+    ('lab', 1, {'lab': 1, 'coal': 41}, False),
+    ('lab', 1, {'lab': 1, 'science': -1}, False),
+    ('lab', 1, {'lab': 1, 'science': True}, False),
+    ('lab', 1, {'lab': 1, 'science': 1.0}, False),
+    ('lab', 1, {'lab': 1, **{str(i): 1 for i in range(9)}}, False),
+    ('lab', 60, {'lab': 60}, True),
+    ('lab', 60, {'lab': 61}, False),
+    ('coal', 1, {'coal': 50}, True),
+    ('coal', 1, {'coal': 51}, False),
+])
+def test_bill_deferral_horizon_limits(bill_deferral, item, amount, demands, valid):
+    record, plan = bill_deferral
+    row = record['planning_diagnostics']['candidate_evidence'][plan['id']]
+    local = plan['materials']['local_objective']
+    local.update(item=item, inventory_target=amount)
+    row['local_target'] = deepcopy(local)
+    plan['materials']['shared_bill_craft'].update(local_target_item=item, local_target_amount=amount)
+    row['shared_bill_craft'].update(local_target_item=item, bounded_workload_demands=demands)
+    record['planning_diagnostics']['candidate_frontier'][0]['sha256'] = fingerprint(plan)
+    assert _ordinary_frontier_matches(record, plan, {}, {}, {}, None) == valid
+
+
+def test_remainder_uses_checkpoint_history_before_commit(ordinary_frontier, bill_deferral):
+    from test_bill_craft_defer import frontier
+
+    initial, _, final = deepcopy(ordinary_frontier)
+    record, plan = bill_deferral
+    state, _, (gather, _) = frontier()
+    initial['session_id'] = state.session_id
+    initial['solid_funding'] = None
+    record['state']['inventory']['iron-ore'] = 1
+    receipt = dict(kind='gather_partial_progress', session_id=state.session_id,
+                   tick=state.tick, started_tick=0, attempt_id='partial', step_index=0,
+                   observed_inventory=1, plan=gather.to_dict())
+    d = record['planning_diagnostics']
+    for field in ('generated_plan_ids', 'eligible_plan_ids', 'deferred_plan_ids'):
+        d[field][0] += ':remainder-quantity:3'
+    commit = dict(kind='plan_committed', plan=plan['id'], definition=plan,
+                  source='jev', tick=state.tick)
+    # Isolate the frontier verdict from the unrelated synthetic dispatch.
+    older = [dict(kind='observation', tick=i) for i in range(8)]
+    initial['history'] = [receipt, *older]
+    record['history'] = [*older[-7:], commit]
+    issue = 'solid_funding_ordinary_frontier_unproven'
+    assert issue not in funding_history_issues(initial, [record], final)
+    initial['history'] = older
+    record['history'] = [*older[-6:], commit, receipt]
+    assert issue in funding_history_issues(initial, [record], final)
