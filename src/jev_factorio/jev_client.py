@@ -13,6 +13,7 @@ import json
 import math
 import os
 import time
+from copy import deepcopy
 from collections.abc import Mapping
 from urllib.parse import urlsplit, urlunsplit
 
@@ -35,6 +36,7 @@ from .provider_health import (
     ProviderPayloadError,
     _register_builtin_provider_health_terminal,
 )
+from .timing_attribution import elapsed_clocks, sample_clocks
 
 API_URL = "https://api.typesafe.ai/v1/systemone"
 GATEWAY_URL = "https://ai-gateway.vercel.sh/v1/systemone"  # confirm path against Gateway docs
@@ -451,23 +453,38 @@ class AsyncTracedClient:
                 model_call_id = trace.model_call_id
                 provider_identity = self._identity_payload(identity)
                 requested_model = getattr(self._client, "model", None)
-                trace.emit("model_request", {
+                request_payload = {
                     "state": state,
                     "questions": questions,
                     "requested_model": requested_model,
                     "is_mock": getattr(self._client, "is_mock", False),
                     "dispatch": "prepared",
                     "provider_identity": provider_identity,
-                })
+                }
+                if trace.profile_latency and trace._iteration_timing is not None:
+                    request_payload["previous_iteration_timing"] = deepcopy(trace._iteration_timing)
+                trace.emit("model_request", request_payload)
                 if not self._context_matches(identity, model_call_id):
                     from .research_log import ResearchLogError
 
                     trace._failed = True
                     raise ResearchLogError(
                         "Causal context changed before an async provider request")
+                details = {}
+                if trace.profile_latency:
+                    inter_request = trace._finish_inter_request_timing()
+                    if inter_request is not None:
+                        details["inter_request_timing"] = inter_request
                 try:
-                    result = await self._evaluate(
-                        state, questions, identity, deadline, decision_lease)
+                    call_start = sample_clocks() if trace.profile_latency else None
+                    try:
+                        result = await self._evaluate(
+                            state, questions, identity, deadline, decision_lease)
+                    finally:
+                        if call_start is not None:
+                            details["client_evaluate_timing"] = elapsed_clocks(
+                                call_start, sample_clocks(),
+                                'clock_samples_around_client_evaluate_call')
                     if not self._context_matches(identity, model_call_id):
                         from .research_log import ResearchLogError
 
@@ -486,6 +503,7 @@ class AsyncTracedClient:
                         "usage": _mutable_provider_json(result.usage),
                         "request_payload_sha256": result.request_payload_sha256,
                         "provider_identity": provider_identity,
+                        **details,
                     })
                 except BaseException as error:
                     if not self._context_matches(identity, model_call_id):
@@ -497,8 +515,13 @@ class AsyncTracedClient:
                     trace.error("model_response", error,
                                 requested_model=requested_model,
                                 provider_identity=provider_identity,
-                                delivery_phase=getattr(error, "delivery_phase", None))
+                                delivery_phase=getattr(error, "delivery_phase", None),
+                                **details)
+                    if trace.profile_latency and not trace._failed:
+                        trace._start_inter_request_timing()
                     raise
+                if trace.profile_latency:
+                    trace._start_inter_request_timing()
                 return result
             finally:
                 trace._release_async_provider_call(reservation)

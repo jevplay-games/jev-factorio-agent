@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 from ..solid_routes import COMMAND, validate, text
 from ..telemetry import Trace, phase
+from .observed_factory import invalidate_discovery
 
 
 def validate_intents(intents) -> list[dict[str, str]]:
@@ -67,6 +68,7 @@ class SolidRouteFactory:
         if action != COMMAND:
             return self.native.execute(action, parameters, **({"trace": trace} if trace is not None else {}))
         validate(parameters)
+        invalidate_discovery(self.native)
         with phase("entity_lookup", trace):
             target = decode_native(self.native.call("prepare_solid_route", parameters))
         expected_name = "transport-belt" if parameters["part"].startswith("belt:") else "inserter"

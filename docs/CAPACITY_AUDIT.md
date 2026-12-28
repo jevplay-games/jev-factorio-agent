@@ -237,3 +237,14 @@ deleted memberships: <https://docs.kernel.org/admin-guide/cgroup-v2.html>.
 No process migration is performed by these tests; only disposable fixture files
 are changed at known read boundaries. Repeat the actual controller/host audit
 through the existing operational owner for #97/#92 acceptance.
+
+## Hierarchy depth budget
+
+The audit supports at most 64 visible cgroup levels including the selected
+root. Oversized automatic membership is rejected before constructing or
+resolving its path. A resolved leaf is also walked only as far as the budget,
+with containment under the selected root checked separately. If the process
+membership is too deep to bind, an independently selected explicit leaf can
+still be sampled; the binding is unknown and process affinity is excluded.
+An oversized membership observed at the end of a sample likewise makes the
+binding unavailable. These limits do not change any cgroup policy.

@@ -8,6 +8,13 @@ from .native_factory import NativeFactory
 from ..observation import parse_snapshot
 
 
+def invalidate_discovery(native):
+    """Invalidate an observer through forwarding wrappers, if one is present."""
+    invalidate = getattr(native, "invalidate_discovery", None)
+    if callable(invalidate):
+        invalidate()
+
+
 class ObservedFactory(NativeFactory):
     def __init__(self, backend):
         super().__init__(backend)
@@ -25,11 +32,14 @@ class ObservedFactory(NativeFactory):
                 raise RuntimeError('Native coherent observation negotiation failed')
         self.coherent_observation_version = 2
 
+    def invalidate_discovery(self):
+        self._discovery_epoch += 1
+
     def execute(self, action, parameters, trace=None):
         # Invalidate before attempted topology/mining changes, including ambiguous failures.
         if action not in {"factory_insert", "factory_extract", "factory_wait",
                           "factory_craft", "factory_craft_job", "factory_research"}:
-            self._discovery_epoch += 1
+            self.invalidate_discovery()
         return super().execute(action, parameters, trace=trace)
 
     def observe(self, snapshot):
