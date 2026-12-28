@@ -196,12 +196,15 @@ def _solid_build_admitted(record, plan, step, reservations, outcomes, bindings, 
         funding=expected_funding, failures=budgets)
 
 
-def _project_budget_open(proof: dict, budgets: dict, step_value: dict) -> bool:
+def _project_budget_open(key: str, budgets: dict, step_value: dict | None = None) -> bool:
+    """Construction limits apply even when the next kit action was not captured."""
     from .solid_routes import MAX_BELTS
     parts = ['kit', 'receive', 'send', *[f'belt:{index}' for index in range(1, MAX_BELTS + 1)]]
-    counts = [_budget(budgets, proof['key'] + ':' + part) for part in parts]
+    counts = [_budget(budgets, key + ':' + part) for part in parts]
     if any(count is None or count >= 2 for count in counts):
         return False
+    if step_value is None:
+        return True
     step = _kit_step(step_value)
     parameters = step.parameters or {}
     ordinary = 'factory:' + step.action + ':' + parameters.get('role', parameters.get('recipe', ''))
@@ -433,7 +436,9 @@ def _partial_gather_reconciled(receipt, record, fresh, plan, index, pending, att
         step = owned.steps[index]
         quantity = (step.parameters or {}).get('quantity')
         observed = snapshot.inventory.get(step.item, 0)
+        # Poll reconciliation records one observation and does not dispatch.
         return (record.get('action') == 'reconcile'
+                and _same(record['state'], record.get('after_state'))
                 and not any(e.get('kind') == 'plan_committed' for e in fresh)
                 and sum(e.get('kind') == 'gather_partial_progress' for e in fresh) == 1
                 and isinstance(pending, dict) and isinstance(attempt, dict)
@@ -492,6 +497,9 @@ def _ordinary_frontier_matches(record: dict, definition: dict, budgets: dict,
     def budget_matches(plan_id, rejected=None):
         direct = _budget(budgets, plan_id)
         if direct is None:
+            return False
+        if (rejected is None and plan_id.startswith('solid-project:') and plan_id.endswith(':kit')
+                and not _project_budget_open(plan_id.removesuffix(':kit'), budgets)):
             return False
         prefix, separator, suffix = plan_id.rpartition(connection_identity.PREFIX)
         legacy = prefix + separator if separator and suffix else None
@@ -578,6 +586,7 @@ def _ordinary_frontier_matches(record: dict, definition: dict, budgets: dict,
     reason = diagnostics['defer_reason']
     if deferred:
         if (record.get('policy') != 'jev' or funding is not None
+                or selection_memory is not None and selection_memory.status != 'running'
                 or reason != 'complete_current_bill_craft_before_independent_raw_gather'
                 or sum(remaining.values()) != 2 or len(deferred) != 1
                 or deferred[0] == key or len(selected.steps) != 1
@@ -1253,6 +1262,7 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
         previous_routes = initial.get('solid_commitments', {})
         from .memory import CampaignMemory, ordinary_history
         previous_history = initial.get('history', [])
+        previous_status = initial.get('status')
         # Records expose only the last eight events. Replay the checkpoint's
         # ordinary ring so receipts survive until the controller evicts them.
         replay_memory = CampaignMemory(initial.get('session_id'), initial.get('target'),
@@ -1310,10 +1320,11 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
             fresh = _new_history(previous_history, history)
             dispatch_job, background_completed = _background_observed(
                 background_job, background_attempt, record, fresh) if policy else (None, [])
-            for value in background_completed:
-                if value['finished_tick'] == before_tick:
-                    outcomes.append(deepcopy(value))
-                    outcomes = outcomes[-64:]
+            # dispatch_job is still set if the job finished only on the
+            # later observation, even when both observations share a tick.
+            completed_before_selection = bool(background_completed) and dispatch_job is None
+            if completed_before_selection:
+                outcomes = (outcomes + deepcopy(background_completed))[-64:]
             completed_goals, active_goal, goal_clear_before, goal_clear_after = _goal_clears(
                 initial.get('target'), completed_goals, active_goal, record, fresh, previous_pending) if policy else (
                 completed_goals, active_goal, False, False)
@@ -1334,23 +1345,37 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
             ordinary_commits = [value for value in fresh if value.get('kind') == 'plan_committed'
                                 and policy and value.get('plan') not in selected_kits]
             selection_memory = None
-            # Goal changes and a nonpersistent reevaluation precede compilation.
-            # All other selection bookkeeping follows compilation, even if it
-            # evicts a receipt before the plan commit is recorded.
-            precompile = {'goal_completed', 'goal_activated', 'blocked_decision_reevaluation_consumed'}
-            for index, entry in enumerate(fresh):
+            partial_gather = False
+            # Recovery restores running status only after selection. Old recovery
+            # events can remain in the ring long after normal planning resumes.
+            blocked_selection = any(entry.get('kind') in {
+                'blocked_decision_reevaluation_consumed', 'blocked_recovery_attempt',
+                'legacy_capability_block_resumed'} for entry in fresh)
+            # Apply observation and goal events before freezing the ring.
+            # The plan commit itself can evict an already used receipt.
+            precompile = {'goal_completed', 'goal_activated'}
+            if completed_before_selection:
+                precompile.add('background_job_completed')
+            if working is not None:
+                precompile.update({'solid_kit_abandoned', 'solid_kit_paid_handoff'})
+            for entry in fresh:
                 kind = entry.get('kind')
-                persistent_authorization = (kind == 'blocked_decision_reevaluation_consumed'
-                    and index + 1 < len(fresh)
-                    and fresh[index + 1].get('kind') == 'blocked_recovery_attempt')
-                if ordinary_commits and selection_memory is None and (kind not in precompile or persistent_authorization):
+                if (ordinary_commits and selection_memory is None
+                        and (kind not in precompile or entry.get('tick') != before_tick)):
                     selection_memory = SimpleNamespace(history=replay_memory.history,
-                                                       session_id=replay_memory.session_id)
-                if kind == 'gather_partial_progress' and not _partial_gather_reconciled(
-                        entry, record, fresh, ordinary_plan, ordinary_index,
-                        previous_pending, previous_attempt):
-                    issues.add('solid_funding_partial_gather_unreconciled')
+                        session_id=replay_memory.session_id,
+                        status='blocked' if blocked_selection else previous_status)
+                if (policy and kind == 'background_job_completed'
+                        and (not background_completed or completed_before_selection and selection_memory is not None)):
+                    issues.add('solid_funding_background_completion_unproven')
                     continue
+                if policy and kind == 'gather_partial_progress':
+                    partial_gather = _partial_gather_reconciled(
+                        entry, record, fresh, ordinary_plan, ordinary_index,
+                        previous_pending, previous_attempt)
+                    if not partial_gather:
+                        issues.add('solid_funding_partial_gather_unreconciled')
+                        continue
                 if kind != 'paid_duplicate_selection_reconciled':
                     replay_memory.event(**entry)
             if ordinary_commits:
@@ -1428,7 +1453,7 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
                             or not starting and (not _same(_identity(working), _identity(proof))
                                                  or proof['actions'] != working['actions'] + 1)
                             or prior_budget is None or prior_budget >= 2
-                            or not _project_budget_open(proof, previous_budgets, event['step'])
+                            or not _project_budget_open(proof['key'], previous_budgets, event['step'])
                             or previous_pending is not None
                             or dispatch_job is not None or record.get('background_job') is not None
                             or active_kit
@@ -1648,9 +1673,10 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
                     and isinstance(failures[0]['reason'], str) and bool(failures[0]['reason'])
                     and _tick(failures[0]['tick']) and failures[0]['tick'] == now
                     and prior_count is not None and _budget(current_budgets, plan.id) == prior_count + 1
-                    and record.get('action') == 'observe' and record.get('verified') is False
-                    and previous_pending is None and record.get('pending') is None and record.get('attempt') is None
-                    and step is not None and not step.satisfied(snapshot) and not step.allowed(snapshot))
+                    and record.get('verified') is False and record.get('pending') is None and record.get('attempt') is None
+                    and step is not None and not step.satisfied(snapshot)
+                    and (partial_gather or previous_pending is None and record.get('action') == 'observe'
+                         and not step.allowed(snapshot)))
                 if failures and not failed and not terminal_clear:
                     issues.add('solid_funding_ordinary_failure_unproven')
                 if (len(verified) == 1 and ordinary_index == len(plan.steps) or record.get('action') == 'verify'
@@ -1698,6 +1724,7 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
             previous_attempt = record.get('attempt')
             previous_routes = record.get('after_state', {}).get('factory', {}).get('solid_routes', {}).get('routes', {})
             previous_history = history
+            previous_status = record.get('status')
         if policy and (not _same(initial.get('successor_schema'), final.get('successor_schema'))
                        or not _same(successor_projects, final.get('successor_projects', {}))):
             issues.add('solid_funding_final_successor_mismatch')

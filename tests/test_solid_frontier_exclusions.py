@@ -5,6 +5,7 @@ from dataclasses import asdict, replace
 import pytest
 
 from jev_factorio.skills import Plan, Step
+from jev_factorio.solid_routes import MAX_BELTS
 from jev_factorio.solid_funding_evidence import funding_history_issues, _ordinary_frontier_matches
 from jev_factorio.telemetry import fingerprint
 from test_solid_kit_acquisition import kit_loop
@@ -95,6 +96,30 @@ def test_exhausted_ranked_alternative_is_rejected(ordinary_frontier):
                  if key != record['decision']['plan_id'])
     for budgets in (initial['failures'], record['failure_budgets'], final['failures']):
         budgets[other] = 2
+    assert 'solid_funding_ordinary_frontier_unproven' in funding_history_issues(initial, [record], final)
+
+
+@pytest.mark.parametrize('part', ['receive', 'send', 'belt:1', f'belt:{MAX_BELTS}'])
+def test_alternative_kit_requires_open_construction_budget(ordinary_frontier, part):
+    initial, record, final = deepcopy(ordinary_frontier)
+    project = initial['solid_funding']['key']
+    kit = project + ':kit'
+    d = record['planning_diagnostics']
+    other = next(key for key in d['ranked_plan_ids'] if key != record['decision']['plan_id'])
+    for field in ('generated_plan_ids', 'eligible_plan_ids', 'ranked_plan_ids'):
+        d[field][d[field].index(other)] = kit
+    next(row for row in d['candidate_frontier'] if row['id'] == other)['id'] = kit
+    budgets = (initial['failures'], record['failure_budgets'], final['failures'])
+    for counts in budgets:
+        counts[project + ':' + part] = 1
+        counts[f'{project}:belt:{MAX_BELTS + 1}'] = 2
+    assert not funding_history_issues(initial, [record], final)
+    for counts in budgets:
+        counts[project + ':' + part] = 2
+    assert 'solid_funding_ordinary_frontier_unproven' in funding_history_issues(initial, [record], final)
+    # An eligible alternative must pass the same gate even if ranking dropped it.
+    d['ranked_plan_ids'].remove(kit)
+    d['candidate_frontier'] = [row for row in d['candidate_frontier'] if row['id'] != kit]
     assert 'solid_funding_ordinary_frontier_unproven' in funding_history_issues(initial, [record], final)
 
 
@@ -527,35 +552,157 @@ def test_remainder_uses_checkpoint_history_before_commit(ordinary_frontier, bill
     initial['history'] = older
     record['history'] = [*older[-6:], commit, receipt]
     assert issue in funding_history_issues(initial, [record], final)
-
-
-def test_remainder_compilation_precedes_persistent_selection(ordinary_frontier, bill_deferral):
-    from test_bill_craft_defer import frontier
-
-    initial, _, final = deepcopy(ordinary_frontier)
-    record, plan = bill_deferral
-    state, _, (gather, _) = frontier()
-    initial.update(session_id=state.session_id, solid_funding=None)
-    record['state']['inventory']['iron-ore'] = 1
-    receipt = dict(kind='gather_partial_progress', session_id=state.session_id,
-                   tick=state.tick, started_tick=0, attempt_id='partial', step_index=0,
-                   observed_inventory=1, plan=gather.to_dict())
-    for field in ('generated_plan_ids', 'eligible_plan_ids', 'deferred_plan_ids'):
-        record['planning_diagnostics'][field][0] += ':remainder-quantity:3'
-    commit = dict(kind='plan_committed', plan=plan['id'], definition=plan,
-                  source='jev', tick=state.tick)
-    older = [dict(kind='observation', tick=i) for i in range(63)]
-    initial['history'] = [receipt, *older]
-    bookkeeping = dict(kind='blocked_recovery_attempt', tick=state.tick)
-    record['history'] = [*older[-6:], bookkeeping, commit]
-    issue = 'solid_funding_ordinary_frontier_unproven'
-    assert issue not in funding_history_issues(initial, [record], final)
-    # A receipt newly inserted during selection is not a reconciliation.
-    initial['history'] = older
     record['history'] = [*older[-6:], receipt, commit]
     issues = funding_history_issues(initial, [record], final)
     assert issue in issues
     assert 'solid_funding_partial_gather_unreconciled' in issues
+
+
+@pytest.fixture(scope='module', params=['commit', 'background_completion', 'kit_release'])
+def deferral_capture(tmp_path_factory, request):
+    import test_bill_craft_defer as bill
+    from jev_factorio.operational_safety import StoragePressure
+    from test_hierarchical import CountingModel
+    from test_solid_funding_background_terminal import background_loop
+
+    loop, backend = background_loop(tmp_path_factory.mktemp('deferral'))
+    if request.param == 'background_completion':
+        assert loop.step()['background_job']
+    previous_state = backend.observe().for_jev()
+    if request.param == 'background_completion':
+        backend.complete()
+    elif request.param == 'kit_release':
+        from jev_factorio.planning import solid_funding
+        from solid_routes_fixtures import row
+
+        # The observer releases the old layout before compiling new candidates.
+        previous = dict(row(backend.state), layout='previous-layout')
+        previous_state['factory']['solid_routes']['routes'][previous['route']] = previous
+        catalog = loop.memory.solid_funding_catalogs[solid_funding.project_key(previous)]
+        loop.memory.solid_funding = solid_funding.start(previous, catalog, backend.state.tick)
+    # Compile the bill at the observation tick, preserving the native job evidence.
+    snapshot = bill.snapshot
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(bill, 'snapshot', lambda **kw: snapshot(tick=backend.state.tick, **kw))
+        state, data, (gather, craft) = bill.frontier()
+    backend.state.inventory.update(state.inventory)
+    backend.state.inventory['iron-ore'] = 1
+    backend.state.nearby_resources = state.nearby_resources
+    backend.state.factory['fair_resource_targets'] = state.factory['fair_resource_targets']
+    backend.state.factory['entities'].update(state.factory['entities'])
+    loop.catalog = data
+    loop.policy, loop.jev = 'jev', CountingModel()
+    loop._refresh_goals = lambda observation: None
+    step = replace(gather.steps[0], parameters={'resource': 'iron-ore', 'quantity': 3})
+    remaining = replace(gather, steps=(step,))
+    loop._work_candidates = lambda observation: ([loop._gather_remainder_plan(remaining, observation), craft], '')
+
+    def stop_before_dispatch(*args):
+        raise StoragePressure()
+
+    backend.execute = stop_before_dispatch
+    receipt = dict(kind='gather_partial_progress', session_id=state.session_id,
+                   tick=0, started_tick=0, attempt_id='partial', step_index=0,
+                   observed_inventory=1, plan=gather.to_dict())
+    older = [dict(kind='observation', n=i) for i in range(63 - len(loop.memory.history))]
+    # A prior recovery still visible in the record must not block a new deferral.
+    older[-1] = dict(kind='blocked_recovery_attempt', tick=0)
+    loop.memory.history = [receipt, *older, *loop.memory.history]
+    initial = asdict(loop.memory)
+    record = loop.step()
+    final = asdict(loop.memory)
+    d = record['planning_diagnostics']
+    expected = gather.id + ':remainder-quantity:3' if request.param == 'commit' else gather.id
+    assert d['deferred_plan_ids'] == [expected]
+    assert receipt not in final['history']
+    assert not funding_history_issues(initial, [record], final)
+    return initial, record, final, gather.id, previous_state
+
+
+def test_remainder_eviction_at_compilation(deferral_capture):
+    initial, record, final, base, _ = deepcopy(deferral_capture)
+    d = record['planning_diagnostics']
+    wrong = base + ':remainder-quantity:3' if d['deferred_plan_ids'] == [base] else base
+    for field in ('generated_plan_ids', 'eligible_plan_ids', 'deferred_plan_ids'):
+        d[field][0] = wrong
+    assert 'solid_funding_ordinary_frontier_unproven' in funding_history_issues(initial, [record], final)
+
+
+@pytest.mark.parametrize('blocked', ['checkpoint', 'previous_record', 'blocked_recovery_attempt',
+                                     'blocked_decision_reevaluation_consumed'])
+def test_bill_deferral_requires_running_at_selection(deferral_capture, blocked):
+    initial, record, final, _, previous_state = deepcopy(deferral_capture)
+    assert record['status'] == 'running'
+    rows = [record]
+    if blocked == 'checkpoint':
+        initial['status'] = 'blocked'
+    elif blocked == 'previous_record':
+        # No foreground work was selected in the preceding observation.
+        rows.insert(0, dict(status='blocked', action='observe', verified=False,
+            state=previous_state, after_state=previous_state, pending=None,
+            solid_funding_schema=1, solid_funding=initial['solid_funding'], failure_budgets=initial['failures'],
+            history=initial['history'][-8:], attempt_outcomes=initial['attempt_outcomes'][-8:],
+            background_job=initial['background_job'], background_attempt=initial['background_attempt']))
+    else:
+        commit = next(i for i, e in enumerate(final['history']) if e['kind'] == 'plan_committed'
+                      and e['plan'] == record['decision']['plan_id'])
+        final['history'].insert(commit, dict(kind=blocked, tick=record['tick']))
+        final['history'] = final['history'][-64:]
+        record['history'] = final['history'][-8:]
+    assert funding_history_issues(initial, rows, final) == ['solid_funding_ordinary_frontier_unproven']
+
+
+def test_unproven_completion_cannot_evict_a_partial_receipt(deferral_capture):
+    initial, record, final, base, _ = deepcopy(deferral_capture)
+    if initial['background_job']:
+        # A first-observation completion must precede the new commit.
+        events = final['history']
+        index = next(i for i, e in enumerate(events) if e['kind'] == 'background_job_completed')
+        events.insert(index + 1, events.pop(index))
+        wrong = base + ':remainder-quantity:3'
+    else:
+        # No job was admitted. An invented completion cannot evict a receipt.
+        events = final['history']
+        index = next(i for i, e in enumerate(events) if e['kind'] == 'plan_committed')
+        events.insert(index, dict(kind='background_job_completed', tick=record['tick']))
+        final['history'] = events[-64:]
+        wrong = base
+    record['history'] = final['history'][-8:]
+    for field in ('generated_plan_ids', 'eligible_plan_ids', 'deferred_plan_ids'):
+        record['planning_diagnostics'][field][0] = wrong
+    assert 'solid_funding_background_completion_unproven' in funding_history_issues(initial, [record], final)
+
+
+@pytest.mark.parametrize('enabled', [False, True])
+def test_partial_gather_replays_with_and_without_science_policy(tmp_path, enabled):
+    from jev_factorio.telemetry import make_attempt
+    from test_bill_craft_defer import frontier
+    from test_solid_investment import make_loop
+
+    loop, backend = make_loop(tmp_path, enabled=enabled)
+    loop._observe()
+    _, _, (gather, _) = frontier()
+    memory = loop.memory
+    memory.active_plan = gather.to_dict()
+    memory.pending = dict(action='factory_gather', dispatch='ambiguous', started_tick=memory.last_tick, polls=0)
+    memory.attempt = make_attempt(memory.session_id, loop.target, memory.active_plan, 0,
+                                  memory.pending, process_id=loop._process_id)
+    memory.reservations = {gather.id: {}}
+    assert loop.step()['pending']['polls'] == 1
+    initial = asdict(memory)
+    backend.state.inventory['iron-ore'] = 1
+    record = loop.step()
+    final = asdict(memory)
+    assert record['solid_funding_schema'] == 1 and record['solid_science_policy'] is enabled
+    assert record['action'] == 'reconcile'
+    assert record['history'][-2]['kind'] == 'gather_partial_progress'
+    assert not funding_history_issues(initial, [record], final)
+    if enabled:
+        record['after_state']['inventory']['iron-ore'] = 2
+        assert 'solid_funding_ordinary_failure_unproven' in funding_history_issues(initial, [record], final)
+        record['after_state']['inventory']['iron-ore'] = 1
+        record['failure_budgets'].clear()
+        assert 'solid_funding_ordinary_failure_unproven' in funding_history_issues(initial, [record], final)
 
 
 def test_new_partial_receipt_requires_pending_gather_reconciliation(bill_deferral):
@@ -566,6 +713,7 @@ def test_new_partial_receipt_requires_pending_gather_reconciliation(bill_deferra
     record, _ = bill_deferral
     record['action'] = 'reconcile'
     record['state']['inventory']['iron-ore'] = 1
+    record['after_state'] = deepcopy(record['state'])
     plan = gather.to_dict()
     pending = {'dispatch': 'ambiguous', 'polls': 1, 'started_tick': 0, 'action': 'factory_gather'}
     from jev_factorio.telemetry import make_attempt
