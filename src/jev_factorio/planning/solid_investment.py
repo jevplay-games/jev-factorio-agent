@@ -34,8 +34,25 @@ def finite(value: object) -> bool:
     return type(value) in (int, float) and 0 <= value <= 2**53 - 1 and math.isfinite(value)
 
 
+def _ledger_supplier(snapshot, catalog, *, reserved=None, job=None):
+    """Capture at most once on success, within this evaluation only."""
+    ledger = None
+
+    def get():
+        nonlocal ledger
+        if ledger is None:
+            ledger = SupplyLedger.capture(snapshot, catalog, reserved=reserved, job=job)
+        return ledger
+
+    return get
+
+
 def requirements(snapshot, catalog, *, reserved=None, job=None) -> tuple[dict, str]:
     """A current research horizon, not inferred progress or an unbounded rocket BOM."""
+    return _requirements(snapshot, catalog, _ledger_supplier(snapshot, catalog, reserved=reserved, job=job))
+
+
+def _requirements(snapshot, catalog, get_ledger) -> tuple[dict, str]:
     research = snapshot.factory.get("research")
     if not isinstance(research, str) or not isinstance(catalog.technologies, dict):
         return {}, "current_research_unknown_or_complete"
@@ -70,7 +87,7 @@ def requirements(snapshot, catalog, *, reserved=None, job=None) -> tuple[dict, s
         roots[name] = min(HORIZON_PACKS, max(0, math.ceil(
             tech["count"] * (1 - progress) * ingredient["amount"]) - math.floor(stock)))
     try:
-        ledger = SupplyLedger.capture(snapshot, catalog, reserved=reserved, job=job)
+        ledger = get_ledger()
         bill = catalog.material_demands(roots, ledger.forecast_stock(), snapshot.researched or [])
         demand = {}
         # Expansion credits collectible source output, which still needs hauling.
@@ -254,7 +271,8 @@ def candidates(snapshot, catalog, goal, *, outcomes=(), reserved=None, job=None,
     rows = {key: row for key, row in rows.items() if row["target"]["inventory"] == "input"}
     builders = {p.steps[0].parameters["route"]: p for p in build_candidates(snapshot, goal)}
     active = sorted(key for key, row in rows.items() if row["state"] == "building")
-    demand, diagnostics["reason"] = requirements(snapshot, catalog, reserved=reserved, job=job)
+    get_ledger = _ledger_supplier(snapshot, catalog, reserved=reserved, job=job)
+    demand, diagnostics["reason"] = _requirements(snapshot, catalog, get_ledger)
     offers = []
     failures = failures or {}
     for key, row in sorted(rows.items()):
@@ -272,7 +290,7 @@ def candidates(snapshot, catalog, goal, *, outcomes=(), reserved=None, job=None,
         if not value["eligible"]:
             continue
         try:
-            ledger = SupplyLedger.capture(snapshot, catalog, reserved=reserved, job=job)
+            ledger = get_ledger()
             # The controller excludes this project's own lock at final dispatch;
             # new offers must be wholly fundable before the first paid placement.
             if row["state"] == "proposed" and any(ledger.carried.get(k, 0) < v for k, v in contract.remaining(row).items()):
