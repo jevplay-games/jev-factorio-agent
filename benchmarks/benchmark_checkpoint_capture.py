@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from dataclasses import asdict
 import hashlib
 import json
 import math
+import os
 import platform
 from pathlib import Path
 import statistics
@@ -45,6 +47,17 @@ def run(samples: int = 100) -> dict:
     memory = CampaignMemory('checkpoint-fixture', 'rocket_launch')
     memory.history = [{'kind': 'fixture', 'counter': n, 'payload': list(range(20))}
                       for n in range(100)]
+    # Build the expected bytes independently of checkpoint_data and before
+    # instrumentation. Optional empty extensions are omitted by the schema.
+    expected = []
+    for tick in range((samples + 9) // 10):
+        memory.last_tick = tick
+        data = asdict(memory)
+        for name in ('capital_investment', 'blocked_recovery_archive', 'blocked_recovery',
+                     'async_decision', 'two_stage_decision', 'planner_fault_recovery'):
+            if data.get(name) is None:
+                data.pop(name, None)
+        expected.append(json.dumps(data, sort_keys=True, allow_nan=False).encode('utf-8'))
     checkpoint.asdict, checkpoint.json.dumps, checkpoint.os.fsync = capture, dumps, sync
     try:
         with tempfile.TemporaryDirectory(prefix='checkpoint-fixture-') as directory:
@@ -52,11 +65,36 @@ def run(samples: int = 100) -> dict:
             for index in range(samples):
                 # A real authoritative change every tenth call; nine exact repeats.
                 memory.last_tick = index // 10
+                before = counts.copy()
                 wall_start, cpu_start = time.perf_counter_ns(), time.process_time_ns()
                 memory.save(destination)
                 cpu.append(time.process_time_ns() - cpu_start)
                 wall.append(time.perf_counter_ns() - wall_start)
                 metrics = memory._checkpoint_metrics
+                changed = index % 10 == 0
+                payload = expected[index // 10]
+                required = {
+                    'status': 'written' if changed else 'unchanged',
+                    'bytes': len(payload),
+                    'capture_calls': int(changed),
+                    'serialization_calls': int(changed),
+                    'file_sync_calls': int(changed),
+                    'directory_sync_calls': int(changed and os.name == 'posix'),
+                    'parent_directory_sync_calls': 0,
+                    'verification_read_calls': int(changed),
+                    'verification_read_bytes': len(payload) if changed else 0,
+                }
+                if destination.read_bytes() != payload:
+                    raise RuntimeError(f'Checkpoint bytes disagree at sample {index}')
+                for key, value in required.items():
+                    if metrics.get(key) != value:
+                        raise RuntimeError(f'Checkpoint {key} disagrees at sample {index}')
+                for key in ('capture_calls', 'serialization_calls'):
+                    if counts[key] - before[key] != metrics[key]:
+                        raise RuntimeError(f'Observed {key} disagrees at sample {index}')
+                if counts['fsync_calls'] - before['fsync_calls'] != (
+                        metrics['file_sync_calls'] + metrics['directory_sync_calls']):
+                    raise RuntimeError(f'Observed fsync_calls disagree at sample {index}')
                 counts[metrics['status']] += 1
                 if metrics['status'] == 'written':
                     counts['bytes_written'] += metrics['bytes']
