@@ -11,6 +11,7 @@ durably selects one.
 """
 from __future__ import annotations
 
+import copy
 import errno
 import hashlib
 import json
@@ -770,9 +771,36 @@ class ProviderDecisionWAL:
             storage_payload = json.dumps(
                 document, sort_keys=True, allow_nan=False,
             ).encode("utf-8")
+            # Project one maximum-sized terminal failure for every dispatch
+            # still awaiting an outcome. Every subsequent write repeats this
+            # check under the writer lock, including writes by other actors.
+            # The nonnegative, finite cooldown floats serialize in at most
+            # 23 characters; the values below attain that width.
+            projected = copy.deepcopy(document)
+            for record in projected["records"]:
+                if record["events"][-1]["kind"] != "dispatch_authorized":
+                    continue
+                projected["last_sequence"] += 1
+                record["events"].append({
+                    "sequence": projected["last_sequence"],
+                    "kind": "failed",
+                    "phase": RESPONSE_RECEIVED,
+                    "previous_event_sha256": "0" * 64,
+                    "event_sha256": "0" * 64,
+                    "error_category": "authentication_authorization",
+                    "cooldown": {
+                        "received_at": 1.2345678901234567e-308,
+                        "retry_after_seconds": 1.2345678901234567e-308,
+                    },
+                    "http_status": 599,
+                })
+                record["error_category"] = "authentication_authorization"
+            projected_payload = json.dumps(
+                projected, sort_keys=True, allow_nan=False,
+            ).encode("utf-8")
         except (TypeError, ValueError, OverflowError, UnicodeError) as error:
             raise WALIntegrityError("Decision ledger cannot be encoded") from error
-        if len(storage_payload) > MAX_LEDGER_BYTES:
+        if max(len(storage_payload), len(projected_payload)) > MAX_LEDGER_BYTES:
             raise WALCapacityError("Provider decision ledger byte bound reached")
         atomic_json(self.path, document)
         observed = _read_document(self.path)
