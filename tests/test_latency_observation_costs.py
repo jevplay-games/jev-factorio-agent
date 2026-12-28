@@ -129,21 +129,45 @@ def test_merge_preserves_label_distributions_and_call_bounds(tmp_path, profile):
             capture(tmp_path, [invalid])
 
 
-@pytest.mark.parametrize('group,label,cpu', [
-    ('subcalls', 'entities', 100),
-    ('calls', 'other', 23),
+@pytest.mark.parametrize('group,label,field,value', [
+    ('subcalls', 'entities', 'process_cpu_ns', 11),
+    ('calls', 'other', 'process_cpu_ns', 22),
+    ('subcalls', 'entities', 'total_ns', 30),
+    ('calls', 'other', 'total_ns', 59),
+    ('calls', 'other', 'max_ns', 30),
 ])
-def test_inclusive_cpu_cannot_exceed_call_count_times_observation(tmp_path, profile, group, label, cpu):
-    profile[group][label]['process_cpu_ns'] = cpu
+def test_inclusive_time_excludes_unattributed_time(tmp_path, profile, group, label, field, value):
+    entry = profile[group][label]
+    if field == 'total_ns':
+        del entry['max_ns']
+    elif field == 'max_ns':
+        entry['total_ns'] = value
+    entry[field] = value
     with pytest.raises(ValueError, match='Invalid latency record'):
         capture(tmp_path, [profile])
 
 
-def test_repeated_inclusive_cpu_can_overlap(tmp_path, profile):
-    # Two nested calls with the same label can each span the observation.
-    profile['calls']['other']['process_cpu_ns'] = 2 * profile['process_cpu_ns']
-    result = capture(tmp_path, [profile])
-    assert result['distributions']['observation_calls:other:process_cpu_aggregate']['total_ns'] == 22
+def test_repeated_inclusive_cpu_can_overlap(tmp_path):
+    ticks = iter([0, 0, 0, 10, 10, 11])
+    p = ObservationProfile(clock=lambda: 0, cpu_clock=ticks.__next__)
+    p.rpc('other', lambda: p.rpc('other', lambda: None))
+    result = capture(tmp_path, [p.summary()])
+    assert result['distributions']['observation_calls:other:process_cpu_aggregate']['total_ns'] == 20
+
+
+@pytest.mark.parametrize('cpu', [1, None])
+def test_missing_exclusive_cpu_requires_room_in_known_inclusive_cpu(tmp_path, profile, cpu):
+    entry = profile['calls']['other']
+    del entry['exclusive_process_cpu_ns']
+    if cpu is None:
+        del entry['process_cpu_ns']
+        result = capture(tmp_path, [profile])
+        for metric in ('process_cpu_aggregate', 'exclusive_process_cpu_aggregate'):
+            assert result['counts'][f'observation_calls:other:{metric}:unavailable'] == 1
+    else:
+        entry['process_cpu_ns'] = cpu
+        with pytest.raises(ValueError, match='Invalid latency record'):
+            capture(tmp_path, [profile])
 
 
 @pytest.mark.parametrize('legacy', [False, True])

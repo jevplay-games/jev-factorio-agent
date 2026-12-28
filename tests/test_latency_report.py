@@ -169,8 +169,8 @@ def test_complete_label_sets_must_match_partitions(tmp_path, group, field):
                                          ('subcalls', 'exclusive_ns'),
                                          ('calls', 'exclusive_process_cpu_ns'),
                                          ('subcalls', 'exclusive_process_cpu_ns')])
-@pytest.mark.parametrize('subtotal', [19, 20, 21])
-def test_partial_label_subtotals_cannot_exceed_complete_partition(tmp_path, group, field, subtotal):
+@pytest.mark.parametrize('subtotal', [14, 15, 19, 20, 21])
+def test_partial_label_subtotals_must_allow_partition_reconciliation(tmp_path, group, field, subtotal):
     row = record()
     profile = row['observation_profiles'][0]
     category = 'rpc' if group == 'calls' else 'helpers'
@@ -180,11 +180,11 @@ def test_partial_label_subtotals_cannot_exceed_complete_partition(tmp_path, grou
                    wall_partition_ns=parts.copy(), process_cpu_partition_ns=parts.copy(),
                    calls={}, subcalls={})
     profile[group] = {
-        'other': {'count': 1, 'total_ns': 25, 'process_cpu_ns': 25, field: subtotal},
+        'other': {'count': 2, 'total_ns': 25, 'process_cpu_ns': 25, field: subtotal},
         'inventory': {'count': 1, 'total_ns': 5, 'process_cpu_ns': 5},
     }
     path = write(tmp_path/'log', [row])
-    if subtotal > 20:
+    if subtotal > 20 or subtotal + 5 < 20:
         with pytest.raises(ValueError, match='Invalid latency record'):
             analyze(path)
     else:

@@ -269,6 +269,7 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                         samples['observation_native_stage:' + stage + ':nested'].append(value)
                         counts['observation_native_stage:' + stage + ':available'] += 1
                     label_timings_available = True
+                    attributed = {}
                     if 'attribution_schema' not in profile:
                         legacy += 1
                     elif type(profile['attribution_schema']) is not int or profile['attribution_schema'] != 1:
@@ -286,6 +287,7 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                                     raise ValueError('Invalid partition')
                                 if sum(nonnegative(v) for v in parts.values()) != profile[total_key]:
                                     raise ValueError('Partition does not reconcile')
+                                attributed[total_key] = profile[total_key] - parts['unattributed']
                                 for name, value in parts.items():
                                     samples[label + name].append(value)
                             if ('unattributed_wall_ns' in profile
@@ -321,11 +323,9 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                             values = {key: label_counter(entry[key]) for key in LABEL_METRICS if key in entry}
                             if 'total_ns' not in values:
                                 raise ValueError('Missing inclusive duration')
-                            if (profile.get('attribution_schema') == 1
-                                    and profile.get('partition_complete') is True
-                                    and 'process_cpu_ns' in values
-                                    and values['process_cpu_ns'] > count * profile['process_cpu_ns']):
-                                raise ValueError('Inclusive CPU exceeds observation bound')
+                            for key, duration in attributed.items():
+                                if key in values and values[key] > count * duration:
+                                    raise ValueError('Inclusive duration exceeds attributed time bound')
                             for exclusive, inclusive in (('exclusive_ns', 'total_ns'),
                                                          ('exclusive_process_cpu_ns', 'process_cpu_ns')):
                                 if exclusive in values and inclusive in values and values[exclusive] > values[inclusive]:
@@ -343,19 +343,28 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                                     value = label_counter(entry[key])
                                     if key == 'max_ns' and not value <= values['total_ns'] <= count * value:
                                         raise ValueError('Impossible timed-call total')
+                                    if key == 'max_ns' and attributed and value > attributed['total_ns']:
+                                        raise ValueError('Call maximum exceeds attributed time')
                                     if key != 'max_ns':
                                         counts[prefix + ':' + key] += value
                         for key, metric in LABEL_METRICS.items():
                             complete = label_timings_available and all(key in entry for entry in table.values())
                             status = 'complete_profiles' if complete else 'incomplete_profiles'
                             counts['observation_' + group + ':' + metric + ':' + status] += 1
-                            partition = {'exclusive_ns': 'wall_partition_ns',
-                                         'exclusive_process_cpu_ns': 'process_cpu_partition_ns'}.get(key)
-                            if (partition and profile.get('attribution_schema') == 1
-                                    and profile.get('partition_complete') is True):
-                                subtotal = sum(entry[key] for entry in table.values() if key in entry)
-                                category_total = profile[partition][category]
-                                if subtotal > category_total or (complete and subtotal != category_total):
+                        if attributed:
+                            for exclusive, inclusive, partition in (
+                                    ('exclusive_ns', 'total_ns', 'wall_partition_ns'),
+                                    ('exclusive_process_cpu_ns', 'process_cpu_ns', 'process_cpu_partition_ns')):
+                                remaining = profile[partition][category]
+                                missing = []
+                                for entry in table.values():
+                                    if exclusive in entry:
+                                        remaining -= entry[exclusive]
+                                    else:
+                                        missing.append(entry.get(inclusive))
+                                # An empty list requires exact equality. An unknown
+                                # inclusive time leaves the upper bound unavailable.
+                                if remaining < 0 or (None not in missing and remaining > sum(missing)):
                                     raise ValueError('Label totals do not reconcile with partition')
                 prior = row.get('previous_iteration_timing')
                 if prior is None:
