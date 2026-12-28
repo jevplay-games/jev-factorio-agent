@@ -81,7 +81,8 @@ def project_record(row: dict, redactor: Redactor, counts: Counter) -> dict:
     if unsupported:
         raise ValueError('Experimental solid-route evidence requires a qualified acceptance schema')
     result = {key: deepcopy(row[key]) for key in RECORD_FIELDS if key in row}
-    counts.update('top:' + k for k in row.keys() - RECORD_FIELDS - {'state', 'after_state', 'decision'})
+    counts.update('top:' + redactor.text(k)
+                  for k in sorted(row.keys() - RECORD_FIELDS - {'state', 'after_state', 'decision'}))
     for label in ('state', 'after_state'):
         state = row.get(label)
         if not isinstance(state, dict): raise ValueError('Missing before/after observation')
@@ -89,7 +90,7 @@ def project_record(row: dict, redactor: Redactor, counts: Counter) -> dict:
         factory = state.get('factory', {})
         if not isinstance(factory, dict): raise ValueError('Invalid factory observation')
         value['factory'] = {key: deepcopy(factory[key]) for key in FACTORY_FIELDS if key in factory}
-        counts.update('factory:' + k for k in factory.keys() - FACTORY_FIELDS)
+        counts.update('factory:' + redactor.text(k) for k in sorted(factory.keys() - FACTORY_FIELDS))
         result[label] = value
     decision = row.get('decision') or {}
     result['decision'] = {k: deepcopy(decision[k]) for k in ('plan_id', 'source') if k in decision}

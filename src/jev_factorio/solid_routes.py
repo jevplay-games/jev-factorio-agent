@@ -203,6 +203,11 @@ def routes(snapshot) -> dict:
                 or value["state"] not in {"proposed", "committed", "unavailable"}
                 or value["reason"] not in DIAGNOSTIC_REASONS):
             raise ValueError("Invalid solid diagnostic vocabulary")
+        # Intent diagnostics describe the survey, not authority over route rows.
+        if ((value["state"] == "proposed" and value["reason"] != "ready_layout")
+                or (value["state"] == "committed" and value["reason"] != "paid_or_pending_route")
+                or (value["state"] == "unavailable" and value["reason"] in {"ready_layout", "paid_or_pending_route"})):
+            raise ValueError("Inconsistent solid diagnostic state and reason")
     runtime = snapshot.factory.get("acceptance_runtime")
     if isinstance(runtime, dict):
         for a, b in (("actor_index", "player_index"), ("surface_index", "surface_index"), ("force_index", "force_index")):

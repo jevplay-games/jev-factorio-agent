@@ -733,6 +733,7 @@ class ProviderCircuit:
                 budget_limit = min(self.state.get("budget_limit") or self._limit(budget_category),
                                    self._limit(kind))
                 self.state.update(budget_category=budget_category, budget_limit=budget_limit)
+            failure_at = self.clock()
             delay = self._delay(budget_category, attempts)
             response = error.response if isinstance(error, requests.HTTPError) else None
             if response is not None:
@@ -743,12 +744,12 @@ class ProviderCircuit:
                 except (ValueError, TypeError):
                     try:
                         retry_at = parsedate_to_datetime(response.headers.get("Retry-After", "")).timestamp()
-                        delay = max(delay, min(3600, max(0, retry_at - now)))
+                        delay = max(delay, min(3600, max(0, retry_at - failure_at)))
                     except (ValueError, TypeError, OverflowError):
                         pass
             self.state.update(category=kind,
                               phase="exhausted" if attempts >= budget_limit else "cooldown",
-                              next_probe_at=now + delay, in_flight=None)
+                              next_probe_at=failure_at + delay, in_flight=None)
             self.client.last_usage = self.client.last_model = None
             try:
                 self._save()
@@ -1289,6 +1290,7 @@ class ProviderCircuit:
                         budget_limit = min(self.state.get("budget_limit") or self._limit(budget_category),
                                            self._limit(kind))
                         self.state.update(budget_category=budget_category, budget_limit=budget_limit)
+                    failure_at = self.clock()
                     delay = self._delay(budget_category, attempts)
                     response = error.response if isinstance(error, requests.HTTPError) else None
                     if response is not None:
@@ -1300,12 +1302,12 @@ class ProviderCircuit:
                             try:
                                 retry_at = parsedate_to_datetime(
                                     response.headers.get("Retry-After", "")).timestamp()
-                                delay = max(delay, min(3600, max(0, retry_at - now)))
+                                delay = max(delay, min(3600, max(0, retry_at - failure_at)))
                             except (ValueError, TypeError, OverflowError):
                                 pass
                     self.state.update(category=kind,
                                       phase="exhausted" if attempts >= budget_limit else "cooldown",
-                                      next_probe_at=now + delay, in_flight=None)
+                                      next_probe_at=failure_at + delay, in_flight=None)
                     try:
                         self._save()
                     except BaseException:
