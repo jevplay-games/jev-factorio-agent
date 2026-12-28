@@ -41,6 +41,27 @@ def configure_output_buffers(args, enabled):
             checkpoint.pop('output_commitments', None)
 
 
+@pytest.fixture
+def publication_unavailable(monkeypatch):
+    def unavailable(*args, **kwargs):
+        raise OSError('Atomic publication unavailable')
+
+    monkeypatch.setattr(report, 'write_new', unavailable)
+
+
+def test_analysis_without_publication(publication_unavailable):
+    assert report.analyze_rows(*evidence())['measurement_checks_passed']
+
+
+@pytest.mark.parametrize('boundary', ['initial', 'final'])
+def test_invalid_checkpoint_without_publication(publication_unavailable, boundary):
+    rows, trial, initial, final = evidence()
+    checkpoint = initial if boundary == 'initial' else final
+    checkpoint['target'] = 'wrong_target'
+    with pytest.raises(ValueError, match='[Cc]heckpoint'):
+        report.analyze_rows(rows, trial, initial, final)
+
+
 def test_reconciled_fixture_is_still_not_native_acceptance():
     rows, trial, initial, final = evidence()
     value = report.analyze_rows(rows, trial, initial, final)

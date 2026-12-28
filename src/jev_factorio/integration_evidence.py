@@ -15,7 +15,6 @@ import math
 import hashlib
 from pathlib import Path
 import re
-import tempfile
 from types import SimpleNamespace
 
 from . import (input_routes, mining_outposts, solid_routes, coal_supply, treatment,
@@ -27,7 +26,7 @@ from .backends.solid_routes import validate_intents
 from .campaign_progress import SCIENCE
 from .iteration_timing import NAMES, validate_timing
 from .latency_report import distribution
-from .memory import load_checkpoint, load_checkpoint_data
+from .memory import load_checkpoint_data
 from .solid_funding_evidence import funding_history_issues
 from .planning import capital
 from .telemetry import validate_phase
@@ -224,10 +223,7 @@ def _checkpoint(raw):
     value = load_json(raw)
     if not isinstance(value, dict):
         raise ValueError('Invalid checkpoint')
-    with tempfile.TemporaryDirectory(prefix='jev-evidence-check-') as directory:
-        path = Path(directory) / 'checkpoint.json'
-        write_new(path, canonical(value))
-        load_checkpoint(path, value.get('session_id'), 'rocket_launch')
+    load_checkpoint_data(value, value.get('session_id'), 'rocket_launch')
     return value
 
 
