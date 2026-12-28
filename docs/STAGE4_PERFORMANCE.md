@@ -133,9 +133,12 @@ PYTHONPATH=src python scripts/benchmark_checkpoint_io.py
 ```
 
 The benchmark uses a synthetic composed background/input/outpost memory with 100
-save requests. Compare the script under baseline and treatment source, on the
-same host/filesystem. The important deterministic results are write/sync counts
-and identical final-byte checksums, not noisy host timing.
+save requests. It validates the ordered syncs for each save and checks the final
+bytes against a fresh serialization of the expected state outside the timed loop.
+It rejects invalid timing samples and behavior that differs from the current
+writer's coalescing and sync contract; it is not a baseline measurement tool for
+older writers with different sync patterns. Deterministic checks and checksums
+are more meaningful than noisy host timing.
 
 In the implementation environment, the baseline performed 100 file syncs and 300
 directory syncs for 100 identical saves. Stage 4 performed one file sync and one
