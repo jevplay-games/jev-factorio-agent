@@ -96,3 +96,17 @@ def test_cli_redacts_invalid_aggregate_details(tmp_path, compressed, monkeypatch
     assert captured.out == ''
     assert captured.err == 'Could not read a complete, valid performance stream.\n'
     assert 'private-session-marker' not in captured.err
+
+
+@pytest.mark.parametrize('compressed', [False, True])
+def test_cpu_coverage_is_checked_per_record_not_after_summing(tmp_path, compressed):
+    first = record({'observation': call(1, 1, 1)},
+                   {'observation': call(2, 2, 1, cpu=True)})
+    second = record({'observation': call(2, 2, 1)}, {})
+    path = tmp_path / ('records.jsonl.gz' if compressed else 'records.jsonl')
+    opener = gzip.open if compressed else open
+    with opener(path, 'wt', encoding='utf-8') as stream:
+        for row in (first, second):
+            stream.write(json.dumps(row) + '\n')
+    with pytest.raises(ValueError, match=r'logical record \(index=1'):
+        summarize(path)

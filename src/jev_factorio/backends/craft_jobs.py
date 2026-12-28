@@ -6,6 +6,7 @@ from importlib.resources import files
 from ..factory_contract import validate_command
 from ..telemetry import Trace, phase
 from ..craft_jobs import craft_actor_observation_failure
+from .atomic_observation import _integer
 
 
 class CraftJobFactory:
@@ -26,16 +27,27 @@ class CraftJobFactory:
         if marker is not None:
             raise craft_actor_observation_failure(marker)
         evidence = snapshot.factory.pop("craft_job_inventory", None)
-        if not isinstance(evidence, dict) or evidence.get("tick") != snapshot.tick:
+        if not isinstance(evidence, dict):
+            raise ValueError("Missing atomic crafting inventory observation")
+        try:
+            _integer(snapshot.tick, 'crafting tick')
+            _integer(evidence.get("tick"), 'crafting tick')
+        except ValueError as exc:
+            raise ValueError("Invalid atomic crafting inventory observation") from exc
+        if evidence["tick"] != snapshot.tick:
             raise ValueError("Missing atomic crafting inventory observation")
         inventory = evidence.get("items")
         if inventory == []:
             inventory = {}  # Empty native Lua map, never a non-empty array.
         if (not isinstance(inventory, dict) or len(inventory) > 4096
                 or any(not isinstance(item, str) or not item or len(item) > 128
-                       or type(amount) is not int or amount < 0
-                       for item, amount in inventory.items())):
+                       for item in inventory)):
             raise ValueError("Invalid atomic crafting inventory observation")
+        try:
+            for amount in inventory.values():
+                _integer(amount, 'crafting inventory')
+        except ValueError as exc:
+            raise ValueError("Invalid atomic crafting inventory observation") from exc
         if (getattr(snapshot, '_coherent_observation_verified', None)
                 == (snapshot.session_id, snapshot.tick) and snapshot.inventory != inventory):
             raise ValueError("Atomic crafting inventory disagrees with coherent snapshot")

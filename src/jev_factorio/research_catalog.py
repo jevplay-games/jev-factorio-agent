@@ -220,29 +220,52 @@ class Tree:
         self.path = self._ancestors(self.goals)
         self.milestones = self._milestones()
 
-    def depth(self, name: str, seen: frozenset = frozenset()) -> int:
-        if name in self._depth:
-            return self._depth[name]
+    def _walk(self, name: str, seen: frozenset, *, tier: bool) -> int:
+        """Evaluate prerequisites in recursive order without using the Python stack."""
+        cache = self._tier if tier else self._depth
+        if name in cache:
+            return cache[name]
         if name in seen or name not in self.techs:
             return 0
-        parents = [p for p in self.techs[name]["prerequisites"] if p in self.techs]
-        value = 1 + max((self.depth(p, seen | {name}) for p in parents), default=-1)
-        self._depth[name] = value
-        return value
+
+        active = set(seen)
+        stack = []
+
+        def push(node: str) -> None:
+            tech = self.techs[node]
+            if tier and tech["packs"]:
+                cache[node] = max(self.rank.get(p, 0) for p in tech["packs"])
+                return
+            active.add(node)
+            parents = (p for p in tech["prerequisites"] if p in self.techs)
+            stack.append([node, iter(parents), 0 if tier else -1])
+
+        push(name)
+        while stack:
+            node, parents, maximum = stack[-1]
+            parent = next(parents, None)
+            if parent is None:
+                cache[node] = maximum if tier else maximum + 1
+                active.remove(node)
+                stack.pop()
+                if stack:
+                    stack[-1][2] = max(stack[-1][2], cache[node])
+            elif parent in cache:
+                stack[-1][2] = max(maximum, cache[parent])
+            elif parent in active:
+                stack[-1][2] = max(maximum, 0)
+            else:
+                push(parent)
+                if parent in cache:  # A tier with its own packs has no traversal.
+                    stack[-1][2] = max(maximum, cache[parent])
+        return cache[name]
+
+    def depth(self, name: str, seen: frozenset = frozenset()) -> int:
+        return self._walk(name, seen, tier=False)
 
     def tier(self, name: str, seen: frozenset = frozenset()) -> int:
         """Index of the most advanced science pack a technology (or its trigger ancestry) needs."""
-        if name in self._tier:
-            return self._tier[name]
-        if name in seen or name not in self.techs:
-            return 0
-        tech = self.techs[name]
-        if tech["packs"]:
-            value = max(self.rank.get(p, 0) for p in tech["packs"])
-        else:
-            value = max((self.tier(p, seen | {name}) for p in tech["prerequisites"] if p in self.techs), default=0)
-        self._tier[name] = value
-        return value
+        return self._walk(name, seen, tier=True)
 
     def _finite(self, name: str) -> bool:
         return name in self.techs and not self.techs[name]["infinite"]
@@ -335,7 +358,21 @@ def read(path: Path) -> dict:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_BYTES:
             raise ValueError("Research catalog is not a bounded regular file")
-        return parse(json.loads(stream.read(MAX_BYTES + 1)))
+        raw = json.loads(stream.read(MAX_BYTES + 1))
+        catalog = parse(raw)
+        # parse retains its historical normalization of unrecognized current
+        # topics to None. At the sidecar boundary, do not mistake that loss of
+        # information for an idle force and infer a trigger. An absent current
+        # is also how older Lua exports represent nil.
+        state = raw.get("state")
+        if catalog["state"] is not None and isinstance(state, dict):
+            current = state.get("current")
+            researched = _names(state.get("researched", []))
+            if (any(name not in catalog["technologies"] for name in researched)
+                    or (current is not None and
+                        (not isinstance(current, str) or current not in catalog["technologies"]))):
+                catalog["state"] = None
+        return catalog
 
 
 def main(argv: list[str] | None = None) -> int:

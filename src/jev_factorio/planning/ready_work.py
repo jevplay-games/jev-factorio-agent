@@ -212,13 +212,19 @@ class ReadyWorkPlanner(EconomicProduction, FactoryPlanner):
                 for role, machine in sorted(self.entities.items()):
                     if role in network_sources:
                         continue  # The batch-wait fallback obeys the same source lock.
+                    if 'successors' in self.factory:
+                        from ..successors import private_output
+                        if private_output(role, self.snapshot):
+                            continue  # Successor collections require its dedicated planner.
                     available = machine.get("output", {}).get(item, 0)
                     if available and role != plan.steps[0].parameters["role"]:
                         alternative = self._batch_collection(
                             self._transfer(role, item, min(missing, available), extracting=True),
                             amount,
                         )
-                        if alternative.steps[0].action == "factory_extract":
+                        step = alternative.steps[0]
+                        if (step.action == "factory_extract" and step.allowed(self.snapshot)
+                                and not step.satisfied(self.snapshot)):
                             return alternative
             return batched
         return plan

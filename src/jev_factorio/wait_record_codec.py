@@ -210,12 +210,12 @@ def _measure_patch(node: Any, base: Any, anchor: Any, budget: list[int],
         if set(node) != {"k", "v"}:
             raise ValueError("Malformed inline wait delta")
         _validate_json(node["v"])
-        return _measure_value(node["v"], budget)
+        return _measure_value(node["v"], budget, depth)
     if kind == "r":
         if set(node) != {"k", "p", "h"} or type(node["p"]) is not list:
             raise ValueError("Malformed wait delta reference")
         ref = _at_path(anchor, node["p"])
-        measured = _measure_value(ref, budget)
+        measured = _measure_value(ref, budget, depth)
         if type(node["h"]) is not str or digest(ref) != node["h"]:
             raise ValueError("Wait delta reference hash mismatch")
         return measured
@@ -501,6 +501,8 @@ class Decoder:
             raise ValueError("Wait-record anchor or scope mismatch")
         _measure_patch(item["patch"], self.anchor, self.anchor, [0, 0])
         row = _apply(item["patch"], self.anchor, self.anchor)
+        if type(row) is not dict or MARKER in row:
+            raise ValueError("Reconstructed wait record must be an ordinary JSON object")
         scope = _scope(self.channel, row)
         if (scope is None or canonical(scope) != canonical(self.scope)
                 or item["scope_sha256"] != digest(scope)
@@ -522,6 +524,8 @@ class Decoder:
 
 
 def decision_anchor_candidate(row: dict, channel: str) -> bool:
+    if type(row) is not dict:
+        raise ValueError("Wait-record line must be an object")
     if channel == "gameplay":
         return True
     return row.get("kind") == "decision_recorded"
