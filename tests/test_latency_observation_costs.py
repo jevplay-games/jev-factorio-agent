@@ -232,6 +232,30 @@ def test_decode_can_be_the_only_positive_leaf(tmp_path):
     assert capture(tmp_path, [p.summary()])['reconciled_partitions'] == 1
 
 
+@pytest.mark.parametrize('rpc_parent', [False, True])
+@pytest.mark.parametrize('field,value', [
+    ('process_cpu_ns', 4),  # Only two of the child's three ns.
+    ('process_cpu_ns', 2),  # Separate on CPU, nested on wall.
+    ('total_ns', 9),
+])
+def test_parent_must_include_entire_child_on_both_clocks(tmp_path, rpc_parent, field, value):
+    wall = iter([0, 0, 6, 10, 10, 10])
+    cpu = iter([0, 0, 2, 5, 5, 5])
+    p = ObservationProfile(wall.__next__, cpu.__next__)
+    if rpc_parent:
+        p.rpc('other', lambda: p.subcall('entities', lambda: None))
+    else:
+        p.subcall('entities', lambda: p.rpc('other', lambda: None))
+    profile = p.summary()
+    assert capture(tmp_path, [profile])['reconciled_partitions'] == 1
+    parent = profile['calls']['other'] if rpc_parent else profile['subcalls']['entities']
+    parent[field] = value
+    if field == 'total_ns':
+        parent['max_ns'] = value
+    with pytest.raises(ValueError, match='Invalid latency record at line 1'):
+        capture(tmp_path, [profile])
+
+
 @pytest.mark.parametrize('case', ['single', 'same_name', 'zero_call', 'repeated'])
 def test_wall_and_cpu_must_share_a_possible_leaf(tmp_path, case):
     wall = iter([0, 0, 6, 10, 10, 10])

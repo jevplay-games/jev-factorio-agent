@@ -98,6 +98,16 @@ def _validate_label_leaves(profile, attributed):
             for entry in entries):
         raise ValueError('No possible shared leaf call')
 
+    # With only two calls that take time, any child time fixes the nesting
+    # on every measured clock. Zero-duration calls cannot change the sums.
+    timed = [entry for entry in entries if any(entry[inc] for inc, _ in clocks)]
+    if len(timed) == 2 and all(entry['count'] == 1 for entry in timed):
+        first, second = timed
+        for parent, child in ((first, second), (second, first)):
+            if any(parent[inc] != parent[exc] for inc, exc in clocks):
+                if any(parent[inc] - parent[exc] != child[inc] for inc, exc in clocks):
+                    raise ValueError('Parent must include the entire child call')
+
 
 def _validate_clock_window(value: object, *, scope: str) -> dict:
     fields = {'schema', 'complete', 'clocks', 'wall_ns', 'process_cpu_ns',
