@@ -190,7 +190,7 @@ def routes(snapshot) -> dict:
     data = snapshot.factory.get("solid_routes")
     if (not isinstance(data, dict) or set(data) != {"protocol", "session_id", "tick", "actor_index", "surface_index", "force_index", "routes", "diagnostics"}
             or not integer(data["protocol"], 1, 1) or data["session_id"] != snapshot.session_id
-            or not integer(data["tick"]) or data["tick"] != snapshot.tick
+            or not integer(data["tick"]) or not integer(snapshot.tick) or data["tick"] != snapshot.tick
             or any(not integer(data[key], 1) for key in ("actor_index", "surface_index", "force_index"))
             or not isinstance(data["routes"], dict) or len(data["routes"]) > MAX_ROUTES):
         raise ValueError("Missing or stale solid-route snapshot")
@@ -208,8 +208,10 @@ def routes(snapshot) -> dict:
                 or (value["state"] == "committed" and value["reason"] != "paid_or_pending_route")
                 or (value["state"] == "unavailable" and value["reason"] in {"ready_layout", "paid_or_pending_route"})):
             raise ValueError("Inconsistent solid diagnostic state and reason")
-    runtime = snapshot.factory.get("acceptance_runtime")
-    if isinstance(runtime, dict):
+    if "acceptance_runtime" in snapshot.factory:
+        runtime = snapshot.factory["acceptance_runtime"]
+        if not isinstance(runtime, dict):
+            raise ValueError("Invalid native runtime for solid snapshot")
         for a, b in (("actor_index", "player_index"), ("surface_index", "surface_index"), ("force_index", "force_index")):
             if not integer(runtime.get(b), 1) or data[a] != runtime[b]:
                 raise ValueError("Solid snapshot actor epoch disagrees with native runtime")
