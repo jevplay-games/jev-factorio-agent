@@ -249,10 +249,18 @@ def analyze(directory: Path) -> dict:
     if trial['goal'].startswith('research:'):
         name = trial['goal'].split(':', 1)[1]
         a, b = first.get('factory', {}), last.get('factory', {})
-        if a.get('research') == name and b.get('research') == name:
-            progress = b.get('research_progress', 0) - a.get('research_progress', 0)
-        elif goal_tick is not None:
-            progress = 1 - (a.get('research_progress', 0) if a.get('research') == name else 0)
+        def fraction(factory):
+            value = factory.get('research_progress')
+            if (factory.get('research') == name and type(value) in {int, float}
+                    and 0 <= value <= 1 and math.isfinite(value)):
+                return value
+            return None
+        start_fraction, end_fraction = fraction(a), fraction(b)
+        if start_fraction is not None:
+            if end_fraction is not None:
+                progress = end_fraction - start_fraction
+            elif goal_tick is not None:
+                progress = 1 - start_fraction
     return {'schema': 'jev-factorio.native-trial-report.v1', 'trial': trial,
         'bundle_sha256': data['bundle_sha256'], 'gameplay_sha256': manifest['decompressed_sha256'],
         'measurement_checks_passed': not issues, 'issues': sorted(set(issues)),

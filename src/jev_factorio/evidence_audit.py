@@ -150,11 +150,14 @@ def measurements(rows: list[dict]) -> dict:
         if not isinstance(receipts, dict):
             raise ValueError('Invalid receipt map')
         for identity, receipt in receipts.items():
+            # JSON encoding retains scalar types at every depth while sorting
+            # object keys makes insertion order irrelevant.
+            encoded_receipt = json.dumps(receipt, sort_keys=True, allow_nan=False)
             if identity in seen:
-                if seen[identity] != receipt:
+                if seen[identity] != encoded_receipt:
                     raise ValueError('Conflicting receipt identity')
                 continue
-            seen[identity] = receipt
+            seen[identity] = encoded_receipt
             if index == 0 or not baseline_known:
                 continue
             if (not isinstance(receipt, dict) or type(receipt.get('quantity')) is not int

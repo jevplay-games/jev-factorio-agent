@@ -501,6 +501,8 @@ class Decoder:
             raise ValueError("Wait-record anchor or scope mismatch")
         _measure_patch(item["patch"], self.anchor, self.anchor, [0, 0])
         row = _apply(item["patch"], self.anchor, self.anchor)
+        if type(row) is not dict or MARKER in row:
+            raise ValueError("Reconstructed wait record must be an ordinary JSON object")
         scope = _scope(self.channel, row)
         if (scope is None or canonical(scope) != canonical(self.scope)
                 or item["scope_sha256"] != digest(scope)
@@ -522,6 +524,8 @@ class Decoder:
 
 
 def decision_anchor_candidate(row: dict, channel: str) -> bool:
+    if type(row) is not dict:
+        raise ValueError("Wait-record line must be an object")
     if channel == "gameplay":
         return True
     return row.get("kind") == "decision_recorded"
