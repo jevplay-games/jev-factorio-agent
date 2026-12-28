@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import threading
 import time
 
 from .iteration_timing import validate_timing
@@ -38,6 +39,7 @@ class SetupTiming:
         self.thread_clock = (getattr(time, 'thread_time_ns', None)
                              if thread_clock is None else thread_clock)
         self.thread_valid = callable(self.thread_clock)
+        self._sampling_thread = None
         self._last_thread_sample = None
         self.cuts: list[tuple[str, int, int]] = []
         self.backend_cuts: list[tuple[str, int, int]] = []
@@ -54,6 +56,12 @@ class SetupTiming:
         if type(wall) is not int or type(cpu) is not int or wall < 0 or cpu < 0:
             return None
         thread = None
+        if self.thread_valid:
+            sampling_thread = threading.current_thread()
+            if self._sampling_thread is None:
+                self._sampling_thread = sampling_thread
+            elif sampling_thread is not self._sampling_thread:
+                self.thread_valid = False
         if self.thread_valid:
             try:
                 thread = self.thread_clock()
