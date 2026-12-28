@@ -435,7 +435,9 @@ def _duplicate_free_object(pairs: list[tuple[str, Any]]) -> dict:
 def _read_document(path: Path) -> dict:
     if path.is_symlink():
         raise WALIntegrityError("Decision ledger must not be a symlink")
-    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    # Opening a FIFO for reading can otherwise block before fstat rejects it.
+    flags = (os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+             | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     try:
         descriptor = os.open(path, flags)
     except FileNotFoundError as error:
