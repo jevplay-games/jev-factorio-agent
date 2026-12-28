@@ -4252,6 +4252,10 @@ class HierarchicalLoop(AgentLoop):
                 "duplicate_plan_ids": [], "ranked_plan_ids": [],
                 "deferred_plan_ids": [], "defer_reason": None,
             }
+            research_ids = [key for key in getattr(snapshot, "_independent_research_ids", ())
+                            if key in budget_counts]
+            if research_ids:
+                self._planning_diagnostics["independent_research_gather_ids"] = research_ids
             if self._trace.enabled:
                 self._trace.emit("candidate_set_filtered", {
                     **deepcopy(self._planning_diagnostics), "filter": "existing_plan_failure_budget"})

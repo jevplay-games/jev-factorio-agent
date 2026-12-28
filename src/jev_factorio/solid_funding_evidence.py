@@ -16,7 +16,7 @@ from dataclasses import asdict, replace
 from collections import Counter
 from types import SimpleNamespace
 
-from .planning import solid_funding
+from .planning import coal_funding, solid_funding
 from .telemetry import fingerprint, validate_attempt
 from .skills import Step
 from .state import GameSnapshot
@@ -387,6 +387,31 @@ def _bill_deferral_matches(record, selected):
             and _same(start.get('expected_products_after_native_verification'), {step.item: produced}))
 
 
+def _independent_research_gather(record, selected, snapshot, base_id):
+    """BackgroundWorkLoop can replace a research wait even with no craft job."""
+    research = snapshot.factory.get('research')
+    if (record.get('background_work') is not True or selected.goal != 'rocket_launch'
+            or not research or research in (snapshot.researched or [])
+            or not snapshot.factory.get('entities', {}).get('utility:lab')):
+        return False
+    diagnostics = record['planning_diagnostics']
+    if 'independent_research_gather_ids' in diagnostics:
+        ids = diagnostics['independent_research_gather_ids']
+        return isinstance(ids, list) and base_id in ids
+
+    # Older captures lack per-plan origin. Campaign runs record independent
+    # eligibility, and a selected prefetch carries its own bound local demand.
+    evidence = record.get('background_eligibility') or {}
+    if evidence.get('job_active') is False and evidence.get('reason') == 'eligible_work':
+        return True
+    materials = selected.materials or {}
+    local = materials.get('local_objective') or {}
+    item, amount = local.get('item'), local.get('inventory_target')
+    return (local.get('ultimate_goal') == selected.goal and item and type(amount) is int and amount > 0
+            and _same(materials.get('work_intent', {}).get('observed_tick'), snapshot.tick)
+            and selected.description.startswith(f'Prefetch research supply: {amount} {item}. '))
+
+
 def _gather_identity_matches(record, plan_id, selected, history, session_id, *,
                              deferred=False, background_active=False):
     """Recover the base gather before accepting its failure-budget identity."""
@@ -428,9 +453,8 @@ def _gather_identity_matches(record, plan_id, selected, history, session_id, *,
                 or not _same(selected.steps[0].parameters, step.parameters)):
             return False
         gather = replace(selected, id=base_id)
-    # BackgroundWorkLoop compiles independent work directly while a job owns
-    # the queue. It still uses the observed site and the base failure budget.
-    if background_active:
+    # Independent candidates use the observed site and the base failure budget.
+    if background_active or _independent_research_gather(record, selected, snapshot, base_id):
         return plan_id == base_id
     return gather_remainder_plan(gather, snapshot, history, session_id).id == plan_id
 
@@ -498,6 +522,14 @@ def _ordinary_frontier_matches(record: dict, definition: dict, budgets: dict,
             return False
     generated, eligible, duplicates, deferred, ranked = (diagnostics[field] for field in fields)
 
+    research_ids = diagnostics.get('independent_research_gather_ids', [])
+    if (not isinstance(research_ids, list) or len(research_ids) > 8
+            or any(value not in generated or ':remainder-quantity:' in value
+                   or 'factory:factory_gather:' not in value or _budget(budgets, value) not in (0, 1)
+                   for value in research_ids)
+            or len(set(research_ids)) != len(research_ids)):
+        return False
+
     # A changed receipt has no recorded effective tick. Every connection
     # under that prefix must still agree on whether the floor applied.
     floor_states = {}
@@ -537,7 +569,6 @@ def _ordinary_frontier_matches(record: dict, definition: dict, budgets: dict,
                 return False
         if rejected is None and plan_id.startswith('coal-kit:'):
             from . import coal_supply
-            from .planning import coal_funding
             snapshot = GameSnapshot(**record['state'])
             try:
                 rows = coal_supply.sources(snapshot)
@@ -623,8 +654,12 @@ def _ordinary_frontier_matches(record: dict, definition: dict, budgets: dict,
         discarded.add(index)
     # Budgeting and ranking both keep the last definition for each ID,
     # unless duplicate removal between those stages discarded it.
-    if last not in discarded and fuel_failure_budget.acquisition_failures(selected, budgets) >= 2:
-        return False
+    if last not in discarded:
+        if fuel_failure_budget.acquisition_failures(selected, budgets) >= 2:
+            return False
+        if (coal_funding.MARKER in (selected.materials or {}) and len(selected.steps) == 1
+                and coal_funding.failure_count(selected, budgets) >= 2):
+            return False
     remaining = Counter(value for i, value in enumerate(eligible) if i not in discarded)
     if 'defer_reason' not in diagnostics:
         return False
@@ -1232,6 +1267,149 @@ def _goal_clears(target, previous, active, record, fresh, pending):
     return goals, current, clear_before, clear_after
 
 
+def _coal_observation(state, observation, budgets, active_id, pending, reservations, job):
+    """Return the release proved by a native observation, before any plan failure."""
+    from . import coal_supply
+    from .craft_jobs import CraftJob
+
+    snapshot = GameSnapshot(**observation)
+    rows = coal_supply.sources(snapshot)
+    supply = snapshot.factory['coal_supply']
+    coal_funding.validate_state(state, snapshot.tick, supply['targets'])
+    if any(not coal_supply.current(row, snapshot) for row in rows.values()):
+        raise ValueError('Coal ownership is not current')
+    key = state['key']
+    if supply['committed']:
+        if (pending != coal_supply.COMMAND
+                or not all(coal_supply.reconciles(saved, rows[target]) for target, saved in state['bundle'].items())):
+            raise ValueError('Coal handoff changed bundle')
+        return dict(kind='coal_kit_paid_handoff', key=key, tick=snapshot.tick)
+
+    # Only carried stock contributes to holds. Recipe forecasts are unavailable
+    # in this log and cannot add inventory or prove a catalog-based release.
+    reserved = _observed_reservations(snapshot, reservations, exclude=active_id if pending else None)
+    held = coal_funding.held_stock(snapshot, SimpleNamespace(recipes={}), state['kit'], reserved,
+                                   CraftJob.from_dict(job) if job else None)
+    if any(held.get(item, 0) < count for item, count in state['held'].items()):
+        raise ValueError('Coal kit lost held stock')
+    state['held'] = held
+    if pending:
+        return None
+    if not coal_funding.bound(state, rows):
+        reason = 'kit_bundle_changed'
+    elif snapshot.tick >= state['deadline_tick']:
+        reason = 'kit_deadline'
+    elif budgets.get(key, 0) >= 2:
+        reason = 'kit_failure_budget'
+    elif coal_funding.build_budget_exhausted(rows, budgets):
+        reason = 'kit_build_failure_budget'
+    elif state['actions'] >= coal_funding.MAX_ACTIONS and active_id is None and held != state['kit']:
+        reason = 'kit_action_budget'
+    else:
+        return None
+    return dict(kind='coal_kit_abandoned', key=key, reason=reason, tick=snapshot.tick)
+
+
+def _coal_transitions(state, record, fresh, budgets, active_id, pending, reservations, job, seen):
+    """Replay coal events in controller order, freezing the lock and counts at compilation."""
+    from .skills import Plan
+
+    commits = [event for event in fresh if event.get('kind') == 'plan_committed']
+    commit = commits[0] if commits else None
+    definition = (commit or {}).get('definition') or {}
+    acquiring = (coal_funding.MARKER in (definition.get('materials') or {})
+                 or definition.get('id', '').startswith('coal-kit:'))
+    events = [event for event in fresh if isinstance(event.get('kind'), str)
+              and event['kind'].startswith('coal_kit_')]
+    if state is None and not events and not acquiring:
+        return None, False, budgets, None
+    if record.get('coal_supply_fault') or record.get('solid_route_fault'):
+        if events or commits:
+            raise ValueError('Cannot establish coal release across an ownership fault')
+        return state, state is not None, budgets, None
+
+    key = state['key'] if state is not None else definition.get('id')
+    count = _budget(budgets, key)
+    if count is None:
+        raise ValueError('Missing coal failure budget')
+    state = deepcopy(state)
+    expected = []
+    first = None
+    selection_budgets = budgets
+    if state is not None:
+        first = _coal_observation(state, record['state'], budgets, active_id,
+                                  (pending or {}).get('action'), reservations, job)
+        if first is not None:
+            if first['kind'] == 'coal_kit_paid_handoff':
+                state = None
+            else:
+                if count >= 2:
+                    first = None  # Already exhausted projects release silently.
+                count = max(2, count)
+                selection_budgets = {**budgets, key: count}
+                if active_id != key:
+                    state = None
+            if first is not None:
+                expected.append(first)
+
+    locked = state is not None
+    if acquiring:
+        plan = Plan.from_dict(definition)
+        snapshot = GameSnapshot(**record['state'])
+        if (record.get('coal_kit_policy') is not True or job is not None or pending is not None
+                or plan.id != key or count >= 2):
+            raise ValueError('Coal acquisition is locked')
+        if state is None:
+            expected.append(dict(kind='coal_kit_committed', key=key, tick=snapshot.tick))
+            state = coal_funding.start(plan, snapshot, SimpleNamespace(recipes={}),
+                                       _observed_reservations(snapshot, reservations))
+        else:
+            state['actions'] += 1
+        coal_funding.validate_state(state, snapshot.tick, snapshot.factory['coal_supply']['targets'])
+        coal_funding.validate_active(state, plan, snapshot.tick, plan.goal)
+        if not _same(plan.materials[coal_funding.MARKER]['observed_tick'], snapshot.tick):
+            raise ValueError('Stale coal acquisition')
+
+    if commit:
+        expected.append(commit)
+        active_id = commit['plan']
+    if state is not None:
+        # A post-dispatch observation can hand off the bundle while the build
+        # is pending. Abandonment must precede dispatch or await reconciliation.
+        action = (pending or {}).get('action') or record.get('action')
+        now = record['after_state']['tick']
+        attempts = (_current_dispatch_attempts(record, record['state']['tick'], now, seen)
+                    if pending is None and now >= state['deadline_tick'] else [])
+        if (attempts and attempts[0]['plan_id'] == active_id
+                and attempts[0]['started_tick'] >= state['deadline_tick']):
+            # The attempt anchors the pre-dispatch observation even when the
+            # post-action record has advanced beyond the deadline.
+            later = dict(kind='coal_kit_abandoned', key=key, reason='kit_deadline',
+                         tick=attempts[0]['started_tick'])
+        else:
+            later = _coal_observation(state, record['after_state'], selection_budgets, active_id,
+                                      None if action in {'observe', 'verify'} else action, reservations, job)
+        if later is not None and (later['kind'] == 'coal_kit_paid_handoff' or count < 2):
+            expected.append(later)
+            if later['kind'] == 'coal_kit_paid_handoff':
+                state = None
+            else:
+                count = 2
+                if active_id != key:
+                    state = None
+
+    # An active acquisition stays owned until _clear_plan. Its precondition
+    # failure charges a separate attempt after the observer sets the floor.
+    failures = [e for e in fresh if e.get('kind') == 'plan_failed' and e.get('plan') == key]
+    if failures and (active_id != key or len(failures) != 1):
+        raise ValueError('Unowned coal failure')
+    expected.extend(failures)
+    observed = [e for e in fresh if e in events or e in commits or e in failures]
+    if not _same(observed, expected) or _budget(record['failure_budgets'], key) != count + len(failures):
+        raise ValueError('Coal events or failure budget disagree with observations')
+    return state, locked, selection_budgets, first
+
+
 def _capital_transition(investment, state):
     """Match the first observation. Production completes before the deadline check."""
     from .planning import capital
@@ -1367,6 +1545,12 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
         previous_history = initial.get('history', [])
         previous_status = initial.get('status')
         previous_capital = initial.get('capital_investment')
+        coal_state = deepcopy(initial.get('coal_funding')) if policy else None
+        coal_policy = policy and initial.get('coal_kit_policy') is True
+        if coal_policy and any('coal_funding' not in checkpoint for checkpoint in (initial, final)):
+            issues.add('solid_funding_checkpoint_field_missing')
+        if coal_state is not None:
+            coal_funding.validate_state(coal_state, previous_tick, initial['coal_targets'])
         # Records expose only the last eight events. Replay the checkpoint's
         # ordinary ring so receipts survive until the controller evicts them.
         replay_memory = CampaignMemory(initial.get('session_id'), initial.get('target'),
@@ -1432,6 +1616,23 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
             completed_goals, active_goal, goal_clear_before, goal_clear_after = _goal_clears(
                 initial.get('target'), completed_goals, active_goal, record, fresh, previous_pending) if policy else (
                 completed_goals, active_goal, False, False)
+            coal_locked = coal_state is not None
+            coal_release = None
+            selection_budgets = previous_budgets
+            if policy:
+                try:
+                    if coal_policy and not (record.get('coal_supply_fault') or record.get('solid_route_fault')):
+                        for observation in (record['state'], record['after_state']):
+                            supply = observation['factory']['coal_supply']
+                            epoch = {k: supply[k] for k in ('actor_index', 'surface_index', 'force_index')}
+                            if (not _same(epoch, initial.get('coal_epoch'))
+                                    or not _same(supply['targets'], initial['coal_targets'])):
+                                raise ValueError('Coal observer changed ownership')
+                    coal_state, coal_locked, selection_budgets, coal_release = _coal_transitions(
+                        coal_state, record, fresh, previous_budgets, (ordinary_plan or {}).get('id'),
+                        previous_pending, reservations, dispatch_job, seen_attempts)
+                except (KeyError, TypeError, ValueError, AttributeError, IndexError):
+                    issues.add('solid_funding_coal_transition_unproven')
             if goal_clear_before:
                 if ordinary_plan is not None:
                     reservations.pop(ordinary_plan.get('id'), None)
@@ -1460,7 +1661,8 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
             precompile = {'goal_completed', 'goal_activated'}
             before_selection = fresh[:fresh.index(ordinary_commits[0])] if ordinary_commits else []
             capital_at_selection = previous_capital
-            selection_budgets = previous_budgets
+            if coal_release is not None:
+                precompile.add(coal_release['kind'])
             if ordinary_commits:
                 transition = _capital_transition(previous_capital, record['state'])
                 capital_completed = transition is not None and transition['kind'] == 'capital_completed'
@@ -1480,7 +1682,7 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
                     selection_memory = SimpleNamespace(history=replay_memory.history,
                         session_id=replay_memory.session_id,
                         status='blocked' if blocked_selection else previous_status,
-                        target=initial.get('target'), active_goal=active_goal, failures=previous_budgets,
+                        target=initial.get('target'), active_goal=active_goal, failures=selection_budgets,
                         pending=previous_pending, attempt=previous_attempt, transfer_recovery=recovery,
                         background_job=dispatch_job,
                         background_attempt=None if completed_before_selection else background_attempt,
@@ -1495,6 +1697,8 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
                             capital_at_selection = None
                         else:
                             issues.add('solid_funding_capital_abandonment_unproven')
+                if entry == coal_release and selection_memory is not None:
+                    issues.add('solid_funding_coal_transition_unproven')
                 if kind == 'capital_completed' and kind in precompile:
                     if selection_memory is not None:
                         issues.add('solid_funding_capital_completion_unproven')
@@ -1637,7 +1841,7 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
                         initial.get('connection_failure_attribution', {}),
                         final.get('connection_failure_attribution', {}), funding_at_selection,
                         selection_memory=selection_memory,
-                        committed=bool(capital_at_selection or reservations or dispatch_job or recovery
+                        committed=bool(capital_at_selection or coal_locked or reservations or dispatch_job or recovery
                                        or _has_route_commitments(initial))):
                     issues.add('solid_funding_ordinary_frontier_unproven')
                 ordinary_plan = deepcopy(event.get('definition'))
@@ -1812,6 +2016,10 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
                     None if background_completed else background_job)
                 failures = [value for value in fresh if value.get('kind') == 'plan_failed' and value.get('plan') == plan.id]
                 prior_count = _budget(previous_budgets, plan.id)
+                coal_abandoned = (coal_state is not None and coal_state['key'] == plan.id
+                                and any(e.get('kind') == 'coal_kit_abandoned' for e in fresh))
+                if coal_abandoned:
+                    prior_count = 2
                 failed = (len(failures) == 1 and set(failures[0]) == {'kind', 'plan', 'reason', 'tick'}
                     and isinstance(failures[0]['reason'], str) and bool(failures[0]['reason'])
                     and _tick(failures[0]['tick']) and failures[0]['tick'] == now
@@ -1819,7 +2027,7 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
                     and record.get('verified') is False and record.get('pending') is None and record.get('attempt') is None
                     and step is not None and not step.satisfied(snapshot)
                     and (partial_gather or previous_pending is None and record.get('action') == 'observe'
-                         and not step.allowed(snapshot)))
+                         and (coal_abandoned or not step.allowed(snapshot))))
                 if failures and not failed and not terminal_clear:
                     issues.add('solid_funding_ordinary_failure_unproven')
                 if (len(verified) == 1 and ordinary_index == len(plan.steps) or record.get('action') == 'verify'
@@ -1840,6 +2048,9 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
                 if active_kit:
                     reservations.pop(current['key'] + ':kit', None)
                     active_kit = False
+            if (coal_state is not None and ordinary_plan is None and record.get('pending') is None
+                    and record.get('status') != 'uncertain' and current_budgets.get(coal_state['key'], 0) >= 2):
+                coal_state = None
             if policy and (background_job is None or background_completed) and record.get('background_job') is not None:
                 if not admitted_background:
                     issues.add('solid_funding_background_admission_unproven')
@@ -1873,6 +2084,8 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
         if policy and (not _same(initial.get('successor_schema'), final.get('successor_schema'))
                        or not _same(successor_projects, final.get('successor_projects', {}))):
             issues.add('solid_funding_final_successor_mismatch')
+        if policy and not _same(coal_state, final.get('coal_funding')):
+            issues.add('solid_funding_final_coal_mismatch')
         if policy and not _same(recovery, final.get('transfer_recovery')):
             issues.add('solid_funding_final_transfer_recovery_mismatch')
         if policy and (not _same(background_job, final.get('background_job'))

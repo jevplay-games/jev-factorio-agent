@@ -645,6 +645,7 @@ class BackgroundWorkLoop(HierarchicalLoop):
                                       parameters=parameters),))
 
     def _compile_candidates(self, snapshot):
+        snapshot._independent_research_ids = ()
         job = self._job()
         if job:
             plans = independent_candidates(
@@ -656,6 +657,11 @@ class BackgroundWorkLoop(HierarchicalLoop):
                 and plans[0].steps[0].effect == "research_progress"):
             independent = independent_candidates(
                 self.memory.active_goal, snapshot, self.catalog, None, self.planner_type)
-            plans = [plan for plan in independent
-                     if self.memory.failures.get(plan.id, 0) < 2] or plans
+            ready = [plan for plan in independent if self.memory.failures.get(plan.id, 0) < 2]
+            if ready:
+                # These candidates bypass ordinary gather remainder compilation.
+                # Keep the origin on the observation, outside persistent plan identity.
+                snapshot._independent_research_ids = tuple(
+                    plan.id for plan in ready if plan.steps[0].action == "factory_gather")
+                plans = ready
         return [self._tracked_plan(plan, snapshot) for plan in plans], blocker

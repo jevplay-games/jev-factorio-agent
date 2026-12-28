@@ -955,17 +955,27 @@ def test_capital_completion_at_compilation(tmp_path, early):
         assert issue in funding_history_issues(initial, [record], final)
 
 
-@pytest.mark.parametrize('complete_on_dispatch', [False, True])
-def test_background_partial_gather_keeps_base_id(tmp_path, complete_on_dispatch):
+@pytest.mark.parametrize('mode', ['running', 'complete_on_dispatch', 'research_wait', 'research_probe'])
+def test_background_partial_gather_keeps_base_id(tmp_path, monkeypatch, mode):
     from jev_factorio.background import BackgroundWorkLoop
     from test_factory import machine
     from test_solid_funding_background_terminal import background_loop
 
     loop, backend = background_loop(tmp_path, target='rocket_launch')
-    assert loop.step()['background_job']
+    research_wait = mode in {'research_wait', 'research_probe'}
+    if research_wait:
+        from jev_factorio.controller import HierarchicalLoop
+        wait = Plan('wait', 'rocket_launch', 'Wait for research', (
+            Step('factory_wait', 'research_progress', 'study', 1),))
+        monkeypatch.setattr(HierarchicalLoop, '_compile_candidates', lambda *_: ([wait], ''))
+        if mode == 'research_probe':
+            # Probes have no prefetch description. Use their captured compiler origin.
+            loop._fallback_plan = lambda plans: next(p for p in plans if ':target:40:' in p.id)
+    else:
+        assert loop.step()['background_job']
     factory = backend.state.factory
     factory.update(research='study', research_progress=0.0)
-    factory['entities']['utility:lab'] = machine('lab')
+    factory['entities']['utility:lab'] = machine('lab', input={'logistic-science-pack': 2})
     loop._compile_candidates = lambda state: BackgroundWorkLoop._compile_candidates(loop, state)
     execute = backend.execute
 
@@ -985,17 +995,34 @@ def test_background_partial_gather_keeps_base_id(tmp_path, complete_on_dispatch)
     assert rows[-1]['failure_budgets'][base] == 1
 
     def finish_gather(action, parameters):
-        if complete_on_dispatch:
+        if mode == 'complete_on_dispatch':
             backend.complete()
         return execute(action, parameters)
 
     backend.execute = finish_gather
     rows.append(loop.step())
     record = rows[-1]
-    assert (record['background_job'] is None) == complete_on_dispatch
+    assert (record['background_job'] is None) == (mode != 'running')
+    if research_wait:
+        assert (':target:18:' if mode == 'research_wait' else ':target:40:') in base
+        assert all(row['background_job'] is None for row in rows)
     assert record['decision']['plan_id'] == base
     final = asdict(loop.memory)
     assert not funding_history_issues(initial, rows, final)
+
+    if research_wait:
+        diagnostics = record['planning_diagnostics']
+        ids = diagnostics.pop('independent_research_gather_ids')
+        assert base in ids
+        if mode == 'research_wait':
+            # The selected prefetch also identifies the earlier record format.
+            assert not funding_history_issues(initial, rows, final)
+        else:
+            assert 'solid_funding_ordinary_frontier_unproven' in funding_history_issues(initial, rows, final)
+        diagnostics['independent_research_gather_ids'] = ids
+        record['state']['factory']['research'] = ''
+        assert 'solid_funding_ordinary_frontier_unproven' in funding_history_issues(initial, rows, final)
+        record['state']['factory']['research'] = 'study'
 
     # Even a matching partial receipt cannot give an independent alternative a fresh budget.
     wrong = base + ':remainder-quantity:' + str(receipt['plan']['steps'][0]['threshold'] - 1)
@@ -1090,3 +1117,260 @@ def test_unplaced_capital_deadline_uses_selection_budget(tmp_path):
         dict(plan_id=key, reason='plan_failure_budget', failures=2))
     assert not funding_history_issues(initial, [record], final)
     assert key not in initial['failures']
+
+
+@pytest.mark.parametrize('mode', ['output', 'craft'])
+@pytest.mark.parametrize('kit_failures', [0, 1])
+def test_selected_coal_kit_counts_ordinary_failures(tmp_path, mode, kit_failures):
+    from test_coal_kit_funding import Backend, controller
+
+    loop = controller(Backend(mode), tmp_path, solid_science_policy=True)
+    loop._observe()
+    initial = asdict(loop.memory)
+    record = loop.step()
+    final = asdict(loop.memory)
+    assert record['verified']
+    plan = Plan.from_dict(next(e['definition'] for e in record['history'] if e['kind'] == 'plan_committed'))
+    step = plan.steps[0]
+    ordinary = f"factory:{step.action}:{step.parameters.get('role', step.parameters.get('recipe'))}"
+    for budgets in (initial['failures'], record['failure_budgets'], final['failures']):
+        budgets.update({plan.id: kit_failures, ordinary: 1 - kit_failures})
+    assert not funding_history_issues(initial, [record], final)
+    for budgets in (initial['failures'], record['failure_budgets'], final['failures']):
+        budgets[ordinary] += 1
+    loop.memory.failures = final['failures']
+    assert loop._plan_failure_count(plan) == 2
+    assert funding_history_issues(initial, [record], final) == ['solid_funding_ordinary_frontier_unproven']
+    # If a later copy supplied the budget and was discarded, the surviving
+    # selected definition cannot prove that copy's ordinary step.
+    diagnostics = record['planning_diagnostics']
+    diagnostics['generated_plan_ids'].append(plan.id)
+    diagnostics['eligible_plan_ids'].append(plan.id)
+    diagnostics['duplicate_plan_ids'].append(plan.id)
+    assert not funding_history_issues(initial, [record], final)
+
+
+def test_coal_kit_commit_and_continuation(tmp_path):
+    from test_coal_kit_funding import Backend, controller
+
+    loop = controller(Backend('craft'), tmp_path, solid_science_policy=True)
+    loop._observe()
+    initial = asdict(loop.memory)
+    rows = [loop.step(), loop.step()]
+    final = asdict(loop.memory)
+    assert final['coal_funding']['actions'] == 2
+    assert not funding_history_issues(initial, rows, final)
+    assert funding_history_issues(initial, rows, dict(final, coal_funding=None))
+    # Continuing acquisition does not open a second project.
+    for history in (rows[0]['history'], rows[1]['history'], final['history']):
+        assert history[0]['kind'] == 'coal_kit_committed'
+        history[0]['key'] = 'wrong'
+    assert 'solid_funding_coal_transition_unproven' in funding_history_issues(initial, rows, final)
+
+
+@pytest.mark.parametrize('prepared', [False, True])
+def test_coal_kit_paid_handoff_requires_matching_bundle(tmp_path, prepared):
+    from test_coal_kit_funding import Backend, controller
+
+    backend = Backend()
+    loop = controller(backend, tmp_path, solid_science_policy=True)
+    loop._observe()
+    initial = asdict(loop.memory)
+    backend.prepared_once = prepared
+    rows = [loop.step(), loop.step()]
+    if prepared:
+        # The first observation after lost acknowledgement owns the handoff.
+        backend.prepared_once = True
+        rows.append(loop.step())
+    final = asdict(loop.memory)
+    assert final['coal_funding'] is None
+    # A new route catalog needs a separate baseline, independent of the lock.
+    baseline = [] if prepared else ['solid_funding_new_catalog_declaration_unproven']
+    assert funding_history_issues(initial, rows, final) == baseline
+    for history in (rows[-1]['history'], final['history']):
+        next(e for e in history if e['kind'] == 'coal_kit_paid_handoff')['key'] = 'wrong'
+    assert 'solid_funding_coal_transition_unproven' in funding_history_issues(initial, rows, final)
+
+
+def _add_coal_ownership(initial, record, final):
+    from test_coal_kit_funding import Backend, TARGETS, funding
+    backend = Backend('all')
+    state = backend.state
+    state.tick = state.factory['solid_routes']['tick'] = state.factory['coal_supply']['tick'] = 0
+    plan, _ = funding.candidate(state, backend.data)
+    owned = funding.start(plan, state, backend.data)
+    epoch = {k: state.factory['coal_supply'][k] for k in ('actor_index', 'surface_index', 'force_index')}
+    for checkpoint in (initial, final):
+        checkpoint.update(coal_kit_policy=True, coal_targets=TARGETS, coal_funding=deepcopy(owned),
+                          coal_epoch=deepcopy(epoch))
+    record.update(coal_kit_policy=True, coal_supply=True)
+    for observation in (record['state'], record['after_state']):
+        factory = observation['factory']
+        for name in ('solid_routes', 'coal_supply'):
+            factory[name] = dict(deepcopy(state.factory[name]), session_id=observation['session_id'],
+                                 tick=observation['tick'])
+        factory['entities'].update(state.factory['entities'])
+        observation['inventory'].update(owned['held'])
+    return owned['key']
+
+
+def test_retained_coal_kit_blocks_bill_deferral(tmp_path):
+    initial, record, final, _, _ = _capture_deferral(tmp_path, 'commit')
+    _add_coal_ownership(initial, record, final)
+    assert 'coal_funding' not in record
+    assert funding_history_issues(initial, [record], final) == ['solid_funding_ordinary_frontier_unproven']
+    del initial['coal_funding']
+    final['coal_funding'] = None
+    assert funding_history_issues(initial, [record], final)
+
+
+@pytest.mark.parametrize('reason', [
+    'kit_deadline', 'kit_action_budget', 'kit_build_failure_budget', 'kit_bundle_changed',
+])
+def test_coal_release_evicts_receipt_before_bill_deferral(tmp_path, reason):
+    from jev_factorio.planning import coal_funding
+    from jev_factorio.planning.coal_supply import source_project
+
+    initial, record, final, base, _ = _capture_deferral(tmp_path, 'commit')
+    key = _add_coal_ownership(initial, record, final)
+    tick = record['state']['tick']
+    owned = initial['coal_funding']
+    if reason == 'kit_deadline':
+        owned['deadline_tick'] = tick
+    elif reason == 'kit_action_budget':
+        owned['actions'] = coal_funding.MAX_ACTIONS
+    elif reason == 'kit_build_failure_budget':
+        for budgets in (initial['failures'], record['failure_budgets'], final['failures']):
+            budgets[source_project('alpha', 'chest')] = 2
+    else:
+        for row in owned['bundle'].values():
+            row['layout'] = 'previous-layout'
+    final['coal_funding'] = None
+    final['failures'][key] = record['failure_budgets'][key] = 2
+    event = dict(kind='coal_kit_abandoned', key=key, reason=reason, tick=tick)
+    history = final['history']
+    index = next(i for i, e in enumerate(history) if e['kind'] == 'plan_committed')
+    history.insert(index, event)
+    final['history'] = history[-64:]
+    record['history'] = deepcopy(history[-8:])
+    # The first observation, not the subsequent commit, now evicts the receipt.
+    d = record['planning_diagnostics']
+    for field in ('generated_plan_ids', 'eligible_plan_ids', 'deferred_plan_ids'):
+        d[field][d[field].index(base + ':remainder-quantity:3')] = base
+    assert not funding_history_issues(initial, [record], final)
+    if reason == 'kit_deadline':
+        initial['coal_epoch']['actor_index'] += 1
+        assert funding_history_issues(initial, [record], final)
+        initial['coal_epoch']['actor_index'] -= 1
+        owned['deadline_tick'] += 1
+    else:
+        for events in (record['history'], final['history']):
+            next(e for e in events if e['kind'] == 'coal_kit_abandoned')['reason'] = 'kit_deadline'
+    assert 'solid_funding_coal_transition_unproven' in funding_history_issues(initial, [record], final)
+
+
+@pytest.mark.parametrize('early', [True, False])
+@pytest.mark.parametrize('dispatch', [True, False])
+def test_expired_coal_kit_budget_at_selection(tmp_path, early, dispatch):
+    from test_coal_kit_funding import Backend, controller
+    from test_coal_funding_ownership_composition import advance_past_deadline
+    from jev_factorio.operational_safety import StoragePressure
+
+    backend = Backend('craft')
+    loop = controller(backend, tmp_path, solid_science_policy=True)
+    assert loop.step()['verified']
+    kit = next(p for p in loop._compile_candidates(loop._observe())[0] if p.id.startswith('coal-kit:'))
+    craft = Plan('ordinary-gears', 'rocket_launch', 'Ordinary production', (
+        Step('factory_craft', 'inventory', 'iron-gear-wheel',
+             backend.state.inventory.get('iron-gear-wheel', 0) + 1,
+             costs={'iron-plate': 2}, parameters={'recipe': 'iron-gear-wheel', 'batches': 1}),))
+    initial = asdict(loop.memory)
+    loop._work_candidates = lambda snapshot: ([craft, kit], '')
+    loop._fallback_plan = lambda plans: craft
+
+    def before_observe():
+        if early or loop.memory.active_plan:
+            advance_past_deadline(backend, initial['coal_funding'])
+
+    def execute(action, parameters):
+        if not dispatch:
+            raise StoragePressure()
+        assert action == 'factory_craft' and parameters['recipe'] == 'iron-gear-wheel'
+        backend.state.inventory['iron-plate'] -= 2
+        backend.state.inventory['iron-gear-wheel'] = craft.steps[0].threshold
+        backend.advance()
+        return 'crafted'
+
+    backend.before_observe = before_observe
+    backend.execute = execute
+    record = loop.step()
+    final = asdict(loop.memory)
+    assert record['verified'] is dispatch
+    assert final['coal_funding'] is None
+    assert record['failure_budgets'] == {kit.id: 2}
+    assert not funding_history_issues(initial, [record], final)
+    d = record['planning_diagnostics']
+    if early:
+        assert d['failure_budget_rejections'][0]['plan_id'] == kit.id
+        d['failure_budget_rejections'].clear()
+        d['eligible_plan_ids'].append(kit.id)
+        d['ranked_plan_ids'].append(kit.id)
+        d['candidate_frontier'].append(dict(id=kit.id, sha256=fingerprint(kit.to_dict())))
+        assert funding_history_issues(initial, [record], final) == ['solid_funding_ordinary_frontier_unproven']
+    else:
+        assert kit.id in d['eligible_plan_ids']
+    history = final['history']
+    release = next(i for i, e in enumerate(history) if e['kind'] == 'coal_kit_abandoned')
+    commit = next(i for i, e in enumerate(history) if e.get('plan') == craft.id and e['kind'] == 'plan_committed')
+    history[release], history[commit] = history[commit], history[release]
+    record['history'] = history[-8:]
+    assert 'solid_funding_coal_transition_unproven' in funding_history_issues(initial, [record], final)
+
+
+def test_pending_coal_kit_defers_expiry_until_reconciled(tmp_path):
+    from test_coal_kit_funding import Backend, controller
+    from test_coal_funding_ownership_composition import advance_past_deadline
+
+    backend = Backend()
+    backend.lose_kit_ack = True
+    loop = controller(backend, tmp_path, solid_science_policy=True)
+    loop._observe()
+    initial = asdict(loop.memory)
+    rows = [loop.step()]
+    assert loop.memory.pending
+    advance_past_deadline(backend, loop.memory.coal_funding)
+    rows.append(loop.step())
+    assert rows[-1]['verified'] and loop.memory.coal_funding
+    rows.append(loop.step())
+    final = asdict(loop.memory)
+    assert final['coal_funding'] is None
+    assert not funding_history_issues(initial, rows, final)
+    release = rows[-1]['history'][-1]
+    assert release['kind'] == 'coal_kit_abandoned'
+    rows[-2]['history'].append(release)
+    rows[-2]['failure_budgets'] = rows[-1]['failure_budgets']
+    assert 'solid_funding_coal_transition_unproven' in funding_history_issues(initial, rows, final)
+
+
+def test_selected_coal_kit_expires_before_dispatch(tmp_path):
+    from test_coal_kit_funding import Backend, controller
+    from test_coal_funding_ownership_composition import advance_past_deadline
+
+    backend = Backend()
+    loop = controller(backend, tmp_path, solid_science_policy=True)
+    loop._observe()
+    initial = asdict(loop.memory)
+
+    def expire_on_next_observation():
+        if loop.memory.coal_funding:
+            advance_past_deadline(backend, loop.memory.coal_funding)
+
+    backend.before_observe = expire_on_next_observation
+    row = loop.step()
+    final = asdict(loop.memory)
+    key = row['decision']['plan_id']
+    assert [e['kind'] for e in row['history'][-2:]] == ['coal_kit_abandoned', 'plan_failed']
+    assert final['failures'][key] == 3 and final['coal_funding'] is None
+    assert not funding_history_issues(initial, [row], final)
+    row['failure_budgets'][key] = final['failures'][key] = 2
+    assert 'solid_funding_coal_transition_unproven' in funding_history_issues(initial, [row], final)
