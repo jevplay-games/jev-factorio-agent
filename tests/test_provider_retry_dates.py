@@ -150,6 +150,7 @@ def test_slow_failure_with_timezone_free_date_uses_receipt_time(tmp_path, asynch
     from test_provider_slow_failure import Clock as SlowClock, SlowAsyncClient, SlowClient, invoke
 
     clock = SlowClock()
+    # The response arrives at 1100; the obsolete date denotes 1250 UTC.
     client = (SlowAsyncClient if asynchronous else SlowClient)(
         clock, "Thu Jan  1 00:20:50 1970"
     )
