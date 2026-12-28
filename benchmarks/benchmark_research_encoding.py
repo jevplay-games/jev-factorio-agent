@@ -56,15 +56,27 @@ def benchmark(samples=50):
                     cpu.append(time.process_time_ns()-cstart);wall.append(time.perf_counter_ns()-start)
                 sink.finish()
                 writer_counts = dict(counts)
-                # Verification still uses the independent full-event encoder.
-                assert log.verify_run(path)['complete']
+                # Keep independent verification outside the writer instrumentation.
+                json.dumps,os.fsync=dumps,sync
+                verified = log.verify_run(path)
+                if verified.get('complete') is not True or verified.get('event_count') != samples + 2:
+                    raise RuntimeError(f'{name}: incomplete run or unexpected event count')
                 content=tuple((path/f).read_bytes() for f in ('manifest.json','events.jsonl','integrity.json'))
                 contents.append(content)
                 arms[name]={'wall_ns':distribution(wall),'process_cpu_ns':distribution(cpu),
-                    'counts':writer_counts,'event_bytes':len(content[1]),'events':samples+2}
+                    'counts':writer_counts,'event_bytes':len(content[1]),'events':verified['event_count']}
                 json.dumps,os.fsync=dumps,sync
-        assert contents[0]==contents[1]
-        assert arms['reference_v1']['counts']['file_sync']==arms['reused_value_bytes']['counts']['file_sync']
+        if contents[0] != contents[1]:
+            raise RuntimeError('Matched writer artifacts differ')
+        reference_counts = arms['reference_v1']['counts']
+        reused_counts = arms['reused_value_bytes']['counts']
+        if (reference_counts['payload_serializations'] != 2 * samples or
+                reused_counts['payload_serializations'] != samples):
+            raise RuntimeError('Unexpected payload serialization counts')
+        if (reference_counts['file_sync'] <= 0 or reused_counts['file_sync'] <= 0 or
+                reference_counts['file_sync'] != reused_counts['file_sync'] or
+                reference_counts['directory_sync'] != reused_counts['directory_sync']):
+            raise RuntimeError('Matched writer sync counts differ or file sync is absent')
         return {'schema':1,'evidence_kind':'matched_local_durable_writer_fixture',
             'samples_per_arm':samples,'arms':arms,'all_artifact_bytes_equal':True,
             'authoritative_sync_barriers_equal':True,'native_speedup_inferred':False,

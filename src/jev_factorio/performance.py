@@ -170,7 +170,7 @@ def _validate_performance_record(row: dict) -> tuple[dict, list[tuple[str, int]]
         _validate_call_table(cpu_calls, cpu=True)
         for name, value in cpu_calls.items():
             if name not in calls or value['count'] > calls[name]['count']:
-                raise ValueError('CPU call count exceeds corresponding wall calls')
+                raise ValueError('CPU samples exceed corresponding wall samples')
     if 'cpu_clock' in metrics and metrics['cpu_clock'] != CPU_CLOCK:
         raise ValueError('Unsupported CPU clock')
 
@@ -178,6 +178,10 @@ def _validate_performance_record(row: dict) -> tuple[dict, list[tuple[str, int]]
     if 'checkpoint_operations' in metrics:
         _validate_counter_table(checkpoint_operations, CHECKPOINT_OPERATION_COUNTS,
                                 'checkpoint operation')
+        checkpoint_count = sum(checkpoints.get(status, 0) for status in CHECKPOINT_STATUSES)
+        for field in ('measured_calls', 'io_measured_calls', 'phase_fields_present_calls'):
+            if checkpoint_operations.get(field, 0) > checkpoint_count:
+                raise ValueError('Checkpoint coverage exceeds checkpoint count')
 
     events = row['phases']
     if type(events) is not list:

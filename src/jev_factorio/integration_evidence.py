@@ -31,7 +31,7 @@ from .solid_funding_evidence import funding_history_issues
 from .planning import capital
 from .telemetry import validate_phase
 
-SCHEMA = 'jev-factorio.integration-evidence.v1'
+SCHEMA = 'jev-factorio.integration-evidence.v2'
 TRIAL_SCHEMA = 'jev-factorio.integration-trial.v1'
 TRIAL_SCHEMA_V2 = 'jev-factorio.integration-trial.v2'
 TRIAL_SCHEMA_V3 = 'jev-factorio.integration-trial.v3'
@@ -249,6 +249,11 @@ def _identity(row):
     return {key: row.get(key) for key in ('session_id', 'world_kind', 'process_id', 'execution_id',
              'run_id', 'segment_id', 'policy', 'target', 'requested_model', 'code_revision',
              'acceptance_configuration', 'campaign_treatment')}
+
+
+def _invocation_identifiers(row):
+    return {key: row.get(key) for key in
+            ('session_id', 'process_id', 'execution_id', 'run_id', 'segment_id')}
 
 
 def valid_input_validation_failure(value: object) -> bool:
@@ -1375,7 +1380,7 @@ def analyze_rows(rows: list[dict], trial: dict, initial: dict, final: dict) -> d
     return {
         'schema': SCHEMA, 'trial_sha256': sha256(canonical(trial)),
         'evidence_sha256': evidence_hash.hexdigest(),
-        'invocation_sha256': sha256(canonical(_identity(rows[0]))),
+        'invocation_sha256': sha256(canonical(_invocation_identifiers(rows[0]))),
         'runtime_mods_sha256': sha256(canonical(runtime_identity['mods'])) if runtime_identity is not None
                                and _valid_mods(runtime_identity['mods']) else None,
         'checkpoint_sha256': {'initial': sha256(canonical(initial)), 'final': sha256(canonical(final))},

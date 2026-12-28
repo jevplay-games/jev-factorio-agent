@@ -25,6 +25,15 @@ def _digest(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+def _unique_object(pairs: list[tuple[str, object]]) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate grant key")
+        result[key] = value
+    return result
+
+
 def _private_file(path: Path, *, maximum: int = 4096) -> bytes:
     if path.is_symlink():
         raise StepGateClosed("Owner gate file is a symlink")
@@ -253,10 +262,14 @@ class OwnerStepGate:
                                         "automatic_continuation": False})
             raise StepGateClosed("Owner grant timed out before another step")
         try:
-            decision = json.loads(_private_file(grant))
+            grant_raw = _private_file(grant)
+            decision = json.loads(grant_raw, object_pairs_hook=_unique_object)
         except (OSError, ValueError, TypeError) as error:
             raise StepGateClosed("Owner grant is unavailable or malformed") from error
-        if decision != {**identity, "decision": "continue"}:
+        expected = {**identity, "decision": "continue"}
+        if (type(decision) is not dict or decision.keys() != expected.keys()
+                or any(type(decision[key]) is not type(value) or decision[key] != value
+                       for key, value in expected.items())):
             raise StepGateClosed("Owner grant does not bind this exact step")
         self._check_lock()
         if (self._git("rev-parse", "HEAD") != self.source_commit
@@ -268,8 +281,14 @@ class OwnerStepGate:
                 or self._checkpoint(loop) != (checkpoint_sha, outcome_sha)):
             raise StepGateClosed("Owner grant lost source, checkpoint or native identity")
         self._check_lock()
+        try:
+            final_grant_raw = _private_file(grant)
+        except OSError as error:
+            raise StepGateClosed("Owner grant is unavailable after readback") from error
+        if final_grant_raw != grant_raw:
+            raise StepGateClosed("Owner grant changed after validation")
         _durable_exclusive(accepted, {**identity, "phase": "accepted_before_next_step",
-                                      "grant_sha256": _digest(_private_file(grant)),
+                                      "grant_sha256": _digest(grant_raw),
                                       "gate_wall_ns": time.perf_counter_ns() - gate_wall_start,
                                       "gate_process_cpu_ns": time.process_time_ns() - gate_cpu_start})
         return True

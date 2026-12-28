@@ -9,7 +9,8 @@ import pytest
 from jev_factorio import acceptance_io, integration_evidence as report
 from jev_factorio.solid_routes import commitment
 from jev_factorio.acceptance_io import canonical
-from integration_evidence_fixtures import evidence
+from jev_factorio.iteration_timing import validate_timing
+from integration_evidence_fixtures import evidence, timing
 
 
 def configure_output_buffers(args, enabled):
@@ -61,6 +62,23 @@ def test_invalid_checkpoint_without_publication(publication_unavailable, boundar
     checkpoint['target'] = 'wrong_target'
     with pytest.raises(ValueError, match='[Cc]heckpoint'):
         report.analyze_rows(rows, trial, initial, final)
+
+
+def test_mismatched_command_count_without_publication(publication_unavailable):
+    rows, trial, initial, final = evidence()
+    rows[4]['previous_iteration_timing']['native_io']['command_calls'] += 1
+    with pytest.raises(ValueError, match='Native operations do not reconcile'):
+        report.analyze_rows(rows, trial, initial, final)
+
+
+def test_timing_fixture_reconciles_commands_and_preserves_totals():
+    sample = timing(1)
+    validate_timing(sample)
+    assert sample['partition_complete']
+    assert sample['phases']['native_command']['calls'] == 3
+    assert sample['native_io']['request_bytes'] == 120
+    assert sample['native_io']['response_bytes'] == 300
+    assert sample['totals_ns'] == {'wall': 4000000, 'process_cpu': 400000, 'thread_cpu': 400000}
 
 
 def test_reconciled_fixture_is_still_not_native_acceptance():
@@ -533,7 +551,10 @@ def test_solid_fault_flag_must_be_explicitly_false(fault):
 
 def test_failed_iteration_is_not_a_successful_timing_sample():
     args = evidence()
-    args[0][4]['previous_iteration_timing']['status'] = 'error'
+    sample = args[0][4]['previous_iteration_timing']
+    sample['status'] = 'error'
+    sample['phases']['iteration']['failed'] = 1
+    validate_timing(sample)
     value = report.analyze_rows(*args)
     assert 'failed_iteration_timing' in value['issues']
     assert not value['measurement_checks_passed']
