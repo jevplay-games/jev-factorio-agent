@@ -97,8 +97,12 @@ def _names(value: Any, limit: int = MAX_TECHNOLOGIES) -> list[str]:
 
 
 def _count(value: Any) -> int | float | None:
-    if type(value) in (int, float) and math.isfinite(value) and value >= 0:
-        return value
+    try:
+        if type(value) in (int, float) and math.isfinite(value) and value >= 0:
+            return value
+    except OverflowError:
+        # Integers too large for float conversion are unknown, not progress.
+        pass
     return None
 
 
@@ -133,7 +137,7 @@ def parse(data: Any) -> dict:
         trigger = tech.get("trigger")
         if trigger is not None:
             trigger = {key: trigger[key] for key in ("type", "item", "entity", "fluid")
-                       if isinstance(trigger, dict) and isinstance(trigger.get(key), str) and NAME.match(trigger[key])}
+                       if isinstance(trigger, dict) and isinstance(trigger.get(key), str) and NAME.fullmatch(trigger[key])}
             count = _count(trigger and tech["trigger"].get("count"))
             if count is not None:
                 trigger["count"] = count
@@ -220,29 +224,52 @@ class Tree:
         self.path = self._ancestors(self.goals)
         self.milestones = self._milestones()
 
-    def depth(self, name: str, seen: frozenset = frozenset()) -> int:
-        if name in self._depth:
-            return self._depth[name]
+    def _walk(self, name: str, seen: frozenset, *, tier: bool) -> int:
+        """Evaluate prerequisites in recursive order without using the Python stack."""
+        cache = self._tier if tier else self._depth
+        if name in cache:
+            return cache[name]
         if name in seen or name not in self.techs:
             return 0
-        parents = [p for p in self.techs[name]["prerequisites"] if p in self.techs]
-        value = 1 + max((self.depth(p, seen | {name}) for p in parents), default=-1)
-        self._depth[name] = value
-        return value
+
+        active = set(seen)
+        stack = []
+
+        def push(node: str) -> None:
+            tech = self.techs[node]
+            if tier and tech["packs"]:
+                cache[node] = max(self.rank.get(p, 0) for p in tech["packs"])
+                return
+            active.add(node)
+            parents = (p for p in tech["prerequisites"] if p in self.techs)
+            stack.append([node, iter(parents), 0 if tier else -1])
+
+        push(name)
+        while stack:
+            node, parents, maximum = stack[-1]
+            parent = next(parents, None)
+            if parent is None:
+                cache[node] = maximum if tier else maximum + 1
+                active.remove(node)
+                stack.pop()
+                if stack:
+                    stack[-1][2] = max(stack[-1][2], cache[node])
+            elif parent in cache:
+                stack[-1][2] = max(maximum, cache[parent])
+            elif parent in active:
+                stack[-1][2] = max(maximum, 0)
+            else:
+                push(parent)
+                if parent in cache:  # A tier with its own packs has no traversal.
+                    stack[-1][2] = max(maximum, cache[parent])
+        return cache[name]
+
+    def depth(self, name: str, seen: frozenset = frozenset()) -> int:
+        return self._walk(name, seen, tier=False)
 
     def tier(self, name: str, seen: frozenset = frozenset()) -> int:
         """Index of the most advanced science pack a technology (or its trigger ancestry) needs."""
-        if name in self._tier:
-            return self._tier[name]
-        if name in seen or name not in self.techs:
-            return 0
-        tech = self.techs[name]
-        if tech["packs"]:
-            value = max(self.rank.get(p, 0) for p in tech["packs"])
-        else:
-            value = max((self.tier(p, seen | {name}) for p in tech["prerequisites"] if p in self.techs), default=0)
-        self._tier[name] = value
-        return value
+        return self._walk(name, seen, tier=True)
 
     def _finite(self, name: str) -> bool:
         return name in self.techs and not self.techs[name]["infinite"]
@@ -277,18 +304,20 @@ class Tree:
     def _milestones(self) -> list[dict]:
         """Essential technologies on the path (2.0+), else science-pack unlocks and goals (1.1)."""
         rows = {}
-        for pack in self.packs:
-            if self.unlocker[pack] is None and self.rank[pack] == 0:
-                rows[pack] = {"key": pack, "kind": "research", "title": pack_title(pack), "start": True, "depth": -1}
         keys = [t for t in self._essential() if t in self.path] or [
             t for t in self.unlocker.values() if t in self.path] + self.goals
         for name in keys:
             rows.setdefault(name, {"key": name, "kind": "research", "title": self._label(name),
                                    "depth": self._depth[name]})
+        for pack, info in self.catalog["science_packs"].items():
+            if info["from_start"]:
+                rows.setdefault(pack, {"key": pack, "kind": "research", "title": pack_title(pack),
+                                       "start": True, "depth": -1})
         return sorted(rows.values(), key=lambda r: (r["depth"], r["key"]))
 
     def _label(self, name: str) -> str:
-        packs = [pack for pack, tech in self.unlocker.items() if tech == name]
+        packs = [pack for pack, tech in self.unlocker.items() if tech == name
+                 and not self.catalog["science_packs"].get(pack, {}).get("from_start")]
         locations = self.techs[name]["locations"] if name in self.techs else []
         return pack_title(packs[0]) if packs else title(locations[0]) if locations else title(name)
 
@@ -301,7 +330,8 @@ class Tree:
                 tiers.append({"pack": pack, "title": pack_title(pack),
                               "done": sum(1 for t in members if t in researched), "total": len(members)})
         available = sorted(t for t in self.path if t not in researched
-                           and all(p in researched for p in self.techs[t]["prerequisites"] if p in self.techs))
+                           and all(p in self.catalog["technologies"] and p in researched
+                                   for p in self.techs[t]["prerequisites"]))
         milestones = []
         for row in self.milestones:
             row = {k: v for k, v in row.items() if k != "depth"}
@@ -311,7 +341,8 @@ class Tree:
             milestones.append(row)
         now = None
         if current is None and allow_trigger:
-            triggers = [name for name in available if self.techs[name]["trigger"] is not None]
+            triggers = [name for name in available
+                        if self.techs[name]["trigger"] and self.techs[name]["trigger"].get("type")]
             if triggers:
                 current = min(triggers, key=lambda name: (self._depth[name], name))
                 progress = None  # Eligibility does not establish trigger progress.
@@ -335,7 +366,21 @@ def read(path: Path) -> dict:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_BYTES:
             raise ValueError("Research catalog is not a bounded regular file")
-        return parse(json.loads(stream.read(MAX_BYTES + 1)))
+        raw = json.loads(stream.read(MAX_BYTES + 1))
+        catalog = parse(raw)
+        # parse retains its historical normalization of unrecognized current
+        # topics to None. At the sidecar boundary, do not mistake that loss of
+        # information for an idle force and infer a trigger. An absent current
+        # is also how older Lua exports represent nil.
+        state = raw.get("state")
+        if catalog["state"] is not None and isinstance(state, dict):
+            current = state.get("current")
+            researched = _names(state.get("researched", []))
+            if (any(name not in catalog["technologies"] for name in researched)
+                    or (current is not None and
+                        (not isinstance(current, str) or current not in catalog["technologies"]))):
+                catalog["state"] = None
+        return catalog
 
 
 def main(argv: list[str] | None = None) -> int:

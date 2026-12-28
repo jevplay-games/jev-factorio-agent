@@ -102,3 +102,18 @@ def test_supplied_malformed_rate_is_not_used(setup_consumer, invalid):
     observe(state, role, history, 900, 1)
     assert rate(state, role) == pytest.approx(2 / 900)
     assert reserve(state, data, role) > 0
+
+
+def test_recovered_rate_remains_bound_to_current_consumer(setup_consumer):
+    state, data, role, history = setup_consumer
+    for tick, stock in ((0, HUGE), (300, HUGE - 1), (600, 1)):
+        summary = observe(state, role, history, tick, stock)
+    assert summary['eligible_consumers'] == 0
+    for tick, stock in ((900, 3), (1200, 2), (1500, 1)):
+        summary = observe(state, role, history, tick, stock)
+    assert summary['eligible_consumers'] >= 1
+    assert rate(state, role) == pytest.approx(2 / 600)
+    assert reserve(state, data, role) > 0
+    state.factory['entities'][role]['fuel']['coal'] = 0
+    assert rate(state, role) is None
+    assert reserve(state, data, role) == 0

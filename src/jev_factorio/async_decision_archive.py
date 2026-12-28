@@ -298,15 +298,17 @@ def _validate_record(value: Any) -> dict:
             or not _is_hash(selector.get("frontier_sha256"))):
         raise AsyncDecisionArchiveError("Async decision selector context is malformed")
     for name in ("candidate_plans", "offered_plans"):
-        if (any(type(plan) is not dict for plan in selector[name])
-                or len({plan.get("id") for plan in selector[name]}) != len(selector[name])):
+        plans = selector[name]
+        if (not plans or any(type(plan) is not dict
+                             or type(plan.get("id")) is not str or not plan["id"]
+                             for plan in plans)
+                or len({plan["id"] for plan in plans}) != len(plans)):
             raise AsyncDecisionArchiveError("Async decision candidate plan binding is malformed")
-    candidate_ids = {plan.get("id") for plan in selector["candidate_plans"]}
-    offered_ids = {plan.get("id") for plan in selector["offered_plans"]}
-    if (not candidate_ids or not offered_ids or not offered_ids <= candidate_ids
-            or any(type(plan.get("id")) is not str or not plan["id"]
-                   for plan in selector["candidate_plans"])):
-        raise AsyncDecisionArchiveError("Async decision offered candidates are not bound")
+    candidates = {plan["id"]: plan for plan in selector["candidate_plans"]}
+    for offered in selector["offered_plans"]:
+        candidate = candidates.get(offered["id"])
+        if candidate is None or _canonical(offered) != _canonical(candidate):
+            raise AsyncDecisionArchiveError("Async decision offered candidates are not bound")
     payload_bytes = _canonical(provider["payload"])
     payload_digest = hashlib.sha256(payload_bytes).hexdigest()
     if payload_digest != provider["payload_sha256"]:
@@ -412,6 +414,7 @@ class AsyncDecisionArchive:
                 })
                 or (disposition == "selected"
                     and (wal_state, wal_phase) != ("consumed", "response_received"))
+                or (disposition == "cancelled_before_send" and wal_phase == "response_received")
                 or (disposition == "selected"
                     and (type(selected_plan_id) is not str or not selected_plan_id
                          or not _is_hash(selected_plan_sha256)))
@@ -464,6 +467,8 @@ class AsyncDecisionArchive:
                 or (value.get("disposition") == "selected"
                     and (value.get("wal_state"), value.get("wal_phase"))
                     != ("consumed", "response_received"))
+                or (value.get("disposition") == "cancelled_before_send"
+                    and value.get("wal_phase") == "response_received")
                 or (value.get("disposition") == "selected"
                     and (type(value.get("selected_plan_id")) is not str
                          or not value["selected_plan_id"]

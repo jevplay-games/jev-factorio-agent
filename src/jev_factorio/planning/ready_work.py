@@ -22,7 +22,8 @@ from .productive_work import productive_work
 
 class ReadyWorkPlanner(EconomicProduction, FactoryPlanner):
     def __init__(self, catalog: Catalog, snapshot: GameSnapshot, goal: str,
-                 collection_batch: int = 10, max_candidates: int = 8) -> None:
+                 collection_batch: int = 10, max_candidates: int = 8, *,
+                 _decision_ledger: SupplyLedger | None = None) -> None:
         super().__init__(catalog, snapshot, goal)
         if type(collection_batch) is not int or not 1 <= collection_batch <= 50:
             raise ValueError("Collection batch must be an integer in [1, 50]")
@@ -34,7 +35,8 @@ class ReadyWorkPlanner(EconomicProduction, FactoryPlanner):
         self.targets: dict[str, int] = {}
         self.raw_targets: dict[str, int] = {}
         self.demands: dict[str, int] = {}
-        self.ledger = SupplyLedger.capture(snapshot, catalog)
+        self.ledger = (_decision_ledger if _decision_ledger is not None
+                       else SupplyLedger.capture(snapshot, catalog))
         self.speculative = False
         self.allow_service_visits = True
 
@@ -212,13 +214,19 @@ class ReadyWorkPlanner(EconomicProduction, FactoryPlanner):
                 for role, machine in sorted(self.entities.items()):
                     if role in network_sources:
                         continue  # The batch-wait fallback obeys the same source lock.
+                    if 'successors' in self.factory:
+                        from ..successors import private_output
+                        if private_output(role, self.snapshot):
+                            continue  # Successor collections require its dedicated planner.
                     available = machine.get("output", {}).get(item, 0)
                     if available and role != plan.steps[0].parameters["role"]:
                         alternative = self._batch_collection(
                             self._transfer(role, item, min(missing, available), extracting=True),
                             amount,
                         )
-                        if alternative.steps[0].action == "factory_extract":
+                        step = alternative.steps[0]
+                        if (step.action == "factory_extract" and step.allowed(self.snapshot)
+                                and not step.satisfied(self.snapshot)):
                             return alternative
             return batched
         return plan

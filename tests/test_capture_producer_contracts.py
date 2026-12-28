@@ -21,7 +21,7 @@ from jev_factorio.state import GameSnapshot
 from jev_factorio.planning.connection_identity import PREFIX, connection_key
 from integration_evidence_fixtures import evidence
 from input_routes_fixtures import SOURCE as INPUT_SOURCE, fixture as input_route_fixture, full as full_input_route
-from test_complete_capture import test_complete_capture_v2_admission_roundtrip as prepare_complete_fixture
+from test_complete_capture import seed_complete_trial as prepare_complete_fixture
 from test_solid_route_integration import Backend as SolidBackend, native_catalog
 
 

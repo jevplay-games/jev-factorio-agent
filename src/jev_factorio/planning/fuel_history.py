@@ -7,8 +7,9 @@ reservations, receipt checks and native preconditions still own every transfer.
 """
 from __future__ import annotations
 
-import math
 from collections import deque
+
+from .service_policy import position
 
 MAX_ENTITIES = 512
 MAX_CONSUMERS = 64
@@ -18,15 +19,6 @@ MIN_SPAN_TICKS = 600
 MAX_GAP_TICKS = 7200
 BASIS = 'observed_inventory_depletion_proxy_not_attributed_native_burn'
 BURNERS = {'burner-inserter', 'burner-mining-drill'}
-
-
-def _finite_number(value) -> bool:
-    if type(value) not in {int, float}:
-        return False
-    try:
-        return math.isfinite(value)
-    except OverflowError:
-        return False
 
 
 def context(snapshot) -> tuple | None:
@@ -49,7 +41,7 @@ def _owned_samples(snapshot) -> dict | None:
     for role, machine in entities.items():
         if not isinstance(machine, dict):
             continue
-        burner = machine.get('name') in BURNERS
+        burner = isinstance(machine.get('name'), str) and machine['name'] in BURNERS
         # The boiler is tracked only through its canonical campaign role. Do
         # not let another boiler-shaped entity or an alias add a second sample
         # to the power-service estimate.
@@ -60,14 +52,26 @@ def _owned_samples(snapshot) -> dict | None:
         point = machine.get('position')
         if (type(unit) is not int or unit <= 0 or not isinstance(fuel, dict)
                 or type(fuel.get('coal', 0)) is not int or fuel.get('coal', 0) < 0
-                or not isinstance(point, dict)
-                or any(not _finite_number(point.get(k)) for k in ('x', 'y'))):
+                or not isinstance(point, dict) or position(point) is None):
             return None
         value = (machine['name'], point['x'], point['y'], fuel.get('coal', 0))
         if unit in result and result[unit] != value:
             return None  # An alias is not a second independent measurement.
         result[unit] = value
         if len(result) > MAX_CONSUMERS:
+            return None
+    # Check every alias of a tracked unit, including rows with another type.
+    for machine in entities.values():
+        if not isinstance(machine, dict):
+            continue
+        unit = machine.get('unit_number')
+        if type(unit) is not int or unit not in result:
+            continue
+        fuel, point = machine.get('fuel'), machine.get('position')
+        if (not isinstance(fuel, dict) or type(fuel.get('coal', 0)) is not int
+                or not isinstance(point, dict) or position(point) is None
+                or (machine.get('name'), point['x'], point['y'], fuel.get('coal', 0))
+                != result[unit]):
             return None
     return result
 
@@ -78,10 +82,12 @@ class FuelHistory:
         self._context: tuple | None = None
         self._tick: int | None = None
         self._samples: dict[int, tuple[tuple, deque]] = {}
+        self._observations: dict[int, tuple[int, int]] = {}
 
     def clear(self) -> None:
         self._context, self._tick = None, None
         self._samples.clear()
+        self._observations.clear()
 
     def observe(self, snapshot, *, ambiguous: bool = False) -> dict:
         identity = context(snapshot)
@@ -93,29 +99,31 @@ class FuelHistory:
         if values is not None and not ambiguous:
             self._context, self._tick = identity, snapshot.tick
             self._samples = {unit: row for unit, row in self._samples.items() if unit in values}
+            self._observations = {unit: row for unit, row in self._observations.items() if unit in values}
             for unit, value in values.items():
                 fingerprint, fuel = value[:3], value[3]
                 previous = self._samples.get(unit)
                 samples = previous[1] if previous and previous[0] == fingerprint else deque(maxlen=MAX_SAMPLES)
-                if samples and (fuel > samples[-1][1] or fuel == 0
-                                or snapshot.tick == samples[-1][0] and fuel != samples[-1][1]):
+                last = self._observations.get(unit) if previous and previous[0] == fingerprint else None
+                if last and (fuel > last[1] or fuel == 0
+                             or snapshot.tick == last[0] and fuel != last[1]):
                     samples.clear()  # Refill/reset/censored depletion: start a new window.
                 if not samples or snapshot.tick - samples[-1][0] >= MIN_SAMPLE_TICKS:
                     samples.append((snapshot.tick, fuel))
                 self._samples[unit] = (fingerprint, samples)
+                self._observations[unit] = (snapshot.tick, fuel)
                 span = samples[-1][0] - samples[0][0]
                 drops = sum(left[1] > right[1] for left, right in zip(samples, list(samples)[1:]))
                 if span >= MIN_SPAN_TICKS and drops >= 2 and fuel > 0:
                     depletion = samples[0][1] - samples[-1][1]
-                    # The consumer accepts at most one coal per tick. Compare
-                    # integers before division so oversized evidence cannot
-                    # overflow while converting to a float.
+                    # Bound the integer before division to avoid float overflow.
                     if depletion > span:
                         samples.clear()
                         samples.append((snapshot.tick, fuel))
                     else:
                         rates[unit] = {'rate_per_tick': depletion / span,
-                                       'span_ticks': span, 'samples': len(samples)}
+                                       'span_ticks': span, 'samples': len(samples),
+                                       'consumer': value}
         snapshot._fuel_service_history = {'schema': 1, 'context': identity,
                                           'observed_tick': snapshot.tick,
                                           'basis': BASIS, 'rates': rates}
@@ -130,12 +138,16 @@ def estimated_rate(snapshot, unit: int) -> float | None:
             or evidence.get('context') != identity or evidence.get('observed_tick') != snapshot.tick
             or evidence.get('basis') != BASIS or not isinstance(evidence.get('rates'), dict)):
         return None
+    values = _owned_samples(snapshot)
+    if type(unit) is not int or values is None or unit not in values:
+        return None
     row = evidence['rates'].get(unit)
-    if (not isinstance(row, dict) or type(row.get('samples')) is not int
+    if (not isinstance(row, dict) or row.get('consumer') != values[unit]
+            or type(row.get('samples')) is not int
             or not 3 <= row['samples'] <= MAX_SAMPLES
             or type(row.get('span_ticks')) is not int
             or not MIN_SPAN_TICKS <= row['span_ticks'] <= MAX_GAP_TICKS * MAX_SAMPLES
-            or not _finite_number(row.get('rate_per_tick'))
+            or type(row.get('rate_per_tick')) not in {int, float}
             or not 0 < row['rate_per_tick'] <= 1):
         return None
     return float(row['rate_per_tick'])

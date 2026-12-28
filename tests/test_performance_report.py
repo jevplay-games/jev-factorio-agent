@@ -121,6 +121,7 @@ def test_malformed_records_do_not_silently_disappear(tmp_path, corruption):
 def test_report_does_not_add_nested_durations_as_wall_time(tmp_path):
     record = make_record()
     record['performance']['calls']['observation']['total_ns'] = 100
+    record['performance']['calls']['observation']['max_ns'] = 100
     record['performance']['calls']['model_response'] = {
         'count': 1, 'failed': 0, 'total_ns': 70, 'max_ns': 70}
     path=tmp_path/'log.jsonl';path.write_text(json.dumps(record)+'\n')
