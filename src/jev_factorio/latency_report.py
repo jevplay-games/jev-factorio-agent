@@ -182,6 +182,7 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                                     allow_incomplete=allow_incomplete)
     samples = defaultdict(list)
     counts = defaultdict(int)
+    observed_labels = set()
     records = legacy = incomplete = 0
     identity = source = source_digest = source_dirty = previous_record_time = None
     profiles_seen = partitions_seen = native_profiles_seen = 0
@@ -331,11 +332,10 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                                 if exclusive in values and inclusive in values and values[exclusive] > values[inclusive]:
                                     raise ValueError('Exclusive duration exceeds inclusive duration')
                             prefix = 'observation_' + group + ':' + name
+                            observed_labels.add(prefix)
                             for key, metric in LABEL_METRICS.items():
                                 if label_timings_available and key in values:
                                     samples[prefix + ':' + metric].append(values[key])
-                                else:
-                                    counts[prefix + ':' + metric + ':unavailable'] += 1
                             counts[prefix + ':count'] += count
                             counts[prefix + ':failed'] += failed
                             for key in ('max_ns', 'request_bytes', 'response_bytes'):
@@ -447,6 +447,12 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
     for stage in NATIVE_STAGES:
         counts['observation_native_stage:' + stage + ':unavailable'] = (
             profiles_seen - counts['observation_native_stage:' + stage + ':available'])
+    for prefix in observed_labels:
+        for metric in LABEL_METRICS.values():
+            key = prefix + ':' + metric
+            unavailable = profiles_seen - len(samples.get(key, ()))
+            if unavailable:
+                counts[key + ':unavailable'] = unavailable
     return {'schema': 1, 'records': records, 'source_commit': source,
             'source_sha256': source_digest, 'source_dirty': source_dirty,
             'iteration_timing': {'complete_iterations': timed_iterations,

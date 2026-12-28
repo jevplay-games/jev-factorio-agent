@@ -133,6 +133,26 @@ def test_label_aggregates_nested_repeated_failed_and_legacy(tmp_path):
     assert 'private-' not in json.dumps(result) and 'sensitive' not in json.dumps(result)
 
 
+@pytest.mark.parametrize('group,label', [('calls', 'other'), ('subcalls', 'entities')])
+@pytest.mark.parametrize('missing', ['table', 'label'])
+@pytest.mark.parametrize('reverse', [False, True])
+def test_absent_label_and_table_count_as_unavailable(tmp_path, group, label, missing, reverse):
+    row = record()
+    present = {'schema': 1, 'total_ns': 10, group: {label: {
+        'count': 1, 'total_ns': 0, 'exclusive_ns': 0,
+        'process_cpu_ns': 0, 'exclusive_process_cpu_ns': 0}}}
+    absent = {'schema': 1, 'total_ns': 10}
+    if missing == 'label':
+        absent[group] = {}
+    row['observation_profiles'] = [present, absent][:: -1 if reverse else 1]
+    result = analyze(write(tmp_path/'log', [row]))
+    for metric in ('inclusive_aggregate', 'exclusive_aggregate',
+                   'process_cpu_aggregate', 'exclusive_process_cpu_aggregate'):
+        key = f'observation_{group}:{label}:{metric}'
+        assert result['distributions'][key] == distribution([0])
+        assert result['counts'][key + ':unavailable'] == 1
+
+
 @pytest.mark.parametrize('field,value', [
     ('exclusive_ns', -1), ('exclusive_ns', True), ('exclusive_ns', 10**15+1),
     ('exclusive_ns', 21), ('process_cpu_ns', '1'), ('exclusive_process_cpu_ns', 11),

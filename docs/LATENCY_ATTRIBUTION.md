@@ -91,7 +91,9 @@ The report excludes all label timings from that profile, counts each present
 table as incomplete for every metric, and retains call, failure and byte counts.
 Legacy profiles without an attribution schema still contribute supplied timings.
 
-The per-label `unavailable` counts cover missing and excluded timings. Per-group
+For each label seen in any profile, per-label `unavailable` counts include every
+profile without an eligible sample, including missing tables, absent labels,
+missing fields, and excluded timings. Per-group
 `complete_profiles`, `incomplete_profiles`, and `missing_profiles` distinguish
 complete tables, partial tables, and absent tables for each metric. An absent
 label or missing field is not a measured zero; a zero from an eligible profile is a sample.
