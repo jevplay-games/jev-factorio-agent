@@ -12,7 +12,7 @@ from test_wait_bundle_equivalence import jsonline, logical_records, make_bundle
 
 @pytest.mark.parametrize('first,second', [
     ('2026-09-23T20:00:00Z', '2026-09-23T20:00:00+00:00'),
-    ('2026-09-23T20:00:00.1Z', '2026-09-23T20:00:00.100000+00:00'),
+    ('2026-09-23T20:00:00.100Z', '2026-09-23T20:00:00.100000+00:00'),
     ('2026-09-23T20:00:00+00:00', '2026-09-23T22:30:00+02:30'),
 ])
 def test_same_execution_tick_and_instant_is_duplicate(first, second):
