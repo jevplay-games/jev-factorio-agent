@@ -40,6 +40,9 @@ objects, malformed lists and missing pinned drills still fail before publication
 no legacy fallback occurs. A privacy-scrubbed native envelope is replayed offline by
 `tests/test_atomic_native_empty_sequences.py`. This establishes the empty-world
 wire contract, not paid gameplay, performance or complete native acceptance.
+The researched sequence accepts up to the catalog limit of 5,000 distinct names;
+duplicates and larger sequences fail before publication. Existing envelope byte
+limits and other map bounds still apply.
 
 The FLE actor-state RPC, standalone fair-control RPC, actor/chest inventory
 helpers, broad FLE entity conversion and water/oil `nearest` helpers are absent
