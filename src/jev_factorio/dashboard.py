@@ -1112,7 +1112,13 @@ class Monitor:
             catalog = research_catalog.read(self.research_path)
             self.research_tree, self.research_state = research_catalog.Tree(catalog), catalog["state"]
             self.research_status = "ok"
-        except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        except OSError:
+            # A transient read failure says nothing about the file contents.
+            # Retry even if its identity is unchanged on the next poll.
+            self.research_identity = None
+            self.research_tree, self.research_state = None, None
+            self.research_status = "invalid"
+        except (ValueError, TypeError, KeyError, RecursionError):
             self.research_tree, self.research_state = None, None
             self.research_status = "invalid"
 
