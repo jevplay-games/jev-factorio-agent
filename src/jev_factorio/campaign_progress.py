@@ -30,6 +30,19 @@ class ReplenishmentHistory:
         self._seen = deque(maxlen=4096)
         self.research = None
         self._last_tick = None
+        self._lab_unit = None
+
+    def _bind_lab(self, snapshot):
+        entities = snapshot.factory.get("entities")
+        lab = entities.get("utility:lab") if isinstance(entities, dict) else None
+        unit = lab.get("unit_number") if isinstance(lab, dict) else None
+        if type(unit) is not int or unit <= 0:
+            unit = None
+        if unit is None or unit != self._lab_unit:
+            self.pending.clear()
+            self.samples.clear()
+        self._lab_unit = unit
+        return unit is not None
 
     def _advance_tick(self, tick):
         if self._last_tick is not None and tick < self._last_tick:
@@ -43,11 +56,15 @@ class ReplenishmentHistory:
             self.session = snapshot.session_id
             self.pending.clear(); self.samples.clear(); self.deliveries.clear(); self._seen.clear()
             self._last_tick = None
+            self._lab_unit = None
         self._advance_tick(snapshot.tick)
+        lab_known = self._bind_lab(snapshot)
         research = snapshot.factory.get("research", "")
         if self.research != research:
             self.pending.clear()
             self.research = research
+        if not lab_known:
+            return self.evidence(snapshot.tick)
         rows = research_schedule(snapshot, catalog)
         needed = {row["item"] for row in rows if row["due"]}
         self.pending = {item: start for item, start in self.pending.items()
@@ -59,6 +76,7 @@ class ReplenishmentHistory:
     def delivered(self, step, snapshot, attempt_id):
         if snapshot.session_id == self.session:
             self._advance_tick(snapshot.tick)
+            self._bind_lab(snapshot)
         parameters = step.parameters or {}
         if (step.action != "factory_insert" or parameters.get("role") != "utility:lab"
                 or snapshot.session_id != self.session or attempt_id in self._seen
