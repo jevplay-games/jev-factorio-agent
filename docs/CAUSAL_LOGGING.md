@@ -182,9 +182,10 @@ until a new full anchor arrives. Offline evidence readers reconstruct rows befor
 measuring them; raw-file hashes continue to bind the encoded file bytes. Model, action, and
 hash-chained research events remain full records.
 
-Decoder expansion is bounded before copying referenced subtrees: one reconstructed row may use
-at most 16 MiB and one million JSON values, and materializing a JSONL stream is capped at 512 MiB
-of reconstructed rows. Skipped blank lines still count toward an anchor's byte/row retention
+Full rows and decoder expansion are bounded before copying an anchor or referenced subtrees:
+one row may use at most 16 MiB of canonical JSON and one million JSON values. The physical line
+has a separate byte limit; escaped text can make the canonical form larger than the input line.
+Materializing a JSONL stream is capped at 512 MiB of reconstructed rows. Skipped blank lines still count toward an anchor's byte/row retention
 window. The gameplay writer uses LF explicitly so its recorded byte count matches the bytes on
 disk on Windows as well as POSIX systems.
 
