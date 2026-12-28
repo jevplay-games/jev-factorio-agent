@@ -4226,6 +4226,9 @@ class HierarchicalLoop(AgentLoop):
             return next((by_id[key] for key in ranking if key in by_id), plans[0])
         return min(plans, key=lambda plan: (len(plan.steps), plan.id))
 
+    def _begin_iteration(self):
+        """Initialize per-iteration state after the controller admits a step."""
+
     @_serialized_async_actor
     @traced_step
     def step(self) -> dict:
@@ -4240,6 +4243,7 @@ class HierarchicalLoop(AgentLoop):
         from .performance import PerformanceCounters
         self._performance = PerformanceCounters()
         self._trace.metrics = self._performance if self.factory_scheduling == "ready-work" else None
+        self._begin_iteration()
         snapshot = self._observe()
         if self.async_decisions:
             self._async_reconcile_terminal_pointer()

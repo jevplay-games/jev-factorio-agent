@@ -2,12 +2,39 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .planning.materials import quantities
 from .telemetry import fingerprint, make_attempt, validate_attempt
+
+
+def _decode_checkpoint(raw: bytes):
+    """Reject ambiguous objects and non-finite numbers at every nesting level."""
+    def object_from_pairs(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("Duplicate key in controller checkpoint")
+            result[key] = value
+        return result
+
+    def finite_float(value):
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError("Non-finite number in controller checkpoint")
+        return number
+
+    def invalid_constant(value):
+        raise ValueError("Invalid numeric constant in controller checkpoint")
+
+    try:
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=object_from_pairs,
+                          parse_float=finite_float, parse_constant=invalid_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
+        raise ValueError("Invalid controller checkpoint; refusing to reset it") from error
 
 
 _BLOCKED_REEVALUATION_REASONS = frozenset({
@@ -175,13 +202,7 @@ class CampaignMemory:
     @classmethod
     def from_bytes(cls, raw: bytes, session_id: str, target: str) -> CampaignMemory:
         """Validate one immutable checkpoint capture through the full composed loader."""
-        def invalid_constant(value):
-            raise ValueError(f"Invalid numeric constant in checkpoint: {value}")
-
-        try:
-            data = json.loads(raw.decode('utf-8'), parse_constant=invalid_constant)
-        except (UnicodeDecodeError, json.JSONDecodeError) as error:
-            raise ValueError("Invalid controller checkpoint; refusing to reset it") from error
+        data = _decode_checkpoint(raw)
         return cls._from_data(data, session_id, target)
 
     @classmethod
@@ -439,13 +460,7 @@ def load_checkpoint_bytes(raw: bytes, session_id: str, target: str, *,
     checkpoint bytes. Supplying ``memory_type`` lets repair compare old and new
     captures through the union of both checkpoints' enabled schemas.
     """
-    def invalid_constant(value):
-        raise ValueError(f"Invalid numeric constant in checkpoint: {value}")
-
-    try:
-        data = json.loads(raw.decode('utf-8'), parse_constant=invalid_constant)
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise ValueError("Invalid controller checkpoint; refusing to reset it") from error
+    data = _decode_checkpoint(raw)
     if not isinstance(data, dict):
         raise ValueError("Invalid controller checkpoint")
     memory_type = memory_type or checkpoint_memory_type(data)

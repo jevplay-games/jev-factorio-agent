@@ -87,6 +87,23 @@ def test_missing_tick_interrupts_history():
 
 
 @pytest.mark.parametrize('tick', INVALID_TICKS)
+def test_invalid_tick_invalidates_proof_on_prior_snapshot_copy(tick):
+    from copy import deepcopy
+
+    data, state = fixture()
+    history = warm(data, state)
+    saved = deepcopy(state)
+    assert capacity_evidence(saved, data, ROLE) is not None
+    state.tick = tick
+    history.observe(state, data)
+    assert capacity_evidence(saved, data, ROLE) is None
+    for i in range(3, 6):
+        observe(history, state, data, i)
+    assert capacity_evidence(state, data, ROLE) is not None
+    assert capacity_evidence(saved, data, ROLE) is None
+
+
+@pytest.mark.parametrize('tick', INVALID_TICKS)
 def test_controller_rejects_invalid_tick_and_requires_fresh_window(tmp_path, tick):
     from copy import deepcopy
     from jev_factorio.controller import HierarchicalLoop

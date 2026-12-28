@@ -24,9 +24,12 @@ must persist. Missing/unsupported fields, counter regression, role disappearance
 replacement, tick regression or session changes discard old evidence. Even a
 short observed power/fuel/input outage between regular samples invalidates a
 healthy window. Duplicate ticks do not manufacture samples. Duplicate entity
-aliases cannot be counted twice. Ticks must be nonnegative integers, excluding
-booleans; an invalid or missing tick discards continuity and attached evidence.
-Fresh valid observations must then build a full new window.
+aliases across all recipe and capacity roles invalidate the affected window,
+including aliases beyond the 64 sampled roles. Fresh revalidation also rejects
+same-tick aliases; recovery requires a new productive window.
+Ticks must be nonnegative integers, excluding booleans; an invalid or missing
+tick discards continuity and attached evidence. Fresh valid observations must
+then build a full new window.
 
 The initial measurement policy supports only enabled deterministic solid recipes
 with one output of exactly one unit. It avoids assuming how a multi-product or
@@ -135,9 +138,12 @@ PYTHONPATH=src python scripts/benchmark_checkpoint_io.py
 ```
 
 The benchmark uses a synthetic composed background/input/outpost memory with 100
-save requests. Compare the script under baseline and treatment source, on the
-same host/filesystem. The important deterministic results are write/sync counts
-and identical final-byte checksums, not noisy host timing.
+save requests. It validates the ordered syncs for each save and checks the final
+bytes against a fresh serialization of the expected state outside the timed loop.
+It rejects invalid timing samples and behavior that differs from the current
+writer's coalescing and sync contract; it is not a baseline measurement tool for
+older writers with different sync patterns. Deterministic checks and checksums
+are more meaningful than noisy host timing.
 
 In the implementation environment, the baseline performed 100 file syncs and 300
 directory syncs for 100 identical saves. Stage 4 performed one file sync and one
