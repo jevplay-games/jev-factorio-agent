@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 from ..solid_routes import COMMAND, validate, text
 from ..telemetry import Trace, phase
+from .observed_factory import invalidate_discovery
 
 
 def validate_intents(intents) -> list[dict[str, str]]:
@@ -67,9 +68,14 @@ class SolidRouteFactory:
         if action != COMMAND:
             return self.native.execute(action, parameters, **({"trace": trace} if trace is not None else {}))
         validate(parameters)
+        invalidate_discovery(self.native)
         with phase("entity_lookup", trace):
             target = decode_native(self.native.call("prepare_solid_route", parameters))
-        if not isinstance(target, dict) or target.get("name") not in {"inserter", "transport-belt"}:
+        expected_name = "transport-belt" if parameters["part"].startswith("belt:") else "inserter"
+        if (not isinstance(target, dict)
+                or set(target) not in ({"name", "position"}, {"name", "position", "already_paid"})
+                or target.get("name") != expected_name
+                or ("already_paid" in target and target["already_paid"] is not True)):
             raise ValueError("Invalid native solid placement target")
         from ..solid_routes import point
         point(target.get("position"))

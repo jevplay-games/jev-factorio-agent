@@ -6,6 +6,7 @@ from importlib.resources import files
 
 from ..output_buffers import COMMAND, PARTS, validate
 from ..telemetry import Trace, phase
+from .observed_factory import invalidate_discovery
 
 
 class OutputBufferFactory:
@@ -28,6 +29,7 @@ class OutputBufferFactory:
         from fle.env import Position
 
         validate(parameters)
+        invalidate_discovery(self.native)
         # Preparation freezes observed geometry but creates no game entity.
         # The controller has already checkpointed this exact command as pending.
         with phase("entity_lookup", trace):

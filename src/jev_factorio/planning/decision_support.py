@@ -4262,6 +4262,7 @@ def add_current_raw_bill_evidence(snapshot, catalog, plans, rows):
             or type(snapshot.tick) is not int or snapshot.tick < 0
             or not snapshot.session_id or snapshot.factory.get('crafting_queue') != 0):
         return
+    ledger = None
     for plan in plans:
         row = rows.get(plan.id, {})
         local, start, raw = (row.get(key) for key in
@@ -4291,18 +4292,22 @@ def add_current_raw_bill_evidence(snapshot, catalog, plans, rows):
                 or not _current_item_dependency_path(snapshot, catalog,
                     raw.get('planner_item_path'), item, step.item)):
             continue
+        if ledger is None:
+            try:
+                ledger = SupplyLedger.capture(snapshot, catalog)
+                # Pending ownership and production forecasts need other proofs.
+                if (ledger.reserved or any(ledger.queued_output.values())
+                        or any(ledger.in_flight_output.values())):
+                    return
+            except (ArithmeticError, KeyError, TypeError, ValueError):
+                return
         try:
-            ledger = SupplyLedger.capture(snapshot, catalog)
-            # Keep this explanation limited to already observed item supply.
-            # Pending craft ownership and production forecasts need other proofs.
-            if (ledger.reserved or any(ledger.queued_output.values())
-                    or any(ledger.in_flight_output.values())):
-                continue
-            carried_bill = catalog.material_plan(item, target, ledger.carried, snapshot.researched or [])
+            carried_bill = catalog.material_plan(
+                item, target, dict(ledger.carried), list(snapshot.researched or []))
             stock = dict(ledger.carried)
             for name, count in ledger.collectible.items():
                 stock[name] = stock.get(name, 0) + count
-            collected_bill = catalog.material_plan(item, target, stock, snapshot.researched or [])
+            collected_bill = catalog.material_plan(item, target, stock, list(snapshot.researched or []))
             batches = collected_bill.batches
             if len(batches) > 32 or len(carried_bill.shortages) > 16:
                 continue

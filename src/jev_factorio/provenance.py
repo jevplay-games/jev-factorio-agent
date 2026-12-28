@@ -176,8 +176,25 @@ def source_revision(cwd: Path, *, timeout: float = 10,
         return None
 
 
+def _sync_audit_directory(path: Path) -> None:
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def _audit_object(pairs: list[tuple[str, object]]) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Supervisor audit tail has duplicate keys")
+        result[key] = value
+    return result
+
+
 def append_audit(path: Path, record: dict) -> None:
-    """Append an outbox event once, or verify an already-durable identical tail.
+    """Append an outbox event once, or synchronize an identical tail.
 
     Caller holds the supervisor lock. A partial tail is evidence of an interrupted
     append and requires explicit repair; it is never silently truncated.
@@ -198,19 +215,24 @@ def append_audit(path: Path, record: dict) -> None:
                 if split >= 0:
                     break
                 position = start - 1
-            tail = json.loads(b"".join(chunks))
+            tail = json.loads(b"".join(chunks), object_pairs_hook=_audit_object)
         if not isinstance(tail, dict):
             raise ValueError("Supervisor audit tail is not an object")
+        # Serialization rejects nonfinite values, including overflowing exponents,
+        # and distinguishes JSON booleans, integers and floats at every depth.
+        tail_json = json.dumps(tail, sort_keys=True, allow_nan=False)
         if tail.get("event_id") == record["event_id"]:
-            if tail != record:
+            if tail_json != json.dumps(record, sort_keys=True, allow_nan=False):
                 raise ValueError("Supervisor audit event ID collision")
-            # The previous process may have died before its fsync completed.
+            # A previous append may have failed at either durability barrier.
             with path.open("ab") as stream:
                 os.fsync(stream.fileno())
+            _sync_audit_directory(path)
             return
         if tail.get("run_id") not in {None, record["run_id"]}:
             raise ValueError("Supervisor audit belongs to a different run")
-        if tail.get("sequence", 0) != record["sequence"] - 1:
+        sequence = tail.get("sequence", 0)
+        if type(sequence) is not int or sequence != record["sequence"] - 1:
             raise ValueError("Supervisor audit sequence differs from durable state")
     elif record["sequence"] != 1:
         raise ValueError("Supervisor audit is missing earlier events")
@@ -218,8 +240,4 @@ def append_audit(path: Path, record: dict) -> None:
         stream.write((json.dumps(record, sort_keys=True, allow_nan=False) + "\n").encode("utf-8"))
         stream.flush()
         os.fsync(stream.fileno())
-    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(directory)
-    finally:
-        os.close(directory)
+    _sync_audit_directory(path)

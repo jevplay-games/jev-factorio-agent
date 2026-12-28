@@ -95,7 +95,9 @@ def _ensure_directory(checkpoint: Path) -> Path:
 
 
 def _read_regular(path: Path, *, max_bytes: int = MAX_SEGMENT_BYTES) -> tuple[bytes, tuple]:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    # Opening a FIFO for reading otherwise waits for a writer before fstat can
+    # reject it. Nonblocking mode has no effect on reads of regular files.
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd = os.open(path, flags)
     try:
         before = os.fstat(fd)
@@ -396,9 +398,10 @@ def build_index(checkpoint: Path, memory) -> VerifiedAttemptArchive:
                     raise ValueError("Blocked-recovery archive segment hash mismatch")
                 try:
                     segment = json.loads(raw.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                    canonical = _canonical(segment)
+                except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
                     raise ValueError("Blocked-recovery archive segment is malformed") from error
-                if raw != _canonical(segment):
+                if raw != canonical:
                     raise ValueError("Blocked-recovery archive segment is not canonical")
                 required = {"schema", "session_id", "target", "first_sequence",
                             "last_sequence", "previous_sha256", "attempts"}

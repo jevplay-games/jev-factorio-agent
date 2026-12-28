@@ -49,7 +49,10 @@ def dependency_chain(snapshot, catalog, local, path):
             if not isinstance(machine, dict):
                 raise ValueError('Missing current recipe machine')
             buffered = machine.get('input', {}).get(ingredient, 0)
-            in_flight = inputs[0] if machine.get('crafting') else 0
+            crafting = machine.get('crafting', False)
+            if type(crafting) is not bool:
+                raise ValueError('Invalid current machine crafting flag')
+            in_flight = inputs[0] if crafting is True else 0
             if type(buffered) not in (int, float) or not math.isfinite(buffered) or buffered < 0:
                 raise ValueError('Invalid current machine input')
         child = max(0, math.ceil(inputs[0] * batches - buffered - in_flight))
@@ -115,13 +118,19 @@ def validate_dependency_chain(facts, local, path, witness, raw_required):
 def catalog_projection(snapshot, catalog, plans):
     """Independent current Catalog subset; never copied from candidate witnesses."""
     recipes = {}; hand = {}; stacks = {}; machines = {}; route_state = None
+    path_recipes = {}
+    def path_recipe(product):
+        if product not in path_recipes:
+            path_recipes[product] = deepcopy(catalog.recipe_for(product))
+        return path_recipes[product]
+
     for plan in plans:
         component = ((plan.materials or {}).get('buffer_component_demand')
                      or (plan.materials or {}).get('buffer_commissioning_demand'))
         if isinstance(component, dict):
             for product in component.get('parent_item_path', [])[:-1]:
-                recipe = catalog.recipe_for(product)
-                recipes[recipe['name']] = deepcopy(recipe)
+                recipe = path_recipe(product)
+                recipes[recipe['name']] = recipe
                 hand[recipe['category']] = bool(catalog.hand_categories.get(recipe['category']))
                 if not hand[recipe['category']]:
                     for entry in recipe['ingredients']:
@@ -177,8 +186,8 @@ def catalog_projection(snapshot, catalog, plans):
             name = machine.get('name')
             if name in catalog.machines:machines[name] = deepcopy(catalog.machines[name])
         for product in path[:-1]:
-            recipe = catalog.recipe_for(product)
-            recipes[recipe['name']] = deepcopy(recipe)
+            recipe = path_recipe(product)
+            recipes[recipe['name']] = recipe
             hand[recipe['category']] = bool(catalog.hand_categories.get(recipe['category']))
             if not hand[recipe['category']]:
                 for entry in recipe['ingredients']:
