@@ -124,8 +124,8 @@ def records(raw: bytes) -> list[dict]:
         raise ValueError('Invalid, oversized, or unreconstructable gameplay JSONL') from error
 
 
-def write_new(path: Path, raw: bytes) -> None:
-    descriptor, temporary = tempfile.mkstemp(prefix='.acceptance-', dir=path.parent)
+def write_new(path: Path, raw: bytes, *, staging_dir: Path | None = None) -> None:
+    descriptor, temporary = tempfile.mkstemp(prefix='.acceptance-', dir=staging_dir or path.parent)
     try:
         try:
             stream = os.fdopen(descriptor, 'wb')

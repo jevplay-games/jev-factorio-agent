@@ -829,7 +829,8 @@ def capture(*, gameplay: Path, trial_path: Path, initial_checkpoint: Path,
     for name, value in content.items():
         write_new(output / name, value)
     sums = ''.join(sha256(content[name]) + '  ' + name + '\n' for name in sorted(content))
-    write_new(output / 'SHA256SUMS', sums.encode())
+    # Keep the staging name outside the exact directory listing verified by readers.
+    write_new(output / 'SHA256SUMS', sums.encode(), staging_dir=output.parent)
     return manifest
 
 

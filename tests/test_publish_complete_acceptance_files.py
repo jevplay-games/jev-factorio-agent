@@ -97,15 +97,15 @@ def test_success_is_private_and_exact(tmp_path):
 def test_failed_completion_marker_rejects_capture(tmp_path, monkeypatch):
     args, _ = source_files(tmp_path / 'inputs', span=1800)
     write = acceptance_capture.write_new
-    def fail_marker(path, raw):
+    def fail_marker(path, raw, **kwargs):
         if path.name == 'SHA256SUMS':
             with monkeypatch.context() as patch:
                 def fail_sync(fd):
                     raise OSError('injected marker sync failure')
                 patch.setattr(acceptance_io.os, 'fsync', fail_sync)
-                write(path, raw)
+                write(path, raw, **kwargs)
         else:
-            write(path, raw)
+            write(path, raw, **kwargs)
     monkeypatch.setattr(acceptance_capture, 'write_new', fail_marker)
     with pytest.raises(OSError, match='marker sync'):
         acceptance_capture.capture(**args, environ={})
@@ -123,3 +123,27 @@ def test_successful_capture_has_exact_checksums(tmp_path):
                        + '  ' + name + '\n' for name in sorted(acceptance_capture.FILES)).encode()
     assert (directory / 'SHA256SUMS').read_bytes() == expected
     assert acceptance_capture.verify(directory)['bundle_sha256'] == hashlib.sha256(expected).hexdigest()
+
+
+def test_marker_is_verifiable_at_publication_even_if_cleanup_fails(tmp_path, monkeypatch):
+    args, _ = source_files(tmp_path / 'inputs', span=1800)
+    link, unlink = os.link, os.unlink
+    observed = []
+
+    def verify_on_link(source, destination, *args, **kwargs):
+        result = link(source, destination, *args, **kwargs)
+        if destination.name == 'SHA256SUMS':
+            observed.append(acceptance_capture.verify(destination.parent))
+        return result
+
+    def fail_marker_cleanup(path, *args, **kwargs):
+        if observed and os.path.basename(path).startswith('.acceptance-'):
+            raise OSError('injected cleanup failure')
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(acceptance_io.os, 'link', verify_on_link)
+    monkeypatch.setattr(acceptance_io.os, 'unlink', fail_marker_cleanup)
+    with pytest.raises(OSError, match='cleanup failure'):
+        acceptance_capture.capture(**args, environ={})
+    assert len(observed) == 1
+    assert acceptance_capture.verify(args['output']) == observed[0]

@@ -157,7 +157,8 @@ def capture(*, gameplay: Path, initial_checkpoint: Path, final_checkpoint: Path,
     output.mkdir(mode=0o700)  # Never merge with or replace a previous capture.
     for name, value in content.items(): write_new(output / name, value)
     sums = ''.join(sha256(content[name]) + '  ' + name + '\n' for name in sorted(content))
-    write_new(output / 'SHA256SUMS', sums.encode())  # Completion marker written last.
+    # Keep the staging name outside the exact directory listing verified by readers.
+    write_new(output / 'SHA256SUMS', sums.encode(), staging_dir=output.parent)
     return manifest
 
 
