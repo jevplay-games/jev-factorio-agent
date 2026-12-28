@@ -1,6 +1,7 @@
 """Async waits retain known counts without measuring cross-thread gaps."""
 import asyncio
 import math
+import sys
 import threading
 from types import SimpleNamespace
 
@@ -53,6 +54,26 @@ def final(loop):
     return capture.final_iteration
 
 
+async def cancel_and_check(task, caught):
+    assert task.cancel('interrupted')
+    with pytest.raises(asyncio.CancelledError) as exc_info:
+        await task
+    assert task.cancelled()
+    assert caught and isinstance(caught[0], asyncio.CancelledError)
+    # Python 3.10 may discard the message while propagating it to the awaiter.
+    if sys.version_info >= (3, 11):
+        assert exc_info.value.args == ('interrupted',)
+
+
+async def run_with_cancellation_check(loop, steps, caught):
+    try:
+        await loop.run_async(steps=steps)
+    except asyncio.CancelledError as exc:
+        assert caught and exc is caught[0]
+        assert exc.args == ('interrupted',)
+        raise
+
+
 @pytest.fixture
 def controlled(monkeypatch):
     # The only clocks used by the ledger belong to the worker that creates it.
@@ -89,15 +110,18 @@ def test_cancelled_sleep_records_failure_and_propagates(controlled, monkeypatch)
     loop = Controller()
     async def scenario():
         entered = asyncio.Event()
+        caught = []
         async def sleep(delay):
             entered.set()
-            await asyncio.Event().wait()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError as exc:
+                caught.append(exc)
+                raise
         monkeypatch.setattr(loop_module, '_async_interruptible_sleep', sleep)
-        task = asyncio.create_task(loop.run_async(steps=2))
+        task = asyncio.create_task(run_with_cancellation_check(loop, 2, caught))
         await entered.wait()
-        task.cancel('interrupted')
-        with pytest.raises(asyncio.CancelledError, match='interrupted'):
-            await task
+        await cancel_and_check(task, caught)
     asyncio.run(scenario())
     check_gap(final(loop), 1, 1, 3_000_000_000)
 
@@ -190,15 +214,18 @@ def test_cancelled_sleep_at_largest_representable_float_delay(controlled, monkey
     monkeypatch.setattr(scheduling, 'poll_delay', lambda loop: delay)
     async def scenario():
         entered = asyncio.Event()
+        caught = []
         async def sleep(value):
             assert value == delay
             entered.set()
-            await asyncio.Event().wait()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError as exc:
+                caught.append(exc)
+                raise
         monkeypatch.setattr(loop_module, '_async_interruptible_sleep', sleep)
-        task = asyncio.create_task(loop.run_async(steps=1))
+        task = asyncio.create_task(run_with_cancellation_check(loop, 1, caught))
         await entered.wait()
-        task.cancel('interrupted')
-        with pytest.raises(asyncio.CancelledError, match='interrupted'):
-            await task
+        await cancel_and_check(task, caught)
     asyncio.run(scenario())
     check_gap(final(loop), 1, 1, round(delay * 1e9))
