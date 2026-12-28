@@ -997,7 +997,7 @@ def analyze_rows(rows: list[dict], trial: dict, initial: dict, final: dict) -> d
         reject(record.get('pending') is not None or record.get('attempt') is not None
                or initial.get('pending') is not None or initial.get('attempt') is not None,
                'pending_attempt_requires_native_reconciliation')
-        reject(record.get('policy') not in {'hybrid', 'jev'}, 'actual_jev_policy_not_demonstrated')
+        reject(record.get('policy') not in ('hybrid', 'jev'), 'actual_jev_policy_not_demonstrated')
         if index and record.get('model_call') is True:
             model_calls += 1
             model = record.get('resolved_model')
@@ -1163,8 +1163,10 @@ def analyze_rows(rows: list[dict], trial: dict, initial: dict, final: dict) -> d
             for receipt_id, receipt in receipts_now.items():
                 if not isinstance(receipt_id, str) or len(receipt_id) > 128 or not isinstance(receipt, dict):
                     raise ValueError('Invalid receipt evidence')
-                reject(receipt_id in receipt_values and receipt != receipt_values[receipt_id], 'receipt_identity_rewritten')
-                receipt_values[receipt_id] = deepcopy(receipt)
+                receipt_value = canonical(receipt)
+                reject(receipt_id in receipt_values and receipt_value != receipt_values[receipt_id],
+                       'receipt_identity_rewritten')
+                receipt_values.setdefault(receipt_id, receipt_value)
             lab = factory.get('entities', {}).get('utility:lab', {})
             unit = lab.get('unit_number') if isinstance(lab, dict) else None
             reject(not _integer(unit, 1) or lab.get('name') != 'lab', 'owned_lab_missing')
@@ -1187,9 +1189,6 @@ def analyze_rows(rows: list[dict], trial: dict, initial: dict, final: dict) -> d
             for receipt_id, receipt in receipts.items():
                 if not isinstance(receipt_id, str) or len(receipt_id) > 128 or not isinstance(receipt, dict):
                     raise ValueError('Invalid receipt evidence')
-                if receipt_id in receipt_values:
-                    reject(receipt != receipt_values[receipt_id], 'receipt_identity_rewritten')
-                receipt_values[receipt_id] = deepcopy(receipt)
                 if receipt_id not in received_receipts and index > 0 and receipt.get('role') == 'utility:lab':
                     if receipt.get('item') in trial['science_packs'] and receipt.get('extracting') is False:
                         if (not _integer(receipt.get('quantity'), 1, 200)
@@ -1397,6 +1396,8 @@ def analyze_rows(rows: list[dict], trial: dict, initial: dict, final: dict) -> d
         'issues': sorted(issues | (outcome_gaps if trial['arm'] == 'treatment' else set())),
         'outcome_gaps': sorted(outcome_gaps),
         'evidence_kind': trial['evidence_kind'], 'records': len(rows),
+        'observed_policy': rows[0].get('policy') if rows[0].get('policy') in ('hybrid', 'jev')
+                           and all(row.get('policy') == rows[0].get('policy') for row in rows) else None,
         'window': {'wall_seconds': wall, 'native_ticks': native_ticks,
                    'max_record_gap_seconds': longest_gap, 'max_no_science_progress_seconds': longest_stall},
         'science': {'delivered_by_new_owned_lab_receipts': sum(deliveries.values()),
@@ -1481,6 +1482,10 @@ def compare(baseline: dict, treatment: dict, baseline_trial: dict, treatment_tri
     if (not _digest(baseline.get('runtime_mods_sha256'))
             or baseline.get('runtime_mods_sha256') != treatment.get('runtime_mods_sha256')):
         issues.add('uncontrolled_runtime_mods')
+    if (baseline.get('observed_policy') not in ('hybrid', 'jev')
+            or treatment.get('observed_policy') not in ('hybrid', 'jev')
+            or baseline['observed_policy'] != treatment['observed_policy']):
+        issues.add('uncontrolled_observed_policy')
     windows = [value.get('window', {}) for value in (baseline, treatment)]
     if (not all(isinstance(v, dict) and _number(v.get('wall_seconds'))
                 and _integer(v.get('native_ticks')) for v in windows)

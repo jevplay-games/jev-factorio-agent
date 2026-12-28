@@ -307,7 +307,11 @@ code/config fingerprints or resolved model versions is rejected by default.
 Inspection mode reports these groups separately and excludes them from statistics.
 
 Pair matching uses `(experiment_id, pair_id)` when explicitly supplied, otherwise
-`(experiment_id, seed, replicate)`. Each side must have complete metadata and
+`(experiment_id, seed, replicate)`. Explicit IDs match only explicit IDs, and
+generated seed/replicate keys match only generated keys, even if their displayed
+text is identical. Seed types are distinct. Reports retain the original explicit
+ID or the canonical JSON seed/replicate array as the readable `pair_id`; two
+unmatched entries can therefore display the same identifier. Each side must have complete metadata and
 compatible seed, replicate, initial-save hash, settings hash, target, world kind,
 backend, runtime, and recorded Factorio/FLE versions. Different conditions may
 legitimately use different policies/code/models; those differences are the

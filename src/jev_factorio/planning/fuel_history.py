@@ -70,10 +70,12 @@ class FuelHistory:
         self._context: tuple | None = None
         self._tick: int | None = None
         self._samples: dict[int, tuple[tuple, deque]] = {}
+        self._observations: dict[int, tuple[int, int]] = {}
 
     def clear(self) -> None:
         self._context, self._tick = None, None
         self._samples.clear()
+        self._observations.clear()
 
     def observe(self, snapshot, *, ambiguous: bool = False) -> dict:
         identity = context(snapshot)
@@ -85,16 +87,19 @@ class FuelHistory:
         if values is not None and not ambiguous:
             self._context, self._tick = identity, snapshot.tick
             self._samples = {unit: row for unit, row in self._samples.items() if unit in values}
+            self._observations = {unit: row for unit, row in self._observations.items() if unit in values}
             for unit, value in values.items():
                 fingerprint, fuel = value[:3], value[3]
                 previous = self._samples.get(unit)
                 samples = previous[1] if previous and previous[0] == fingerprint else deque(maxlen=MAX_SAMPLES)
-                if samples and (fuel > samples[-1][1] or fuel == 0
-                                or snapshot.tick == samples[-1][0] and fuel != samples[-1][1]):
+                last = self._observations.get(unit) if previous and previous[0] == fingerprint else None
+                if last and (fuel > last[1] or fuel == 0
+                             or snapshot.tick == last[0] and fuel != last[1]):
                     samples.clear()  # Refill/reset/censored depletion: start a new window.
                 if not samples or snapshot.tick - samples[-1][0] >= MIN_SAMPLE_TICKS:
                     samples.append((snapshot.tick, fuel))
                 self._samples[unit] = (fingerprint, samples)
+                self._observations[unit] = (snapshot.tick, fuel)
                 span = samples[-1][0] - samples[0][0]
                 drops = sum(left[1] > right[1] for left, right in zip(samples, list(samples)[1:]))
                 if span >= MIN_SPAN_TICKS and drops >= 2 and fuel > 0:

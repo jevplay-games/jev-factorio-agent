@@ -70,3 +70,18 @@ def test_runtime_validation_does_not_relax_source_requirements(tmp_path):
     assert not report['measurement_eligible']
     assert 'source_revision_required' in report['issues']
     assert 'normal_speed_native_runtime' not in report['issues']
+
+
+@pytest.mark.parametrize('snapshot', ['state', 'after_state'])
+def test_ordered_snapshots_still_check_each_runtime(tmp_path, snapshot):
+    from test_check_campaign_snapshot_order import rows, report
+
+    data = rows()
+    data[1][snapshot]['factory']['acceptance_runtime']['speed'] = True
+    result, _ = report(tmp_path, data)
+    assert not result['measurement_eligible']
+    assert 'normal_speed_native_runtime' in result['issues']
+
+    data[1]['state']['tick'] = data[1]['tick'] = 14
+    with pytest.raises(ValueError, match='regression'):
+        report(tmp_path, data)

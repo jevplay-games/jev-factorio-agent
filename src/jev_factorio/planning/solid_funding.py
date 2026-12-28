@@ -10,6 +10,7 @@ from collections import Counter
 import hashlib
 import json
 import math
+import sys
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -86,6 +87,19 @@ def acquisition_evidence(row: dict, snapshot: GameSnapshot, catalog: Catalog, re
     current unlocks; this does not make a locked recipe executable.
     """
     from .solid_investment import PACKS, RECIPES
+    # Match recipe_for's deterministic product filter and recipe order, with
+    # one entry per recipe even when a product occurs more than once. Keep the
+    # lookup local so catalog edits are visible on the next declaration.
+    by_product = {}
+    for recipe in catalog.recipes.values():
+        if recipe.get('hidden'):
+            continue
+        products = dict.fromkeys(product['name'] for product in recipe['products']
+                                 if product.get('probability', 1) == 1
+                                 and product.get('amount', 0) > 0)
+        for item in products:
+            by_product.setdefault(item, []).append(recipe)
+
     def closure(roots):
         names, visited, pending = set(), set(), list(sorted(roots))
         while pending:
@@ -96,7 +110,7 @@ def acquisition_evidence(row: dict, snapshot: GameSnapshot, catalog: Catalog, re
             if len(visited) > 512:
                 raise ValueError('Admission recipe evidence exceeds bound')
             try:
-                recipe = catalog.recipe_for(item)
+                recipe = catalog._select_recipe(item, by_product.get(item, ()))
             except ValueError:
                 continue  # Raw materials have no producer in a recipe catalog.
             names.add(recipe['name'])
@@ -142,7 +156,8 @@ def validate_catalog_declarations(values: dict, tick: int) -> None:
 
 
 def _positive(value: object) -> bool:
-    return type(value) in {int, float} and math.isfinite(value) and value > 0 and value == int(value)
+    return (type(value) in {int, float} and 0 < value <= sys.float_info.max
+            and (type(value) is int or value.is_integer()))
 
 
 def acquire(row: dict, snapshot: GameSnapshot, catalog: Catalog, *, reserved=None, job=None, failures=None) -> tuple[Plan | None, dict]:
@@ -181,6 +196,16 @@ def _acquire_bill(kit: dict, plan_id: str, snapshot: GameSnapshot, catalog: Cata
     Callers must revalidate their owned topology, treatment, budgets and funding
     state at selection and fresh dispatch, using the unchanged native contract.
     """
+    try:
+        return _acquire_bill_checked(kit, plan_id, snapshot, catalog, reserved=reserved,
+                                     job=job, failures=failures, budget_check=budget_check,
+                                     protect_final_stock=protect_final_stock)
+    except (OverflowError, TypeError, KeyError, IndexError, AttributeError) as exc:
+        raise ValueError('Malformed or unrepresentable paid kit bill') from exc
+
+
+def _acquire_bill_checked(kit, plan_id, snapshot, catalog, *, reserved, job, failures,
+                          budget_check, protect_final_stock):
     if (not isinstance(kit, dict) or not 1 <= len(kit) <= 32
             or any(not isinstance(k, str) or not 0 < len(k) <= 128
                    or not routes.integer(v, 1, 200) for k, v in kit.items())
@@ -253,7 +278,9 @@ def _acquire_bill(kit: dict, plan_id: str, snapshot: GameSnapshot, catalog: Cata
             if not missing:
                 return
         recipe = catalog.recipe_for(item)
-        if (not solid_recipe(recipe) or len(recipe.get('products', [])) != 1
+        energy = recipe.get('energy')
+        if (type(energy) not in {int, float} or not 0 < energy <= MAX_TICKS
+                or not solid_recipe(recipe) or len(recipe.get('products', [])) != 1
                 or recipe['products'][0]['name'] != item
                 or not _positive(recipe['products'][0].get('amount'))
                 or not catalog.hand_categories.get(recipe.get('category'))
@@ -261,20 +288,21 @@ def _acquire_bill(kit: dict, plan_id: str, snapshot: GameSnapshot, catalog: Cata
                 or not recipe.get('ingredients')
                 or len(recipe['ingredients']) > 16
                 or len({v['name'] for v in recipe['ingredients']}) != len(recipe['ingredients'])
-                or any(not _positive(v.get('amount')) for v in recipe['ingredients'])
-                or type(recipe.get('energy')) not in {int, float}
-                or not math.isfinite(recipe['energy']) or recipe['energy'] <= 0):
+                or any(not _positive(v.get('amount')) for v in recipe['ingredients'])):
             raise ValueError('Kit ingredient lacks a supported enabled hand recipe or owned output')
         output = int(recipe['products'][0]['amount'])
-        batches = math.ceil(missing / output)
+        if not _positive(missing):
+            raise ValueError('Invalid remaining kit quantity')
+        missing = int(missing)
+        batches = (missing + output - 1) // output
         if not 1 <= batches <= 20:
             raise ValueError('Kit hand-craft batch bound exceeded')
+        duration = math.ceil(energy * batches * 60)
+        if duration > MAX_TICKS:
+            raise ValueError('Kit processing horizon exceeded')
         costs = {v['name']: int(v['amount']) * batches for v in recipe['ingredients']}
         for name, count in sorted(costs.items()):
             consume(name, count, (*path, item))
-        duration = math.ceil(recipe['energy'] * batches * 60)
-        if duration > MAX_TICKS:
-            raise ValueError('Kit processing horizon exceeded')
         # Absolute inventory threshold uses the real inventory at dispatch for
         # the first step only. Later simulated steps are not executable plans.
         step = Step('factory_craft', 'inventory', item,
