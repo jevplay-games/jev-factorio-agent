@@ -658,6 +658,7 @@ def test_mixed_resolved_models_rejected_within_and_between_runs(tmp_path):
     second_response = copy.deepcopy(e1[3])
     for event in (second_request, second_response):
         event["correlation"] = {"model_call_id": "c2"}
+        event["time"]["monotonic_ns"] = e1[-2]["time"]["monotonic_ns"]
     second_response["payload"]["resolved_model"] = "different-revision"
     e1[-1:-1] = [second_request, second_response]
     rewrite(p1, m1, e1)
@@ -685,6 +686,7 @@ def test_pending_request_has_unknown_usage_and_ineligible_run(tmp_path):
     path, manifest, events = make_run(tmp_path)
     request = copy.deepcopy(events[2])
     request["correlation"] = {"model_call_id": "pending"}
+    request["time"]["monotonic_ns"] = events[-2]["time"]["monotonic_ns"]
     events.insert(-1, request)
     rewrite(path, manifest, events)
     result = evaluate_run(path).summary
