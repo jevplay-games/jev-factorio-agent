@@ -12,6 +12,7 @@ import json
 import math
 import os
 import shutil
+import stat
 import tempfile
 import time
 from pathlib import Path
@@ -34,6 +35,41 @@ class StoragePressure(OSError):
         super().__init__(errno.ENOSPC, "Storage admission reserve unavailable")
 
 
+def _directory_sync(path: Path) -> None:
+    if os.name != "posix":
+        return
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    failed = False
+    try:
+        with span("operational_directory_sync"):
+            os.fsync(descriptor)
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        try:
+            os.close(descriptor)
+        except BaseException:
+            if not failed:
+                raise
+
+
+@contextmanager
+def _descriptor_stream(fd: int):
+    # The caller retains ownership even if wrapping fails.
+    stream = os.fdopen(fd, "wb", closefd=False)
+    try:
+        yield stream
+    except BaseException:
+        try:
+            stream.close()
+        except BaseException:
+            pass
+        raise
+    else:
+        stream.close()
+
+
 @measured("operational_state")
 def atomic_json(path: Path, value: dict) -> None:
     """Write private JSON with file and directory durability; never follow a leaf link."""
@@ -54,48 +90,87 @@ def atomic_json(path: Path, value: dict) -> None:
         directory.mkdir(mode=0o700, exist_ok=True)
         if directory.is_symlink():
             raise SafetyStateError("Safety directory must not be a symlink")
-        if os.name == "posix":
-            handle = os.open(directory.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                with span("operational_directory_sync"):
-                    os.fsync(handle)
-            finally:
-                os.close(handle)
+        _directory_sync(directory.parent)
     with span("operational_encode"):
         payload = json.dumps(value, sort_keys=True, allow_nan=False).encode()
     fd, temporary = tempfile.mkstemp(prefix=".safety-", dir=path.parent)
     try:
-        with os.fdopen(fd, "wb") as stream:
+        with _descriptor_stream(fd) as stream:
             with span("operational_write"):
                 stream.write(payload)
                 stream.flush()
             with span("operational_file_sync"):
                 os.fsync(stream.fileno())
-        with span("operational_replace"):
-            os.replace(temporary, path)
-        temporary = None
-        if os.name == "posix":
-            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                with span("operational_directory_sync"):
-                    os.fsync(directory)
-            finally:
-                os.close(directory)
-    finally:
-        if temporary is not None:
-            os.unlink(temporary)
+    except BaseException:
+        # Leave the entry for reconciliation. An open descriptor pins the
+        # inode, but the name can be replaced between stat and unlink.
+        try:
+            os.close(fd)
+        except BaseException:
+            pass
+        raise
+
+    # A close error must prevent publication. Once close is attempted we
+    # cannot safely retry it or verify ownership of the temporary entry.
+    os.close(fd)
+    with span("operational_replace"):
+        os.replace(temporary, path)
+    _directory_sync(path.parent)
+
+
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def _finite_json_float(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("Nonfinite JSON number")
+    return number
+
+
+def _invalid_json_constant(value):
+    raise ValueError("Nonfinite JSON constant")
 
 
 def read_json(path: Path, *, maximum_bytes: int = 1048576) -> dict | None:
-    if path.is_symlink():
-        raise SafetyStateError("Safety state must not be a symlink")
     try:
-        if path.stat().st_size > maximum_bytes:
+        inspected = path.lstat()
+        if stat.S_ISLNK(inspected.st_mode):
+            raise SafetyStateError("Safety state must not be a symlink")
+        if not stat.S_ISREG(inspected.st_mode):
+            raise SafetyStateError("Safety state must be a regular file")
+        if inspected.st_size > maximum_bytes:
             raise SafetyStateError("Safety state exceeds its size bound")
-        data = json.loads(path.read_text())
+        flags = (os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+                 | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+        try:
+            fd = os.open(path, flags)
+        except OSError as error:
+            if error.errno == errno.ELOOP:
+                raise SafetyStateError("Safety state must not be a symlink") from error
+            raise
+        try:
+            opened = os.fstat(fd)
+            if (not stat.S_ISREG(opened.st_mode)
+                    or (opened.st_dev, opened.st_ino) != (inspected.st_dev, inspected.st_ino)):
+                raise SafetyStateError("Safety state changed during opening")
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                payload = stream.read(maximum_bytes + 1)
+        finally:
+            os.close(fd)
+        if len(payload) > maximum_bytes:
+            raise SafetyStateError("Safety state exceeds its size bound")
+        data = json.loads(payload.decode("utf-8"), object_pairs_hook=_unique_json_object,
+                          parse_float=_finite_json_float, parse_constant=_invalid_json_constant)
     except FileNotFoundError:
         return None
-    except (ValueError, UnicodeError) as error:
+    except (ValueError, UnicodeError, RecursionError) as error:
         raise SafetyStateError("Invalid safety state") from error
     if not isinstance(data, dict):
         raise SafetyStateError("Safety state must be an object")

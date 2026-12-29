@@ -4,12 +4,17 @@ from __future__ import annotations
 import json
 import math
 import os
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from ..planning.catalog import Catalog
 from ..state import GameSnapshot
 from ..telemetry import Trace
 from ..iteration_timing import native_io, request_size, decode_native
+
+
+if TYPE_CHECKING:
+    from .observed_factory import ObservedFactory
 
 
 class SessionRcon:
@@ -244,37 +249,71 @@ class FleBackend:
         if self.profile_observations or self.consolidated_observations:
             from ..observation import profile_backend
             with profile_backend(self):
-                if self._has_coherent_observation():
-                    return self._observe_coherent()
+                native = self._coherent_observer()
+                if native is not None:
+                    return self._observe_coherent(native)
                 return self._observe_legacy()
         return self._observe_legacy()
 
-    def _has_coherent_observation(self) -> bool:
+    def _coherent_observer(self) -> ObservedFactory | None:
         from .observed_factory import ObservedFactory
+        if not self.consolidated_observations:
+            return None
         native = self._factory
         while native is not None:
             if isinstance(native, ObservedFactory):
-                return (self.consolidated_observations
-                        and getattr(native, 'coherent_observation_version', None) == 2)
+                return native if getattr(native, 'coherent_observation_version', None) == 2 else None
             native = getattr(native, 'native', None)
-        return False
+        return None
 
-    def _observe_coherent(self) -> GameSnapshot:
+    def _observe_coherent(self, native: ObservedFactory) -> GameSnapshot:
         from . import has_adapter
         from .craft_jobs import CraftJobFactory
-        snapshot = GameSnapshot(world_kind='fle', alerts=[self._error] if self._error else [])
-        snapshot = self._factory.observe(snapshot)
-        identity = (snapshot.session_id, snapshot.tick)
-        if getattr(snapshot, '_coherent_observation_verified', None) != identity:
-            raise ValueError('Coherent observation provider did not validate this snapshot')
-        if (has_adapter(self._factory, CraftJobFactory)
-                and getattr(snapshot, '_atomic_inventory_verified', None) != identity):
-            raise ValueError('Atomic inventory provider did not validate this snapshot')
-        return snapshot
+        # Restore the decoder's published state if a wrapper or final check fails.
+        fields = ((self, ('_resources', '_drill', '_bootstrap_output_pending')),
+                  (native, ('_coherent_identity', '_coherent_tick', '_coherent_drill',
+                            '_coherent_player_index')))
+        missing = object()
+        prior = [(obj, name, vars(obj).get(name, missing))
+                 for obj, names in fields for name in names]
+        accepted = False
+        try:
+            snapshot = GameSnapshot(world_kind='fle', alerts=[self._error] if self._error else [])
+            snapshot = self._factory.observe(snapshot)
+            identity = (snapshot.session_id, snapshot.tick)
+            if getattr(snapshot, '_coherent_observation_verified', None) != identity:
+                raise ValueError('Coherent observation provider did not validate this snapshot')
+            if (has_adapter(self._factory, CraftJobFactory)
+                    and getattr(snapshot, '_atomic_inventory_verified', None) != identity):
+                raise ValueError('Atomic inventory provider did not validate this snapshot')
+            if snapshot._coherent_player_index is not None:
+                native._coherent_player_index = snapshot._coherent_player_index
+            accepted = True
+            return snapshot
+        finally:
+            if not accepted:
+                for obj, name, value in prior:
+                    if value is missing:
+                        vars(obj).pop(name, None)
+                    else:
+                        vars(obj)[name] = value
 
     def _observe_legacy(self) -> GameSnapshot:
         from fle.env import Prototype
 
+        prior_resources = self._resources
+        prior_drill = self._drill
+        try:
+            return self._observe_legacy_read(Prototype)
+        except BaseException:
+            # The legacy helpers publish these references incrementally. Keep the
+            # last accepted observation intact if any later read or validation
+            # rejects this attempt.
+            self._resources = prior_resources
+            self._drill = prior_drill
+            raise
+
+    def _observe_legacy_read(self, Prototype) -> GameSnapshot:
         native_controls = self._fair.call("observe")
         tools = self._tools
         raw = self._instance.rcon_client.send_command(
@@ -343,14 +382,10 @@ class FleBackend:
 
         tools = self._tools
         self._error = ""
-        if action != "idle" and self._has_coherent_observation():
-            from .observed_factory import ObservedFactory
-            native = self._factory
-            while native is not None:
-                if isinstance(native, ObservedFactory):
-                    native._discovery_epoch += 1
-                    break
-                native = getattr(native, "native", None)
+        if action != "idle":
+            native = self._coherent_observer()
+            if native is not None:
+                native._discovery_epoch += 1
         try:
             if action == "idle":
                 return "Waiting for production"

@@ -45,15 +45,60 @@ class Client:
                            'settled_factory': {'sites': {}, 'output_offers': {}, 'outpost_offers': {}}})
 
 
-def test_completed_routes_attach_read_only_after_both_summary_and_paid_cells_match():
+def assert_completed_read_commands(client):
+    snapshot = current_connector_snapshot_command(client.row, completed_routes=True)
+    page = ('/sc rcon.print(helpers.table_to_json(storage.campaign.connector_page('
+            + json.dumps(RECEIPT) + ',1,1)))')
+    assert client.commands == ['/sc ' + PROBE, snapshot, page, snapshot]
+
+
+@pytest.mark.parametrize('advance_tick', [False, True], ids=['same-tick', 'advancing-tick'])
+def test_completed_routes_attach_read_only_after_both_summary_and_paid_cells_match(advance_tick):
     client = Client()
-    original = deepcopy(client.binding)
+    original = json.dumps(client.binding)
+    expected = deepcopy(client.ownership)
+    if advance_tick:
+        def advance_and_reorder(ownership):
+            ownership['tick'] += 1
+            route = ownership['routes'][RECEIPT]
+            ownership['routes'][RECEIPT] = dict(reversed(route.items()))
+
+        client.after = advance_and_reorder
+        expected['tick'] += 1
+
     result = readback(client, checkpoint_binding=client.binding)
     assert result['connector_snapshot_qualified'] is True
-    assert result['connector_snapshot_ownership'] == client.ownership
-    assert client.binding == original
-    assert len(client.commands) == 4
-    assert not any('c.observe()' in command for command in client.commands)
+    assert result['connector_snapshot_tick'] == expected['tick']
+    assert (json.dumps(result['connector_snapshot_ownership'], sort_keys=True)
+            == json.dumps(expected, sort_keys=True))
+    assert json.dumps(client.binding) == original
+    assert_completed_read_commands(client)
+
+
+@pytest.mark.parametrize(('field', 'replacement'), [
+    pytest.param('paid', True, id='paid-bool'),
+    pytest.param('paid', 1.0, id='paid-float'),
+    pytest.param('external', False, id='external-bool'),
+    pytest.param('external', 0.0, id='external-float'),
+    pytest.param('owned', 1.0, id='owned-float'),
+    pytest.param('actor_unit', 13.0, id='actor-float'),
+    pytest.param('source_unit', 11.0, id='source-float'),
+    pytest.param('target_unit', 12.0, id='target-float'),
+])
+def test_completed_route_summary_type_change_after_detail_page_is_rejected(field, replacement):
+    client = Client()
+    original = json.dumps(client.binding)
+
+    def change_type(ownership):
+        ownership['tick'] += 1
+        ownership['routes'][RECEIPT][field] = replacement
+
+    client.after = change_type
+    with pytest.raises(RuntimeError, match='ledger changed during attachment'):
+        readback(client, checkpoint_binding=client.binding)
+
+    assert json.dumps(client.binding) == original
+    assert_completed_read_commands(client)
 
 
 @pytest.mark.parametrize('change', ['unit', 'position', 'payment', 'endpoint', 'missing',

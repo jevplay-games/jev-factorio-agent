@@ -4,12 +4,28 @@ from __future__ import annotations
 import argparse
 import json
 import math
+from collections.abc import Iterator
 from pathlib import Path
+from typing import BinaryIO
 
-from .research_events import EvidenceError, load_json
+from .research_events import MAX_LINE_BYTES, EvidenceError, load_json
 from .research_evaluation import evaluate_run
 from .research_reports import experiment_summary, write_report
 from .telemetry import WAIT_ACTIONS, validate_attempt
+from .wait_record_codec import MAX_RECORD_BYTES
+
+
+_FORMAT_PROBE_MAX_LINE_BYTES = max(MAX_LINE_BYTES, MAX_RECORD_BYTES)
+
+
+def _legacy_identity(record: dict) -> tuple:
+    identity = tuple(record.get(key) for key in (
+        "session_id", "world_kind", "target", "policy", "requested_model"))
+    try:
+        hash(identity)
+    except TypeError as exc:
+        raise ValueError("Invalid evaluation identity") from exc
+    return identity
 
 
 def read_records(path: Path) -> list[dict]:
@@ -20,25 +36,34 @@ def read_records(path: Path) -> list[dict]:
         raise ValueError("Empty evaluation log")
     if any(not isinstance(r, dict) or r.get("controller") != "hierarchical" for r in records):
         raise ValueError("Do not mix sessions, policies, targets, or log schemas")
-    identity = {(r.get("session_id"), r.get("world_kind"), r.get("target"),
-                 r.get("policy"), r.get("requested_model")) for r in records}
+    identity = {_legacy_identity(r) for r in records}
     if len(identity) != 1:
         raise ValueError("Do not mix sessions, policies, targets, or log schemas")
     return records
 
 
-def _attempt_counts(records: list[dict]) -> dict:
-    identities, finished = {}, {}
-    legacy = False
-    for record in records:
+class _AttemptCounts:
+    def __init__(self) -> None:
+        self.identities = {}
+        self.finished = {}
+        self.legacy = False
+        self.legacy_verified_action_records = 0
+
+    def add(self, record: dict) -> None:
         version = record.get("schema_version", 1)
         if type(version) is not int or version not in {1, 2}:
             raise ValueError("Unsupported evaluation schema")
         if version == 1:
-            legacy = True
+            self.legacy = True
             if record.get("background_attempt") is not None:
                 raise ValueError("Legacy evaluation schema has unsupported background attempt")
-            continue
+            if record.get("verified") is True:
+                try:
+                    if record.get("action") not in {"observe", "verify", *WAIT_ACTIONS}:
+                        self.legacy_verified_action_records += 1
+                except TypeError as exc:
+                    raise ValueError("Invalid verified legacy action") from exc
+            return
         if "attempt" not in record or not isinstance(record.get("attempt_outcomes"), list):
             raise ValueError("Missing version 2 attempt evidence")
         if len(record["attempt_outcomes"]) > 64:
@@ -53,45 +78,50 @@ def _attempt_counts(records: list[dict]) -> dict:
                 raise ValueError("Unsupported background attempt schema")
             evidence.append((background_attempt, False))
         for attempt, complete in evidence:
-            validate_attempt(attempt, finished=complete)
+            try:
+                validate_attempt(attempt, finished=complete)
+            except (TypeError, OverflowError) as exc:
+                raise ValueError("Invalid attempt evidence") from exc
             key = attempt["id"]
             identity = {k: attempt[k] for k in (
                 "origin", "action", "plan_id", "step_index", "step_sha256", "started_tick",
                 "started_at_utc", "process_id", "expected_unit_number", "receipt",
             )}
-            if key in identities and identities[key] != identity:
+            if key in self.identities and self.identities[key] != identity:
                 raise ValueError("Conflicting attempt identity")
-            identities[key] = identity
+            self.identities[key] = identity
             if complete:
-                if key in finished and finished[key] != attempt:
+                if key in self.finished and self.finished[key] != attempt:
                     raise ValueError("Conflicting attempt outcome")
-                finished[key] = attempt
-    verified = [a for a in finished.values() if a["outcome"] == "verified"]
-    actions = sum(a["action"] not in WAIT_ACTIONS for a in verified)
-    return {
-        "verified_actions": None if legacy else actions,
-        "identified_verified_actions": actions,
-        "verified_waits": sum(a["action"] in WAIT_ACTIONS for a in verified),
-        "identified_attempts": len(identities),
-        "legacy_records_present": legacy,
-        "attempt_count_scope": "Unique IDs present in log, including carried checkpoint outcomes; not a full-campaign total",
-        "legacy_verified_action_records": sum(
-            r.get("schema_version", 1) == 1 and r.get("verified") is True
-            and r.get("action") not in {"observe", "verify", *WAIT_ACTIONS} for r in records
-        ),
-        "verification_latency_seconds": [a["latency_seconds"] for a in verified
-                                          if a["latency_seconds"] is not None],
-        "unknown_verification_latencies": sum(a["latency_seconds"] is None for a in verified),
-    }
+                self.finished[key] = attempt
+
+    def result(self) -> dict:
+        verified = [a for a in self.finished.values() if a["outcome"] == "verified"]
+        actions = sum(a["action"] not in WAIT_ACTIONS for a in verified)
+        return {
+            "verified_actions": None if self.legacy else actions,
+            "identified_verified_actions": actions,
+            "verified_waits": sum(a["action"] in WAIT_ACTIONS for a in verified),
+            "identified_attempts": len(self.identities),
+            "legacy_records_present": self.legacy,
+            "attempt_count_scope": "Unique IDs present in log, including carried checkpoint outcomes; not a full-campaign total",
+            "legacy_verified_action_records": self.legacy_verified_action_records,
+            "verification_latency_seconds": [a["latency_seconds"] for a in verified
+                                              if a["latency_seconds"] is not None],
+            "unknown_verification_latencies": sum(a["latency_seconds"] is None for a in verified),
+        }
 
 
-def _production_delta(records: list[dict]) -> dict | None:
-    """Return an endpoint delta only when every captured counter snapshot is usable.
+class _ProductionDelta:
+    """Validate each snapshot, retaining only endpoint and previous counters."""
 
-    Missing maps make the measurement unknown. Missing item keys in an available
-    sparse map mean zero, and malformed counter values are rejected.
-    """
-    def counters(record: dict, field: str) -> dict | None:
+    def __init__(self) -> None:
+        self.first = None
+        self.previous = None
+        self.unknown = False
+
+    @staticmethod
+    def _counters(record: dict, field: str) -> dict | None:
         state = record.get(field)
         factory = state.get("factory") if isinstance(state, dict) else None
         if not isinstance(factory, dict) or "produced" not in factory or factory["produced"] is None:
@@ -110,47 +140,101 @@ def _production_delta(records: list[dict]) -> dict | None:
                 raise ValueError("Invalid production counter")
         return produced
 
-    snapshots, missing_snapshot = [], False
-    for record in records:
-        before = counters(record, "state")
-        after = counters(record, "after_state")
-        snapshots.extend((before, after))
-        missing_snapshot |= before is None or after is None
-    if missing_snapshot:
-        return None
-    for before, after in zip(snapshots, snapshots[1:]):
-        keys = before.keys() | after.keys()
-        if any(after.get(key, 0) < before.get(key, 0) for key in keys):
+    def add(self, record: dict) -> None:
+        for field in ("state", "after_state"):
+            current = self._counters(record, field)
+            if current is None:
+                self.unknown = True
+            elif self.first is None:
+                self.first = current
+            if current is not None and self.previous is not None:
+                keys = self.previous.keys() | current.keys()
+                if any(current.get(key, 0) < self.previous.get(key, 0) for key in keys):
+                    self.unknown = True
+            self.previous = current
+
+    def result(self) -> dict | None:
+        if self.unknown or self.first is None or self.previous is None:
             return None
-    before, after = snapshots[0], snapshots[-1]
-    delta = {key: after.get(key, 0) - before.get(key, 0) for key in before.keys() | after.keys()}
-    return delta
+        return {key: self.previous.get(key, 0) - self.first.get(key, 0)
+                for key in self.first.keys() | self.previous.keys()}
 
 
 def _summarize_legacy(path: Path) -> dict:
-    records = read_records(path)
-    last = records[-1]
-    calls = [r for r in records if r.get("model_call")]
-    observed_victory = any(
-        r["after_state"].get("victory") is True
-        and r["after_state"].get("victory_source") == "native:base-game-rocket-launch"
-        for r in records
-    )
+    from .wait_record_codec import iter_stream
+
+    attempts = _AttemptCounts()
+    production = _ProductionDelta()
+    last = None
+    count = calls = 0
+    token_usage_complete = True
+    models = set()
+    observed_victory = False
+
+    def token_counts(stream: BinaryIO) -> Iterator[int | float]:
+        nonlocal count, calls, last, observed_victory, token_usage_complete
+        identity = None
+        for record in iter_stream(stream, "gameplay", max_records=None, skip_blank=True):
+            if not isinstance(record, dict) or record.get("controller") != "hierarchical":
+                raise ValueError("Do not mix sessions, policies, targets, or log schemas")
+            current_identity = _legacy_identity(record)
+            if count and current_identity != identity:
+                raise ValueError("Do not mix sessions, policies, targets, or log schemas")
+            identity = current_identity
+            count += 1
+            attempts.add(record)
+            production.add(record)
+            if not observed_victory:
+                after = record.get("after_state")
+                if not isinstance(after, dict):
+                    raise ValueError("Invalid evaluation after_state")
+                observed_victory = (after.get("victory") is True
+                                    and after.get("victory_source") == "native:base-game-rocket-launch")
+            if record.get("model_call"):
+                calls += 1
+                usage = record.get("usage") or {}
+                if not isinstance(usage, dict):
+                    raise ValueError("Invalid model usage")
+                tokens = usage.get("input_tokens", 0)
+                if not isinstance(tokens, (int, float)):
+                    raise ValueError("Invalid model usage input_tokens")
+                token_usage_complete &= type(usage.get("input_tokens")) is int
+                model = record.get("resolved_model")
+                if model:
+                    try:
+                        models.add(model)
+                    except TypeError as exc:
+                        raise ValueError("Invalid resolved_model") from exc
+                yield tokens
+            last = {key: record[key] for key in ("session_id", "world_kind", "target", "policy", "status")
+                    if key in record}
+            last["reason"] = record.get("reason")
+            last["completed_goals"] = record.get("completed_goals", {})
+
+    with path.open("rb") as stream:
+        try:
+            input_tokens = sum(token_counts(stream))
+        except OverflowError as exc:
+            raise ValueError("Invalid model usage input_tokens") from exc
+    if last is None:
+        raise ValueError("Empty evaluation log")
+    try:
+        sorted_models = sorted(models)
+    except TypeError as exc:
+        raise ValueError("Incomparable resolved_model values") from exc
     return {
         "session_id": last["session_id"], "world_kind": last["world_kind"],
         "target": last["target"], "policy": last["policy"],
         "evidence_class": "synthetic" if last["world_kind"] == "mock" else "tool-assisted",
-        "terminal_status": last["status"], "terminal_reason": last.get("reason"),
-        "records": len(records), "model_calls": len(calls),
-        **_attempt_counts(records),
-        "observed_production_delta": _production_delta(records),
-        "milestones": last.get("completed_goals", {}),
+        "terminal_status": last["status"], "terminal_reason": last["reason"],
+        "records": count, "model_calls": calls,
+        **attempts.result(),
+        "observed_production_delta": production.result(),
+        "milestones": last["completed_goals"],
         "native_victory_event_observed": observed_victory and last["world_kind"] != "mock",
-        "input_tokens": sum((r.get("usage") or {}).get("input_tokens", 0) for r in calls),
-        "token_usage_complete": all(
-            type((r.get("usage") or {}).get("input_tokens")) is int for r in calls
-        ),
-        "models": sorted({r["resolved_model"] for r in calls if r.get("resolved_model")}),
+        "input_tokens": input_tokens,
+        "token_usage_complete": token_usage_complete,
+        "models": sorted_models,
     }
 
 
@@ -158,7 +242,9 @@ def _is_research(path: Path) -> bool:
     if path.is_dir():
         return True
     with path.open("rb") as stream:
-        for line in stream:
+        while line := stream.readline(_FORMAT_PROBE_MAX_LINE_BYTES + 1):
+            if len(line) > _FORMAT_PROBE_MAX_LINE_BYTES:
+                raise EvidenceError("Oversized evaluation log record")
             if line.strip():
                 first = load_json(line)
                 return any(key in first for key in ("schema", "event_type", "event_hash"))

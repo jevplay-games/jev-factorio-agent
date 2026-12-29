@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import hashlib
 import os
 from pathlib import Path
@@ -15,6 +16,41 @@ WITNESS_SCHEMA = "jev.bootstrap-output-ownership.v1"
 WITNESS_FIELDS = {"schema", "session_id", "actor_unit", "surface_index", "force_index",
     "drill_unit", "chest_unit", "drill_position", "drop_position", "chest_position",
     "origin", "authorization_sha256", "bound_at_tick", "asset_sha256"}
+
+
+def _strict_json(raw):
+    """Reject ambiguous objects and numbers outside the finite JSON domain."""
+    def object_pairs(pairs):
+        value = {}
+        for key, item in pairs:
+            if key in value:
+                raise ValueError("Duplicate bootstrap JSON key")
+            value[key] = item
+        return value
+
+    def finite_float(number):
+        value = float(number)
+        if not math.isfinite(value):
+            raise ValueError("Nonfinite bootstrap JSON number")
+        return value
+
+    def reject_constant(number):
+        raise ValueError("Nonfinite bootstrap JSON number")
+
+    try:
+        value = json.loads(raw, object_pairs_hook=object_pairs,
+                           parse_float=finite_float, parse_constant=reject_constant)
+    except RecursionError as exc:
+        raise ValueError("Bootstrap JSON nesting is too deep") from exc
+    stack = [(value, 1)]
+    while stack:
+        item, depth = stack.pop()
+        if isinstance(item, (dict, list)):
+            if depth > 128:
+                raise ValueError("Bootstrap JSON nesting is too deep")
+            children = item.values() if isinstance(item, dict) else item
+            stack.extend((child, depth + 1) for child in children)
+    return value
 
 
 def read_witness(attachment):
@@ -48,7 +84,7 @@ def read_witness(attachment):
             raise ValueError("Bootstrap ownership witness hash changed")
     finally:
         os.close(fd)
-    value = json.loads(raw)
+    value = _strict_json(raw)
     assets = attachment.get("native_installation", {}).get("assets", {})
     if (not isinstance(value, dict) or set(value) != WITNESS_FIELDS
             or value.get("schema") != WITNESS_SCHEMA
@@ -96,18 +132,18 @@ def decode(raw, result, attachment):
         return None
     if len(rows) != 1 or len(rows[0].encode()) > 32768:
         raise ValueError("Missing or ambiguous bootstrap output sidecar")
-    value = json.loads(rows[0])
+    value = _strict_json(rows[0])
     if (not isinstance(value, dict) or set(value) != {"schema", "tick", "session_id", "actor_unit", "output", "native_pending"}
             or type(value["schema"]) is not int or value["schema"] != 1
             or type(value["tick"]) is not int or type(value["actor_unit"]) is not int
             or type(value["native_pending"]) is not bool
             or any(value[k] != result[k] for k in ("tick", "session_id", "actor_unit"))):
         raise ValueError("Bootstrap output crossed observation identity")
-    result['factory']['bootstrap_output_pending'] = value['native_pending']
     row = value["output"]
     if row is False:
         if ROLE in result["factory"]["entities"]:
             raise ValueError("Unbound bootstrap output registration")
+        result['factory']['bootstrap_output_pending'] = value['native_pending']
         return None
     if not isinstance(row, dict):
         raise ValueError("Invalid bootstrap output sidecar")
@@ -115,4 +151,5 @@ def decode(raw, result, attachment):
         raise ValueError("Bootstrap output pending journal changed")
     if row.get("output") == []:
         row["output"] = {}
+    result['factory']['bootstrap_output_pending'] = value['native_pending']
     return row

@@ -73,6 +73,19 @@ class Catalog:
         ]
         return self._select_recipe(item, choices)
 
+    def _product_index(self):
+        by_product = {}
+        for recipe in self.recipes.values():
+            if recipe.get("hidden"):
+                continue
+            # Match recipe_for's any(): each recipe appears at most once.
+            products = dict.fromkeys(product["name"] for product in recipe["products"]
+                                     if product.get("probability", 1) == 1
+                                     and product.get("amount", 0) > 0)
+            for item in products:
+                by_product.setdefault(item, []).append(recipe)
+        return MappingProxyType({item: tuple(rows) for item, rows in by_product.items()})
+
     def _decision_indexes(self):
         """Read-only lookup structures for ONE synchronous material expansion.
 
@@ -81,24 +94,14 @@ class Catalog:
         caller edits must be visible on the very next decision. Recipe values
         are not a cached affordability, placement, or world-state decision.
         """
-        by_product, unlocked_by = {}, {}
+        unlocked_by = {}
         for name, technology in self.technologies.items():
             recipes = {effect.get("recipe") for effect in technology["effects"]
                        if effect.get("type") == "unlock-recipe"
                        and isinstance(effect.get("recipe"), str)}
             for recipe in recipes:
                 unlocked_by.setdefault(recipe, []).append(name)
-        for recipe in self.recipes.values():
-            if recipe.get("hidden"):
-                continue
-            # The old any(...) admitted each recipe ONCE, even if a product
-            # appeared twice. Preserve insertion order and disabled alternatives.
-            products = dict.fromkeys(product["name"] for product in recipe["products"]
-                                     if product.get("probability", 1) == 1
-                                     and product.get("amount", 0) > 0)
-            for item in products:
-                by_product.setdefault(item, []).append(recipe)
-        return (MappingProxyType({item: tuple(rows) for item, rows in by_product.items()}),
+        return (self._product_index(),
                 MappingProxyType({name: tuple(sorted(rows))
                                   for name, rows in unlocked_by.items()}))
 
@@ -107,7 +110,7 @@ class Catalog:
         return self.material_demands({item: amount}, inventory, researched)
 
     def material_demands(self, demand: dict[str, int], inventory: dict,
-                         researched: list[str]) -> MaterialPlan:
+                         researched: list[str], *, max_quantity: int | None = None) -> MaterialPlan:
         """Expand several tasks against one shared stock ledger."""
         recipes, selected = [], {}
         by_product, unlocked_by = self._decision_indexes()
@@ -136,4 +139,5 @@ class Catalog:
                         selections[item] = None
                 if selections[item] is not None:
                     selected[item] = selections[item]
-        return requirements(demand, inventory, recipes, selected=selected)
+        return requirements(demand, inventory, recipes, selected=selected,
+                            max_quantity=max_quantity)

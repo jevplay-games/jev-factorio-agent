@@ -94,8 +94,12 @@ def _ensure_directory(checkpoint: Path) -> Path:
     return directory
 
 
-def _read_regular(path: Path, *, max_bytes: int = MAX_SEGMENT_BYTES) -> tuple[bytes, tuple]:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+def _read_regular(path: Path, *, max_bytes: int = MAX_SEGMENT_BYTES,
+                  sync_expected: bytes | None = None) -> tuple[bytes, tuple]:
+    # Opening a FIFO for reading otherwise waits for a writer before fstat can
+    # reject it. Nonblocking mode has no effect on reads of regular files.
+    flags = ((os.O_RDWR if sync_expected is not None else os.O_RDONLY)
+             | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     fd = os.open(path, flags)
     try:
         before = os.fstat(fd)
@@ -118,7 +122,34 @@ def _read_regular(path: Path, *, max_bytes: int = MAX_SEGMENT_BYTES) -> tuple[by
         _check_owner_mode(path_info, directory=False)
         if _metadata(before) != _metadata(after) or not _same_handle_path(after, path_info):
             raise ValueError("Blocked-recovery archive segment changed while reading")
-        return b"".join(chunks), _metadata(path_info)
+        raw = b"".join(chunks)
+        if sync_expected is not None:
+            if raw != sync_expected:
+                raise ValueError("Blocked-recovery orphan segment does not match exact history")
+            # A complete orphan can have been left by a failed file sync. Keep
+            # the verified descriptor open through the durability barrier, then
+            # recheck both its bytes and its binding to the directory entry.
+            os.fsync(fd)
+            os.lseek(fd, 0, os.SEEK_SET)
+            remaining = len(raw)
+            chunks = []
+            while remaining:
+                part = os.read(fd, min(remaining, 1024 * 1024))
+                if not part:
+                    raise ValueError("Blocked-recovery archive segment was truncated during sync")
+                chunks.append(part)
+                remaining -= len(part)
+            if os.read(fd, 1) or b"".join(chunks) != sync_expected:
+                raise ValueError("Blocked-recovery archive segment changed during sync")
+            synced = os.fstat(fd)
+            synced_path = path.lstat()
+            _check_owner_mode(synced, directory=False)
+            _check_owner_mode(synced_path, directory=False)
+            if (_metadata(before) != _metadata(synced)
+                    or not _same_handle_path(synced, synced_path)):
+                raise ValueError("Blocked-recovery archive segment changed during sync")
+            path_info = synced_path
+        return raw, _metadata(path_info)
     finally:
         os.close(fd)
 
@@ -248,8 +279,10 @@ class VerifiedAttemptArchive:
             raise ValueError("Invalid persistent selection state fingerprint")
         self.validate_files()
         cursor = self._connection.execute(
-            "SELECT payload FROM attempts WHERE source_commit=? AND source_sha256=?",
-            (source["commit"], source["source_sha256"]))
+            "SELECT payload FROM attempts "
+            "WHERE source_commit=? AND source_sha256=? AND state_sha256=? "
+            "ORDER BY input_sha256",
+            (source["commit"], source["source_sha256"], state_sha256))
         try:
             rows = []
             for (payload,) in cursor:
@@ -317,8 +350,11 @@ def _new_index() -> VerifiedAttemptArchive:
         connection.execute("PRAGMA mmap_size=0")
         connection.execute("CREATE TABLE attempts ("
                             "source_commit TEXT NOT NULL, source_sha256 TEXT NOT NULL, "
-                            "input_sha256 TEXT NOT NULL, payload TEXT NOT NULL, "
+                            "input_sha256 TEXT NOT NULL, state_sha256 TEXT, "
+                            "payload TEXT NOT NULL, "
                             "PRIMARY KEY(source_commit, source_sha256, input_sha256)) WITHOUT ROWID")
+        connection.execute("CREATE INDEX attempts_selection_state ON attempts "
+                           "(source_commit, source_sha256, state_sha256, input_sha256)")
         connection.execute("CREATE TABLE segments (digest TEXT PRIMARY KEY, metadata TEXT NOT NULL) WITHOUT ROWID")
         return VerifiedAttemptArchive(tempdir, connection, database, None, None)
     except BaseException:
@@ -329,11 +365,14 @@ def _new_index() -> VerifiedAttemptArchive:
 def _index_row(index: VerifiedAttemptArchive, row: dict, session_id: str, last_tick: int) -> None:
     _validate_attempt(row, session_id, last_tick)
     source = row["source_revision"]
+    batch = row.get("selection_batch")
+    state_sha256 = batch.get("state_sha256") if isinstance(batch, dict) else None
     try:
         index._connection.execute(
-            "INSERT INTO attempts VALUES (?, ?, ?, ?)",
+            "INSERT INTO attempts VALUES (?, ?, ?, ?, ?)",
             (source["commit"], source["source_sha256"],
-             row["decision_input_sha256"], _canonical(row).decode("utf-8")))
+             row["decision_input_sha256"], state_sha256,
+             _canonical(row).decode("utf-8")))
     except sqlite3.IntegrityError as error:
         raise ValueError("Duplicate archived persistent blocked-recovery attempt") from error
 
@@ -396,9 +435,10 @@ def build_index(checkpoint: Path, memory) -> VerifiedAttemptArchive:
                     raise ValueError("Blocked-recovery archive segment hash mismatch")
                 try:
                     segment = json.loads(raw.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                    canonical = _canonical(segment)
+                except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
                     raise ValueError("Blocked-recovery archive segment is malformed") from error
-                if raw != _canonical(segment):
+                if raw != canonical:
                     raise ValueError("Blocked-recovery archive segment is not canonical")
                 required = {"schema", "session_id", "target", "first_sequence",
                             "last_sequence", "previous_sha256", "attempts"}
@@ -509,9 +549,7 @@ def archive_full_tail(checkpoint: Path, memory) -> VerifiedAttemptArchive:
         fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL
                      | getattr(os, "O_NOFOLLOW", 0), 0o600)
     except FileExistsError:
-        existing, _ = _read_regular(destination)
-        if existing != raw:
-            raise ValueError("Blocked-recovery orphan segment does not match exact history")
+        _read_regular(destination, sync_expected=raw)
     else:
         try:
             _check_owner_mode(os.fstat(fd), directory=False)
@@ -530,8 +568,7 @@ def archive_full_tail(checkpoint: Path, memory) -> VerifiedAttemptArchive:
                 raise OSError("Blocked-recovery archive entry changed during write")
         finally:
             os.close(fd)
-    # Also sync on exact-orphan reuse: the previous writer may have crashed
-    # after file fsync but before making the directory entry durable.
+    # Publish the directory entry only after the segment contents are synced.
     _sync_directory(directory)
     new_pointer = {
         "schema": 1, "session_id": memory.session_id, "target": memory.target,

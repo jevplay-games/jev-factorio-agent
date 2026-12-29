@@ -8,6 +8,36 @@ from .native_factory import NativeFactory
 from ..observation import parse_snapshot
 
 
+def _finite_number(value):
+    """Accept finite JSON-style numbers without bool or huge-int coercion leaks."""
+    if type(value) not in {int, float}:
+        return False
+    try:
+        return math.isfinite(value)
+    except (OverflowError, TypeError, ValueError):
+        return False
+
+
+def _finite_distance(x, y, player_position):
+    if (not _finite_number(x) or not _finite_number(y)
+            or not isinstance(player_position, (tuple, list)) or len(player_position) != 2
+            or not all(_finite_number(value) for value in player_position)):
+        return None
+    try:
+        distance = math.hypot(float(x) - float(player_position[0]),
+                              float(y) - float(player_position[1]))
+    except (OverflowError, TypeError, ValueError):
+        return None
+    return distance if math.isfinite(distance) else None
+
+
+def invalidate_discovery(native):
+    """Invalidate an observer through forwarding wrappers, if one is present."""
+    invalidate = getattr(native, "invalidate_discovery", None)
+    if callable(invalidate):
+        invalidate()
+
+
 class ObservedFactory(NativeFactory):
     def __init__(self, backend):
         super().__init__(backend)
@@ -25,11 +55,14 @@ class ObservedFactory(NativeFactory):
                 raise RuntimeError('Native coherent observation negotiation failed')
         self.coherent_observation_version = 2
 
+    def invalidate_discovery(self):
+        self._discovery_epoch += 1
+
     def execute(self, action, parameters, trace=None):
         # Invalidate before attempted topology/mining changes, including ambiguous failures.
         if action not in {"factory_insert", "factory_extract", "factory_wait",
                           "factory_craft", "factory_craft_job", "factory_research"}:
-            self._discovery_epoch += 1
+            self.invalidate_discovery()
         return super().execute(action, parameters, trace=trace)
 
     def observe(self, snapshot):
@@ -68,34 +101,41 @@ class ObservedFactory(NativeFactory):
             targets = {}
         if not isinstance(targets, dict) or set(targets) - {"wood", "coal", "iron-ore", "copper-ore", "stone"}:
             raise ValueError("Invalid discovery targets")
+        resources = self.backend._resources.copy()
+        distances = snapshot.nearby_resources.copy()
         factory["fair_resource_targets"] = {}
         for item in ("wood", "coal", "iron-ore", "copper-ore", "stone"):
-            self.backend._resources.pop(item, None)
-            snapshot.nearby_resources.pop(item, None)
+            resources.pop(item, None)
+            distances.pop(item, None)
             value = targets.get(item)
             if value is None:
                 continue
             position = value.get("position", {}) if isinstance(value, dict) else {}
             coordinates = [position.get(axis) for axis in ("x", "y")]
-            if (any(type(v) not in {int, float} or not math.isfinite(v) for v in coordinates)
+            if (any(not _finite_number(v) for v in coordinates)
                     or type(value.get("surface_index")) is not int or value["surface_index"] <= 0
                     or value.get("surface_index") != result["surface_index"]
                     or not isinstance(value.get("name"), str) or not value["name"]
                     or (item != "wood" and value["name"] != item)):
                 raise ValueError("Invalid consolidated discovery identity")
             location = Position(x=coordinates[0], y=coordinates[1])
-            self.backend._resources[item] = location
-            snapshot.nearby_resources[item] = math.hypot(
-                location.x - snapshot.player_position[0], location.y - snapshot.player_position[1])
+            distance = _finite_distance(location.x, location.y, snapshot.player_position)
+            if distance is None:
+                raise ValueError("Invalid consolidated discovery coordinates")
+            resources[item] = location
+            distances[item] = distance
             factory["fair_resource_targets"][item] = {key: value[key] for key in ("position", "surface_index", "name")}
         for item, resource in (("water", Resource.Water), ("crude-oil", Resource.CrudeOil)):
-            self.backend._resources.pop(item, None)
-            snapshot.nearby_resources.pop(item, None)
+            resources.pop(item, None)
+            distances.pop(item, None)
             try:
                 location = self.backend._tools.nearest(resource)
-                self.backend._resources[item] = location
-                snapshot.nearby_resources[item] = math.hypot(
-                    location.x - snapshot.player_position[0], location.y - snapshot.player_position[1])
+                x, y = location.x, location.y
+                distance = _finite_distance(x, y, snapshot.player_position)
+                if distance is None:
+                    continue
+                resources[item] = location
+                distances[item] = distance
             except Exception:
                 pass  # Unknown discovery never becomes free material or an execution precondition.
         if self.backend._drill is not None:
@@ -109,15 +149,27 @@ class ObservedFactory(NativeFactory):
                     break
         if not isinstance(factory.get("entities"), dict) or not isinstance(factory.get("receipts"), (dict, list)):
             raise ValueError("Invalid authoritative factory observation")
-        snapshot.factory = factory
-        snapshot.game_version = self.catalog.version
-        snapshot.researched = factory["researched"] or []
-        snapshot.victory = factory["rockets_launched"] > factory["rocket_baseline"]
-        snapshot.victory_source = "native:base-game-rocket-launch" if snapshot.victory else None
-        snapshot.tick = factory["tick"]
+        researched = factory["researched"] or []
+        victory = factory["rockets_launched"] > factory["rocket_baseline"]
+        game_version = self.catalog.version
         counts = result.get("cache", {})
+        increments = {}
         for key in ("hits", "misses"):
             if type(counts.get(key)) is not int or not 0 <= counts[key] <= 5:
                 raise ValueError("Invalid discovery cache diagnostics")
-            profile.cache[key] += counts[key]
+            increments[key] = profile.cache[key] + counts[key]
+
+        # Publish only after every field and diagnostic has been evaluated.
+        self.backend._resources.clear()
+        self.backend._resources.update(resources)
+        snapshot.nearby_resources.clear()
+        snapshot.nearby_resources.update(distances)
+        snapshot.factory = factory
+        snapshot.game_version = game_version
+        snapshot.researched = researched
+        snapshot.victory = victory
+        snapshot.victory_source = "native:base-game-rocket-launch" if victory else None
+        snapshot.tick = factory["tick"]
+        for key, value in increments.items():
+            profile.cache[key] = value
         return snapshot

@@ -19,6 +19,15 @@ by this source integration. **Native improvements are not yet established.**
 | P2 eligibility | Concrete rejected background candidates; current coverage/lead/margin; blocked plans, exact active step and retained paid role; optional collection-only research lookahead | Measure missed safe opportunities before enabling the coverage-margin experiment |
 | P2 host | Synchronized, allowlisted Linux memory/swap and CPU/memory/I/O pressure counters | Correlate native/RPC samples with host pressure; change one scoped host resource in dev, never infer paging from elapsed time alone |
 
+Gameplay `host_pressure` uses the capacity audit's validation for recognized
+memory counters and PSI rows. Memory remains in KiB and PSI retains `total` in
+microseconds. An unreadable or malformed memory sample is `null`; absent memory
+counters are listed in `memory_missing`. Each unreadable, empty or malformed PSI
+resource is `null`, independently of other resources. A valid CPU sample may
+contain only `some`. `available` means at least one recognized memory counter or
+PSI resource was observed, not that every field is present. Older records may
+omit these availability details.
+
 ## Explicit options and safe defaults
 
 All five new options default to disabled. Existing commands retain the previous

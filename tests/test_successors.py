@@ -268,3 +268,14 @@ def test_coal_funding_prevents_starting_a_competing_successor(tmp_path):
     plans, _ = loop._compile_candidates(state)
     assert not any(successors.MARKER in (p.materials or {}) for p in plans)
     assert not loop.memory.successor_projects and not backend.calls
+
+
+def test_successor_frontier_preserves_alias_blocker(tmp_path):
+    state = empty_state()
+    entities = state.factory['entities']
+    entities['alias'] = dict(entities[SOURCE], output={'iron-plate': 2})
+    loop = KIND(Backend(state), policy='deterministic', target='rocket_launch',
+                factory_scheduling='ready-work', checkpoint=str(tmp_path / 'state.json'))
+    loop.memory = loop.memory_type(state.session_id, loop.target, active_goal=loop.target)
+    plans, reason = loop._compile_candidates(state)
+    assert not plans and 'alias' in reason

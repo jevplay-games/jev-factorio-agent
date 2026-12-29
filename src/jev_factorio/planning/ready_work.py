@@ -22,7 +22,8 @@ from .productive_work import productive_work
 
 class ReadyWorkPlanner(EconomicProduction, FactoryPlanner):
     def __init__(self, catalog: Catalog, snapshot: GameSnapshot, goal: str,
-                 collection_batch: int = 10, max_candidates: int = 8) -> None:
+                 collection_batch: int = 10, max_candidates: int = 8, *,
+                 _decision_ledger: SupplyLedger | None = None) -> None:
         super().__init__(catalog, snapshot, goal)
         if type(collection_batch) is not int or not 1 <= collection_batch <= 50:
             raise ValueError("Collection batch must be an integer in [1, 50]")
@@ -34,7 +35,8 @@ class ReadyWorkPlanner(EconomicProduction, FactoryPlanner):
         self.targets: dict[str, int] = {}
         self.raw_targets: dict[str, int] = {}
         self.demands: dict[str, int] = {}
-        self.ledger = SupplyLedger.capture(snapshot, catalog)
+        self.ledger = (_decision_ledger if _decision_ledger is not None
+                       else SupplyLedger.capture(snapshot, catalog))
         self.speculative = False
         self.allow_service_visits = True
 
@@ -145,6 +147,24 @@ class ReadyWorkPlanner(EconomicProduction, FactoryPlanner):
         self.targets.update(self.raw_targets)
 
     def _batch_collection(self, plan: Plan, amount: int) -> Plan:
+        def finite_number(value):
+            if type(value) not in (int, float):
+                return False
+            try:
+                return math.isfinite(value)
+            except OverflowError:
+                return False
+
+        def deterministic_count(entry):
+            if any(key in entry for key in ("amount_min", "amount_max", "shared_probability")):
+                return False
+            for key, expected in (("probability", 1), ("independent_probability", 1),
+                                  ("extra_count_fraction", 0)):
+                value = entry.get(key, expected)
+                if not finite_number(value) or value != expected:
+                    return False
+            return True
+
         step = plan.steps[0]
         if step.action != "factory_extract":
             return plan
@@ -157,34 +177,74 @@ class ReadyWorkPlanner(EconomicProduction, FactoryPlanner):
         recipe_name = machine.get("recipe") or role.removeprefix("recipe:")
         recipe = self.catalog.recipes.get(recipe_name, {})
         if (not role.startswith(("recipe:", "capacity:")) or not recipe
-                or machine.get("crafting") is not True
-                or any(entry["type"] != "item" for entry in recipe.get("ingredients", []))):
+                or machine.get("crafting") is not True):
             return plan
-        prototype = self.catalog.machines.get(machine["name"], {})
-        if prototype.get("burner") and machine.get("fuel", {}).get("coal", 0) < 5:
+        name = machine.get("name")
+        if not isinstance(name, str) or not name:
             return plan
-        if prototype.get("electric") and machine.get("energy", 0) <= 0:
+        prototype = self.catalog.machines.get(name)
+        if not isinstance(prototype, dict):
             return plan
-        products = [entry for entry in recipe.get("products", [])
-                    if entry["name"] == item and entry.get("probability", 1) == 1]
-        if len(products) != 1 or not recipe.get("ingredients"):
+        burner, electric = prototype.get("burner"), prototype.get("electric")
+        if (type(burner) is not bool or type(electric) is not bool
+                or not (burner or electric)):
             return plan
-        output = products[0].get("amount", 0)
-        if output <= 0:
+        fuel = machine.get("fuel")
+        if (burner and (not isinstance(fuel, dict)
+                or type(fuel.get("coal")) is not int or fuel["coal"] < 5)):
             return plan
-        available = machine.get("output", {}).get(item, 0)
-        buffered_batches = min(
-            math.floor(machine.get("input", {}).get(entry["name"], 0) / entry["amount"])
-            for entry in recipe["ingredients"] if entry["amount"] > 0
-        )
+        energy = machine.get("energy")
+        if electric and (not finite_number(energy) or energy <= 0):
+            return plan
+        ingredients = recipe.get("ingredients")
+        products = recipe.get("products")
+        inputs, outputs = machine.get("input"), machine.get("output")
+        duration = recipe.get("energy")
+        if (not isinstance(ingredients, list) or not ingredients
+                or not isinstance(products, list) or not isinstance(inputs, dict)
+                or not isinstance(outputs, dict) or not finite_number(duration)
+                or duration <= 0 or not finite_number(duration * self.collection_batch * 120)):
+            return plan
+        names = set()
+        batches = []
+        for entry in ingredients:
+            if not isinstance(entry, dict):
+                return plan
+            name, quantity = entry.get("name"), entry.get("amount")
+            if (not isinstance(name, str) or not name or name in names
+                    or entry.get("type") != "item" or type(quantity) is not int
+                    or quantity <= 0 or not deterministic_count(entry)):
+                return plan
+            stock = inputs.get(name, 0)
+            if type(stock) is not int or stock < 0:
+                return plan
+            names.add(name)
+            batches.append(stock // quantity)
+        if any(not isinstance(entry, dict) for entry in products):
+            return plan
+        matching = [entry for entry in products if entry.get("name") == item]
+        if len(matching) != 1:
+            return plan
+        product = matching[0]
+        output = product.get("amount")
+        if (product.get("type") != "item" or type(output) is not int or output <= 0
+                or not deterministic_count(product)):
+            return plan
+        available = outputs.get(item, 0)
+        if type(available) is not int or available < 0:
+            return plan
+        buffered_batches = min(batches)
+        carried = self.snapshot.inventory.get(item, 0)
+        if type(amount) is not int or type(carried) is not int or carried < 0:
+            return plan
         potential = available + output * (buffered_batches + 1)
-        target = min(self.collection_batch, amount - self.snapshot.inventory.get(item, 0),
+        target = min(self.collection_batch, amount - carried,
                      potential)
         if target <= available:
             return plan
         return self._wait(
             "machine_output", item, target, role,
-            timeout=max(3600, math.ceil(recipe["energy"] * self.collection_batch * 120)),
+            timeout=max(3600, math.ceil(duration * self.collection_batch * 120)),
             identity=f"batch:{role}:{item}:target:{target}",
         )
 
@@ -210,7 +270,7 @@ class ReadyWorkPlanner(EconomicProduction, FactoryPlanner):
                 from ..coal_supply import private_source_roles
                 network_sources = private_source_roles(self.snapshot)
                 for role, machine in sorted(self.entities.items()):
-                    if role in network_sources:
+                    if role in network_sources or self._private_successor_output(role):
                         continue  # The batch-wait fallback obeys the same source lock.
                     available = machine.get("output", {}).get(item, 0)
                     if available and role != plan.steps[0].parameters["role"]:
@@ -218,7 +278,9 @@ class ReadyWorkPlanner(EconomicProduction, FactoryPlanner):
                             self._transfer(role, item, min(missing, available), extracting=True),
                             amount,
                         )
-                        if alternative.steps[0].action == "factory_extract":
+                        step = alternative.steps[0]
+                        if (step.action == "factory_extract" and step.allowed(self.snapshot)
+                                and not step.satisfied(self.snapshot)):
                             return alternative
             return batched
         return plan

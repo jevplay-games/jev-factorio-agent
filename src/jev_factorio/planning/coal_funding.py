@@ -33,6 +33,23 @@ STATE_FIELDS = {'schema', 'key', 'bundle', 'kit', 'held', 'catalog_sha256',
 MARKER_FIELDS = {'schema', 'key', 'bundle_sha256', 'catalog_sha256', 'observed_tick'}
 
 
+def _same_evidence(left: object, right: object) -> bool:
+    """Compare JSON evidence without Python's cross-type numeric equality.
+
+    Plan.to_dict retains tuples, while a JSON checkpoint reload uses lists.
+    Both represent JSON arrays; all scalar types remain distinct.
+    """
+    if type(left) in (list, tuple) and type(right) in (list, tuple):
+        return len(left) == len(right) and all(_same_evidence(a, b) for a, b in zip(left, right))
+    if type(left) is dict and type(right) is dict:
+        return (all(type(key) is str for key in left)
+                and all(type(key) is str for key in right)
+                and left.keys() == right.keys()
+                and all(_same_evidence(value, right[key]) for key, value in left.items()))
+    return (type(left) is type(right) and type(left) in (str, int, float, bool, type(None))
+            and left == right)
+
+
 def project_key(targets: list) -> str:
     """Same targets retain their budget across order, layout and unit changes."""
     coal.validate_targets(targets)
@@ -251,7 +268,7 @@ def candidate(snapshot: GameSnapshot, catalog: Catalog, *, reserved=None, job=No
 
 
 def held_stock(snapshot: GameSnapshot, catalog: Catalog, kit: dict, reserved=None, job=None) -> dict:
-    ledger = SupplyLedger.capture(snapshot, catalog, reserved=reserved, job=job)
+    ledger = SupplyLedger.capture_inventory(snapshot, reserved=reserved, job=job)
     return {item: int(min(amount, ledger.carried.get(item, 0))) for item, amount in kit.items()
             if min(amount, ledger.carried.get(item, 0)) > 0}
 
@@ -284,7 +301,7 @@ def fresh_permission(plan: Plan, step: Step, snapshot: GameSnapshot, catalog: Ca
         marker = (plan.materials or {}).get(MARKER)
         if (not isinstance(marker, dict) or set(marker) != MARKER_FIELDS
                 or not solid.integer(marker['observed_tick'], 0, snapshot.tick)
-                or len(plan.steps) != 1 or step != plan.steps[0]):
+                or len(plan.steps) != 1 or not _same_evidence(asdict(step), asdict(plan.steps[0]))):
             return False
         if state:
             validate_active(state, plan, snapshot.tick, options.get("goal", "rocket_launch"))
@@ -294,10 +311,11 @@ def fresh_permission(plan: Plan, step: Step, snapshot: GameSnapshot, catalog: Ca
             check_state['actions'] -= 1
         current, _ = candidate(snapshot, catalog, **{**options, 'state': check_state})
         if (current is None or current.id != plan.id or current.goal != plan.goal
-                or (plan.materials or {}).get("coal_kit_cost") != current.materials["coal_kit_cost"]):
+                or not _same_evidence((plan.materials or {}).get("coal_kit_cost"),
+                                      current.materials["coal_kit_cost"])):
             return False
         expected = {**current.materials[MARKER], 'observed_tick': marker['observed_tick']}
-        if marker != expected:
+        if not _same_evidence(marker, expected):
             return False
         a, b = asdict(step), asdict(current.steps[0])
         if step.action == 'factory_extract':
@@ -307,7 +325,7 @@ def fresh_permission(plan: Plan, step: Step, snapshot: GameSnapshot, catalog: Ca
                 return False
             a['parameters'].pop('receipt')
             b['parameters'].pop('receipt')
-        return a == b
+        return _same_evidence(a, b)
     except (ValueError, KeyError, TypeError, AttributeError, IndexError):
         return False
 
@@ -317,7 +335,8 @@ def ranking_marker(plan: Plan, snapshot: GameSnapshot) -> bool:
     marker = (plan.materials or {}).get(MARKER)
     approved = getattr(snapshot, '_coal_kit_annotations', {})
     return (isinstance(marker, dict) and isinstance(approved, dict)
-            and plan.to_dict() == approved.get(plan.id)
-            and marker.get('schema') == 1 and marker.get('observed_tick') == snapshot.tick
+            and _same_evidence(plan.to_dict(), approved.get(plan.id))
+            and solid.integer(marker.get('schema'), 1, 1)
+            and solid.integer(marker.get('observed_tick'), snapshot.tick, snapshot.tick)
             and plan.id == marker.get('key') and len(plan.steps) == 1
             and plan.steps[0].action in {'factory_extract', 'factory_craft'})

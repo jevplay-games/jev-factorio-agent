@@ -202,10 +202,10 @@ def test_invalid_native_insertable_hint_fails_before_due_action(insertable):
 def test_aliased_native_unit_cannot_be_grouped_twice():
     state, data = owned_furnace(fuel=0)
     state.factory['entities']['output:inserter'] = machine(
-        'burner-inserter', unit_number=2547, fuel={'coal': 1})
+        'burner-inserter', unit_number=2547, recipe='iron-plate', fuel={'coal': 1})
     state.factory['output_buffers'] = {'sources': {'recipe:iron-plate': {
         'item': 'iron-plate', 'chest_role': 'output:chest',
         'state': 'ready', 'topology': True,
         'parts': {'inserter': {'role': 'output:inserter'}}}}}
-    with pytest.raises(ValueError, match='Aliased'):
+    with pytest.raises(ValueError, match='^Aliased fuel observations disagree$'):
         next_iron_step(state, data)

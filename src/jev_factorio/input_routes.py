@@ -39,6 +39,7 @@ def sources(snapshot) -> dict:
             or not _integer(data.get("tick")) or data["tick"] != snapshot.tick
             or not isinstance(data.get("sources"), dict) or len(data["sources"]) > (4 if "successors" in snapshot.factory else 2)):
         raise ValueError("Missing or stale input-route telemetry")
+    units, roles = set(), set()
     for source, row in data["sources"].items():
         if (source not in ORES or source.startswith("growth:") and "successors" not in snapshot.factory
                 or not isinstance(row, dict) or row.get("source") != source
@@ -82,7 +83,12 @@ def sources(snapshot) -> dict:
         if ((row["state"] == "proposed" and (row["parts"] or row["topology"]))
                 or (row["state"] == "ready" and (len(row["parts"]) != len(steps) or not row["topology"]))):
             raise ValueError("Inconsistent input-route phase")
-        units, roles, receipts = {row["source_unit"]}, set(), set()
+        if row["source_unit"] in units:
+            raise ValueError("Duplicate input-route source unit")
+        units.add(row["source_unit"])
+        # Older routes could share a receipt across sources. Preserve those
+        # receipts: completion also binds the source, layout, part and entity.
+        receipts = set()
         for part in row["parts"].values():
             if (not isinstance(part, dict) or not _text(part.get("role"))
                     or not _text(part.get("receipt")) or not _integer(part.get("unit_number"), 1)
@@ -108,7 +114,8 @@ def current(row: dict, snapshot) -> bool:
         receipt = row["parts"].get(step["part"])
         if receipt:
             entity = entities.get(receipt["role"], {})
-            if (entity.get("unit_number") != receipt["unit_number"]
+            if (not _integer(entity.get("unit_number"), 1)
+                    or entity.get("unit_number") != receipt["unit_number"]
                     or entity.get("name") != step["name"]
                     or entity.get("position") != step["position"]):
                 return False
@@ -129,11 +136,14 @@ def remaining(row: dict, reserve_belts: int | None = None) -> dict[str, int]:
 def allowed(parameters: dict, snapshot) -> bool:
     validate(parameters)
     try:
-        row = sources(snapshot).get(parameters["source"])
+        rows = sources(snapshot)
+        row = rows.get(parameters["source"])
         if not row or not current(row, snapshot) or row["layout"] != parameters["layout"]:
             return False
         todo = [s for s in row["steps"] if s["part"] not in row["parts"]]
         return bool(todo and todo[0]["part"] == parameters["part"]
+                    and all(part["receipt"] != parameters["receipt"]
+                            for other in rows.values() for part in other["parts"].values())
                     and (row["state"] == "proposed" or row["reserve_belts"] == parameters["reserve_belts"])
                     and all(snapshot.inventory.get(k, 0) >= v
                             for k, v in remaining(row, parameters["reserve_belts"]).items())
