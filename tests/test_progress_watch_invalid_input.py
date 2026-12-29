@@ -261,3 +261,80 @@ def test_container_limit_includes_root(source, levels, leaf, poll, tmp_path):
     assert state['attention'] is (levels > 64)
     assert bool(state['banner']) is (levels > 64)
     assert bool(state['probe_error']) is (source == 'probe' and levels > 64)
+
+
+def test_rejected_timestamp_stays_rejected_until_tick_advances(poll, tmp_path):
+    (tmp_path / 'status.json').write_text(json.dumps({
+        'session_id': 'campaign', 'at': 999, 'progress_tick': 80,
+        'last_progress_at': [RAW_MARKER],
+    }))
+    for _ in range(2):
+        state = poll(sample(last_progress_at=NOW))
+        assert state['status'] == 'no_progress'
+        assert state['last_progress_at'] is None
+    assert poll(sample(progress_tick=81, last_progress_at=NOW))['status'] == 'progressing'
+
+
+@pytest.mark.parametrize('field,value', [
+    ('progress_tick', [RAW_MARKER]), ('last_progress_at', [RAW_MARKER]),
+    ('at', HUGE), ('rollback_at', [RAW_MARKER]),
+])
+def test_bad_watermark_warns_on_first_healthy_poll(field, value, poll, tmp_path):
+    previous = {'session_id': 'campaign', 'at': 999, 'progress_tick': 80,
+                'last_progress_at': 700, field: value}
+    (tmp_path / 'status.json').write_text(json.dumps(previous))
+    state = poll(sample(last_progress_at=NOW))
+    assert state['state_error'] and 'stored state' in state['banner']
+    assert state['attention'] and len(state['banner']) <= 240
+    if field == 'progress_tick':
+        assert state['last_progress_at'] == NOW
+    else:
+        assert state['progress_tick'] == 80
+
+
+@pytest.mark.parametrize('bad', [
+    {'child_alive': []}, {'owner_alive': 'yes'},
+    {'checkpoint_status': 'mystery', 'child_alive': False},
+    {'checkpoint_status': 'completed', 'child_alive': []},
+])
+def test_stopped_precedence_cannot_save_invalid_probe(bad, poll):
+    poll(sample())
+    state = poll(sample(progress_tick=999, last_progress_at=NOW, **bad))
+    assert state['status'] in ('stopped', 'completed')
+    assert state['progress_tick'] == 80
+    assert poll(sample(progress_tick=81, last_progress_at=NOW))['status'] == 'progressing'
+
+
+@pytest.mark.parametrize('machines', [
+    [{**FURNACE, 'products_finished': 1}, FURNACE],
+    [FURNACE, {**FURNACE, 'unit_number': 2}],
+    [FURNACE, {**FURNACE, 'recipe': 'copper-plate', 'role': 'recipe:copper-plate'}],
+    [FURNACE, {'unit_number': 2}],
+    [FURNACE] * 4,
+])
+def test_bad_retained_furnaces_warn_and_reset_baseline(machines, poll, tmp_path):
+    previous = {'session_id': 'campaign', 'at': 999, 'progress_tick': 80,
+                'last_progress_at': 700, 'smelting_progress': {
+                    'force_index': 1, 'observed_tick': 30, 'machines': machines}}
+    (tmp_path / 'status.json').write_text(json.dumps(previous))
+    probe = sample(checkpoint_status='blocked', reason='low choice confidence',
+                   native_smelting={'force_index': 1, 'observed_tick': 40, 'machines': [FURNACE]})
+    state = poll(probe)
+    assert state['status'] == 'blocked'
+    assert state['attention'] and 'stored state' in state['banner']
+    assert state['smelting_progress']['machines'][0]['advanced_at'] is None
+    assert poll(probe)['status'] == 'blocked'
+
+
+def test_bad_probe_cannot_set_reset_furnace_baseline(poll, tmp_path):
+    previous = {'session_id': 'campaign', 'at': 999, 'progress_tick': 80,
+                'last_progress_at': 700, 'smelting_progress': {
+                    'force_index': 1, 'observed_tick': 30, 'machines': [FURNACE, FURNACE]}}
+    (tmp_path / 'status.json').write_text(json.dumps(previous))
+    native = {'force_index': 1, 'observed_tick': 40, 'machines': [FURNACE]}
+    state = poll(sample(child_alive=[], native_smelting=native))
+    assert state['status'] == 'stopped'
+    assert state['smelting_progress'] is None
+    healthy = poll(sample(native_smelting=native))
+    assert healthy['status'] == 'no_progress'
+    assert healthy['smelting_progress']['machines'][0]['advanced_at'] is None

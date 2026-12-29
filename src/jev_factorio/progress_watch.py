@@ -211,7 +211,24 @@ def smelting_progress(sample, previous, now):
         raise ValueError('invalid native smelting evidence')
     old = previous if isinstance(previous, dict) else {}
     old_machines = old.get('machines', [])
-    if not isinstance(old_machines, list):
+    if not isinstance(old_machines, list) or len(old_machines) > 3:
+        raise ValueError('invalid retained native smelting evidence')
+    seen_old = set()
+    for row in old_machines:
+        if (not isinstance(row, dict) or not counter(row.get('unit_number'))
+                or row['unit_number'] == 0 or row.get('recipe') not in (
+                    'iron-plate', 'copper-plate', 'steel-plate')
+                or row.get('role') != 'recipe:' + row['recipe']
+                or row.get('name') not in ('stone-furnace', 'steel-furnace', 'electric-furnace')
+                or not counter(row.get('products_finished'))
+                or type(row.get('crafting')) is not bool
+                or row['role'] in seen_old or row['unit_number'] in seen_old
+                or (row.get('advanced_at') is not None and
+                    (not number(row['advanced_at']) or not 0 <= row['advanced_at'] <= now + 2))):
+            raise ValueError('invalid retained native smelting evidence')
+        seen_old.update((row['role'], row['unit_number']))
+    if old and (not counter(old.get('force_index')) or old['force_index'] < 1
+                or not counter(old.get('observed_tick'))):
         raise ValueError('invalid retained native smelting evidence')
     result = {'observed_tick': sample['observed_tick'],
               'force_index': sample['force_index'], 'machines': []}
@@ -300,6 +317,11 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
         reference_at = max(reference_at, rollback_at)
     valid_prior_stamp = number(prior_stamp) and 0 <= prior_stamp <= reference_at + 2
     future_prior_stamp = valid_prior_stamp and prior_stamp > now + 2
+    rejected_stamp = (prior_tick is not None and
+                      (prior.get('rejected_progress_time') is True or
+                       ('rejected_progress_time' in prior and
+                        type(prior['rejected_progress_time']) is not bool) or
+                       prior_stamp is not None and not valid_prior_stamp))
     result = {'schema': 1, 'at': now, 'session_id': session_id,
               'status': 'unknown', 'attention': True,
               'reason': clock_reason if future_prior_stamp else 'probe unavailable',
@@ -311,6 +333,8 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
               'research_progress': None, 'smelting_progress': None}
     if future_prior_stamp:
         result['rollback_at'] = reference_at
+    if rejected_stamp:
+        result['rejected_progress_time'] = True
     if valid_prior_at and now + 2 < prior_at:
         result['reason'] = clock_reason
         return result
@@ -329,7 +353,7 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
         result['reason'] = 'verified progress tick regressed'
         return result
     # A repeated historical tick cannot be made fresh by a rewritten timestamp.
-    if prior_tick == tick and prior_stamp is not None:
+    if prior_tick == tick and (prior_stamp is not None or rejected_stamp):
         if future_prior_stamp:
             return result
         stamp = prior_stamp if valid_prior_stamp else None
@@ -356,6 +380,7 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
         research_error = str(error)
     research_stamp = research.get('advanced_at') if research else None
     smelting_error = None
+    reset_smelting = False
     try:
         smelting = smelting_progress(sample.get('native_smelting'),
             prior.get('smelting_progress') if continuous_sample else None, now)
@@ -363,6 +388,13 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
     except ValueError as error:
         smelting = None
         smelting_error = str(error)
+        if smelting_error == 'invalid retained native smelting evidence':
+            result['state_error'] = 'Jev warning: invalid stored state'
+            try:
+                smelting = smelting_progress(sample.get('native_smelting'), None, now)
+                reset_smelting = True
+            except ValueError:
+                pass
     advancing_furnaces = [row for row in (smelting or {}).get('machines', [])
         if row['crafting'] and number(row['advanced_at'])
         and now - row['advanced_at'] < stall_seconds]
@@ -429,14 +461,24 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
         result.update(status='progressing', reason='verified useful progress', attention=False)
     # Newly learned receipts may be historical, so retain their supplied
     # completion time. An invalid probe cannot replace the last usable watermark.
-    if (result['status'] != 'unknown' and status is not None
+    if (result['status'] != 'unknown' and status in ('running', 'blocked', 'uncertain', 'completed')
+            and all(type(sample.get(key)) is bool for key in ('owner_alive', 'child_alive'))
             and not (craft_error or research_error or smelting_error)
             and (status not in ('blocked', 'uncertain') or valid_reason)):
         result.pop('rollback_at', None)
+        if prior_tick is None or tick > prior_tick:
+            result.pop('rejected_progress_time', None)
         result.update(progress_tick=tick, last_progress_at=stamp,
                       progress_age_seconds=max(0, now - stamp) if stamp is not None else None)
     else:
-        result.update(craft_progress=None, research_progress=None, smelting_progress=None)
+        result.update(craft_progress=None, research_progress=None,
+                      smelting_progress=(smelting if reset_smelting
+                          and status in ('running', 'blocked', 'uncertain', 'completed')
+                          and all(type(sample.get(key)) is bool
+                                  for key in ('owner_alive', 'child_alive'))
+                          and not (craft_error or research_error)
+                          and (status not in ('blocked', 'uncertain') or valid_reason)
+                          else None))
     return result
 
 
@@ -606,6 +648,24 @@ def run_once(probe, display, state_dir, session_id, *, timeout=10,
     except (OSError, ValueError):
         previous = {}
         state_error = 'Jev warning: could not load stored state'
+    now = time.time()
+    if previous.get('session_id') == session_id:
+        prior_at = previous.get('at')
+        rollback = previous.get('rollback_at')
+        reference = max(now, prior_at if number(prior_at) and prior_at >= 0 else now,
+                        rollback if number(rollback) and rollback >= 0 else now)
+        stamp = previous.get('last_progress_at')
+        if (('at' in previous and prior_at is not None and
+             (not number(prior_at) or prior_at < 0))
+                or ('rollback_at' in previous and
+                    (not number(rollback) or rollback < 0))
+                or (previous.get('progress_tick') is not None and
+                    not counter(previous['progress_tick']))
+                or (stamp is not None and
+                    (not number(stamp) or not 0 <= stamp <= reference + 2))
+                or ('rejected_progress_time' in previous and
+                    type(previous['rejected_progress_time']) is not bool)):
+            state_error = 'Jev warning: invalid stored state'
     error = None
     try:
         sample = monitor_json(probe_output(probe, timeout))
@@ -613,9 +673,10 @@ def run_once(probe, display, state_dir, session_id, *, timeout=10,
             raise ValueError('probe requires a JSON object')
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         sample = None; error = type(exc).__name__
-    state = classify(sample, previous, time.time(), session_id,
+    state = classify(sample, previous, now, session_id,
                      heartbeat_seconds=heartbeat_seconds, stall_seconds=stall_seconds)
     state['probe_error'] = error
+    state_error = state_error or state.get('state_error')
     state['state_error'] = state_error
     state['banner'] = banner(state)
     if state_error:
