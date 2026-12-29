@@ -746,7 +746,7 @@ def test_terminal_invalid_fields_warn_visibly_and_recover(terminal, expected, ba
     assert not recovered['attention']
 
 
-@pytest.mark.parametrize('field,key,current,movement', [
+native_cases = pytest.mark.parametrize('field,key,current,movement', [
     ('background_craft', 'craft_progress', CRAFT, {'finished': 9, 'last_progress_tick': 41}),
     ('native_research', 'research_progress',
      {'technology': 'automation', 'force_index': 1, 'progress': 0.2, 'observed_tick': 40},
@@ -755,6 +755,50 @@ def test_terminal_invalid_fields_warn_visibly_and_recover(terminal, expected, ba
      {'force_index': 1, 'observed_tick': 40, 'machines': [FURNACE]},
      {'machines': [{**FURNACE, 'products_finished': 9}]}),
 ])
+
+
+@native_cases
+@pytest.mark.parametrize('source', ['probe', 'stored'])
+def test_oversized_observation_tick_preserves_block_and_recovers(
+        field, key, current, movement, source, poll, tmp_path, capsys):
+    # A future craft deadline leaves the observation itself as the only bad tick.
+    if field == 'background_craft':
+        current = {**current, 'deadline_tick': 2**53 + 1}
+    previous = poll(sample(**{field: current}))
+    advanced = {**current, **movement, 'observed_tick': 41}
+    blocked = sample(checkpoint_status='blocked', reason='low choice confidence',
+                     progress_tick=81, last_progress_at=NOW, **{field: advanced})
+    if source == 'stored':
+        previous[key]['observed_tick'] = 2**53
+        (tmp_path / 'status.json').write_text(json.dumps(previous))
+        state = poll(blocked)
+        assert state['state_error'] and not state.get('probe_error')
+        assert state['progress_tick'] == 81 and state['last_progress_at'] == NOW
+        assert state[key]['observed_tick'] == 41
+    else:
+        corrupt = {**advanced, 'observed_tick': 2**53}
+        state = poll({**blocked, 'progress_tick': 999, field: corrupt})
+        assert state['probe_error'] and state[key] is None
+        assert state['progress_tick'] == 80 and state['last_progress_at'] == 700
+    assert state['status'] == 'blocked'
+    assert_visible_warning(state, tmp_path, capsys)
+
+    recovered = poll(sample(progress_tick=81, last_progress_at=NOW, **{field: advanced}))
+    assert recovered['status'] == 'progressing' and not recovered['attention']
+    assert recovered['progress_tick'] == 81 and recovered[key]['observed_tick'] == 41
+
+
+@native_cases
+def test_maximum_native_observation_tick_is_valid(field, key, current, movement, poll):
+    advanced = {**current, **movement, 'observed_tick': 2**53 - 1}
+    if field == 'background_craft':
+        advanced['deadline_tick'] = 2**53
+    probe = sample(**{field: advanced})
+    assert poll(probe)[key]['observed_tick'] == 2**53 - 1
+    assert not poll(probe)['state_error']
+
+
+@native_cases
 @pytest.mark.parametrize('bad_at', ['999', {}, HUGE])
 def test_bad_poll_time_resets_numeric_advancement(
         field, key, current, movement, bad_at, poll, tmp_path):

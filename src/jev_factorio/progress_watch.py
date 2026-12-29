@@ -81,9 +81,10 @@ def craft_progress(sample, previous, now, *, prior_at=None):
     if not isinstance(sample, dict):
         raise ValueError('invalid tracked craft evidence')
     keys = ('requested', 'finished', 'started_tick', 'last_progress_tick',
-            'deadline_tick', 'observed_tick')
+            'deadline_tick')
     receipt = sample.get('receipt')
     if (not isinstance(receipt, str) or not 1 <= len(receipt) <= 128
+            or not progress_tick(sample.get('observed_tick'))
             or any(not counter(sample.get(k)) for k in keys)
             or not 0 <= sample['finished'] < sample['requested'] <= 200
             or (sample['finished'] == 0
@@ -91,12 +92,13 @@ def craft_progress(sample, previous, now, *, prior_at=None):
             or not sample['started_tick'] <= sample['last_progress_tick']
             <= sample['observed_tick'] < sample['deadline_tick']):
         raise ValueError('invalid tracked craft evidence')
-    result = {k: sample[k] for k in ('receipt', *keys)}
+    result = {k: sample[k] for k in ('receipt', *keys, 'observed_tick')}
     result['advanced_at'] = None
     if isinstance(previous, dict) and previous.get('receipt') == receipt:
         fixed = ('requested', 'started_tick', 'deadline_tick')
         counters = ('finished', 'last_progress_tick', 'observed_tick')
-        if (any(not counter(previous.get(k)) for k in keys)
+        if (not progress_tick(previous.get('observed_tick'))
+                or any(not counter(previous.get(k)) for k in keys)
                 or (previous['finished'] == 0
                     and previous['last_progress_tick'] != previous['started_tick'])
                 or any(previous[k] != sample[k] for k in fixed)
@@ -168,14 +170,14 @@ def research_progress(sample, previous, now, *, prior_at=None):
             or not 1 <= len(sample['technology']) <= 128
             or type(sample.get('force_index')) is not int or sample['force_index'] < 1
             or not number(sample.get('progress')) or not 0 <= sample['progress'] < 1
-            or not counter(sample.get('observed_tick'))):
+            or not progress_tick(sample.get('observed_tick'))):
         raise ValueError('invalid tracked research evidence')
     result = {k: sample[k] for k in ('technology', 'force_index', 'progress', 'observed_tick')}
     result['advanced_at'] = None
     if (isinstance(previous, dict) and all(previous.get(k) == sample[k]
                                          for k in ('technology', 'force_index'))):
         old_progress, old_tick = previous.get('progress'), previous.get('observed_tick')
-        if (not counter(previous.get('force_index')) or not counter(old_tick)
+        if (not counter(previous.get('force_index')) or not progress_tick(old_tick)
                 or not number(old_progress) or not 0 <= old_progress < 1
                 or sample['progress'] < old_progress or sample['observed_tick'] < old_tick
                 or (sample['progress'] > old_progress and sample['observed_tick'] == old_tick)):
@@ -224,7 +226,7 @@ def smelting_progress(sample, previous, now, *, prior_at=None):
     """Require a stable furnace identity and increasing native completed batches."""
     if sample is None:
         return None
-    if (not isinstance(sample, dict) or not counter(sample.get('observed_tick'))
+    if (not isinstance(sample, dict) or not progress_tick(sample.get('observed_tick'))
             or not counter(sample.get('force_index'))
             or sample['force_index'] < 1 or not isinstance(sample.get('machines'), list)
             or len(sample['machines']) > 3):
@@ -234,7 +236,7 @@ def smelting_progress(sample, previous, now, *, prior_at=None):
     if not isinstance(old_machines, list) or len(old_machines) > 3:
         raise _InvalidBaseline('invalid retained native smelting evidence')
     if old and (not counter(old.get('force_index')) or old['force_index'] < 1
-                or not counter(old.get('observed_tick'))):
+                or not progress_tick(old.get('observed_tick'))):
         raise _InvalidBaseline('invalid retained native smelting evidence')
     seen_old = set()
     for row in old_machines:
@@ -272,7 +274,7 @@ def smelting_progress(sample, previous, now, *, prior_at=None):
         if prior is not None and old.get('force_index') == sample['force_index']:
             count, tick = prior.get('products_finished'), old.get('observed_tick')
             if (not counter(old.get('force_index')) or not counter(prior.get('unit_number'))
-                    or not counter(count) or not counter(tick)
+                    or not counter(count) or not progress_tick(tick)
                     or machine['products_finished'] < count or sample['observed_tick'] < tick
                     or machine['products_finished'] > count and sample['observed_tick'] == tick):
                 raise ValueError('native furnace counter regressed or changed')
