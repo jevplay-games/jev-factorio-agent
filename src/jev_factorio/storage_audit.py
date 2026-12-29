@@ -7,6 +7,7 @@ A partial scan cannot establish a growth rate.
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import math
 import os
@@ -27,6 +28,12 @@ _MAX_FILE_STAT = (1 << 63) - 1
 _MAX_STAT_DEVICE = 0xffffffff if sys.platform == "linux" else (1 << 64) - 1
 
 
+def _raise_descriptor_exhaustion(error: OSError) -> None:
+    if error.errno in (errno.EMFILE, errno.ENFILE):
+        raise OSError(error.errno, "Storage audit file descriptor exhaustion; "
+                      "close open files or increase the process or system descriptor limit") from error
+
+
 def _check_overlap(paths: list[Path]) -> None:
     if any(a == b or a in b.parents or b in a.parents
            for i, a in enumerate(paths) for b in paths[i + 1:]):
@@ -41,6 +48,7 @@ def _verify_root(path: Path, resolved: Path, info: os.stat_result, fd: int | Non
                 and (fd is None or os.path.samestat(info, os.fstat(fd)))):
             raise ValueError(message)
     except OSError as error:
+        _raise_descriptor_exhaustion(error)
         raise ValueError(message) from error
 
 
@@ -52,12 +60,14 @@ def _open_root(path: Path, resolved: Path, info: os.stat_result):
             flags = os.O_DIRECTORY | os.O_NOFOLLOW
             try:
                 fd = os.open(path, os.O_RDONLY | flags)
-            except OSError:
+            except OSError as error:
+                _raise_descriptor_exhaustion(error)
                 # Keep filesystem sampling tied to the root even when opening
                 # it for reading fails. Listing an O_PATH handle is a scan error.
                 try:
                     fd = os.open(path, os.O_PATH | flags)
-                except OSError:
+                except OSError as error:
+                    _raise_descriptor_exhaustion(error)
                     _verify_root(path, resolved, info)
                     raise
             handles.callback(os.close, fd)
@@ -132,10 +142,12 @@ def _scan_roots(roots, remaining, seconds, clock):
                                     )
                                 elif stat.S_ISDIR(info.st_mode):
                                     pending.append((directory / entry.name, info))
-                            except OSError:
+                            except OSError as error:
+                                _raise_descriptor_exhaustion(error)
                                 row["errors"] += 1
                                 row["complete"] = False
-                except OSError:
+                except OSError as error:
+                    _raise_descriptor_exhaustion(error)
                     row["errors"] += 1
                     row["complete"] = False
             row["filesystem"] = storage_sample(source)

@@ -1,5 +1,6 @@
 """Growth evidence validates snapshots without modifying inventory roots."""
 from copy import deepcopy
+import errno
 import os
 from pathlib import Path
 import sys
@@ -687,6 +688,58 @@ def test_snapshot_many_empty_roots_under_descriptor_limit(tmp_path):
     assert set(report["roots"]) == set(roots)
     assert all(row["complete"] and row["entries"] == 0 and row["errors"] == 0
                for row in report["roots"].values())
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux directory handles")
+@pytest.mark.parametrize("free_slots,nested", [(0, False), (1, False), (2, True)])
+def test_snapshot_reports_descriptor_exhaustion(tmp_path, free_slots, nested):
+    import resource
+
+    root = tmp_path / "data"
+    directory = root / "nested" if nested else root
+    directory.mkdir(parents=True)
+    (directory / "payload").write_bytes(b"x" * 8192)
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft != resource.RLIM_INFINITY and soft < 32:
+        pytest.skip("Test needs a soft descriptor limit of at least 32")
+    handles = []
+    failure = None
+    resource.setrlimit(resource.RLIMIT_NOFILE, (32, hard))
+    try:
+        while True:
+            try:
+                handles.append(os.open(os.devnull, os.O_RDONLY))
+            except OSError as error:
+                if error.errno != errno.EMFILE:
+                    raise
+                break
+        for _ in range(free_slots):
+            os.close(handles.pop())
+        try:
+            snapshot({"data": root})
+        except OSError as error:
+            failure = error
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+        for handle in handles:
+            os.close(handle)
+    assert failure is not None
+    assert failure.errno == errno.EMFILE
+    assert "file descriptor" in str(failure).lower()
+    assert "increase" in str(failure).lower()
+
+
+@pytest.mark.parametrize("error_number", [errno.EMFILE, errno.ENFILE])
+def test_snapshot_reports_scandir_descriptor_exhaustion(tmp_path, monkeypatch, error_number):
+    from jev_factorio import storage_audit
+
+    def exhausted(*args):
+        raise OSError(error_number, "exhausted")
+
+    monkeypatch.setattr(storage_audit.os, "scandir", exhausted)
+    with pytest.raises(OSError, match="file descriptor.*increase") as caught:
+        snapshot({"data": tmp_path})
+    assert caught.value.errno == error_number
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux directory permissions")
