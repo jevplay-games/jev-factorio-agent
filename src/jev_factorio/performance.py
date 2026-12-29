@@ -9,6 +9,7 @@ import argparse
 import gzip
 import json
 import math
+import zlib
 from collections import Counter
 from copy import deepcopy
 from pathlib import Path
@@ -261,6 +262,14 @@ def _logical_record_identity(row: dict, number: int, action: str) -> str:
     return ', '.join(parts)
 
 
+class _GameplayGzipReader(gzip.GzipFile):
+    def readline(self, size: int = -1) -> bytes:
+        try:
+            return super().readline(size)
+        except (EOFError, zlib.error) as error:
+            raise ValueError('Invalid compressed gameplay stream') from error
+
+
 def summarize(path: Path) -> dict:
     """Aggregate incremental per-record metrics, not repeated attempt histories.
 
@@ -288,7 +297,7 @@ def summarize(path: Path) -> dict:
         }
         if failed is not None:
             destination[key]['failed'] = previous.get('failed', 0) + failed
-    opener = gzip.open if path.suffix == '.gz' else open
+    opener = _GameplayGzipReader if path.suffix == '.gz' else open
     from .wait_record_codec import iter_stream
     with opener(path, 'rb') as stream:
         for number, row in enumerate(iter_stream(stream, 'gameplay', max_records=None,
