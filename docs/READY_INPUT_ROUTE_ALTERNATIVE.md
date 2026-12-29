@@ -1,14 +1,14 @@
 # Preserve production when an optional route is ready to build
 
 V38 completed the tracked gear and burner-inserter crafts repaired in PRs
-[#510](https://github.com/jevplays-games/jev-factorio-agent/pull/510) and
-[#511](https://github.com/jevplays-games/jev-factorio-agent/pull/511), then assembled
+[#510](https://github.com/jevplay-games/jev-factorio-agent/pull/510) and
+[#511](https://github.com/jevplay-games/jev-factorio-agent/pull/511), then assembled
 25 belts and 15 coal. At tick 17643170 the proposed input route became buildable.
 Strict JEV rejected that construction action. Its other candidates were
 speculative lookahead work, and the controller settled blocked again.
 
 This is an uncovered transition in
-[#282](https://github.com/jevplays-games/jev-factorio-agent/pull/282), which exposed
+[#282](https://github.com/jevplay-games/jev-factorio-agent/pull/282), which exposed
 manual production beside a proposed route's kit acquisition. Its trigger used
 the kit marker. The first build no longer has that marker, so completing the kit
 removed the ordinary production alternative. A fresh planner that defers only
@@ -39,5 +39,5 @@ actor dispatch. Preserve the previous rejection and acceptance samples during a
 changed-source handoff. Require a new strict JEV choice and native verification;
 offline candidate availability alone does not prove sustained gameplay.
 
-Related: [#251](https://github.com/jevplays-games/jev-factorio-agent/issues/251)
-and [#495](https://github.com/jevplays-games/jev-factorio-agent/issues/495).
+Related: [#251](https://github.com/jevplay-games/jev-factorio-agent/issues/251)
+and [#495](https://github.com/jevplay-games/jev-factorio-agent/issues/495).

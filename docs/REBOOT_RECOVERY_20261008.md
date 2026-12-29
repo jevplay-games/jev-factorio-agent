@@ -102,4 +102,4 @@ window; retain each failed window separately.
 
 See [continuous runtime operations](CONTINUOUS_RUNTIME_OPERATIONS.md),
 [managed OBS recovery](OBS_MANAGED_RECOVERY.md), and
-[strict decision acceptance](https://github.com/jevplays-games/jev-factorio-agent/issues/495).
+[strict decision acceptance](https://github.com/jevplay-games/jev-factorio-agent/issues/495).

@@ -227,10 +227,10 @@ already followed the correct campaign; no frontend code change was needed.
 These measurements establish that recovery episode only. They do not establish
 a durable fix for short control-lease expiry under scheduling/transport delays,
 nor general automatic reconciliation after a failed approach. The attribution
-and capacity work in [#96](https://github.com/jevplays-games/jev-factorio-agent/issues/96)
-and [#97](https://github.com/jevplays-games/jev-factorio-agent/issues/97) remains
+and capacity work in [#96](https://github.com/jevplay-games/jev-factorio-agent/issues/96)
+and [#97](https://github.com/jevplay-games/jev-factorio-agent/issues/97) remains
 separate, as does the broader native acceptance in
-[#92](https://github.com/jevplays-games/jev-factorio-agent/issues/92).
+[#92](https://github.com/jevplay-games/jev-factorio-agent/issues/92).
 Private raw evidence and incident-specific operational scripts remain outside
 this public repository.
 

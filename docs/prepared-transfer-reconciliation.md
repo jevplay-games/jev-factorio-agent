@@ -42,8 +42,8 @@ assertion is not a typed Python capacity-rejection result: the controller still
 handles generic transfer exceptions conservatively, and an error string or
 missing receipt alone does not authorize replay or classify nonmutation. Typed
 capacity classification and transfer-budget behavior remain separate
-followups in [#478](https://github.com/jevplays-games/jev-factorio-agent/issues/478)
-and [#479](https://github.com/jevplays-games/jev-factorio-agent/issues/479).
+followups in [#478](https://github.com/jevplay-games/jev-factorio-agent/issues/478)
+and [#479](https://github.com/jevplay-games/jev-factorio-agent/issues/479).
 
 The controller's current behavior is narrower than the endpoint's local
 preflight fact. It verifies a complete matching receipt through the ordinary

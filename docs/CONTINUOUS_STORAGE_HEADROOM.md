@@ -71,7 +71,7 @@ reliability and does not replace a separately reviewed evidence-archival policy.
 
 ## Applied operation: 2026-10-05 18:51 UTC
 
-After PR [#439](https://github.com/jevplays-games/jev-factorio-agent/pull/439)
+After PR [#439](https://github.com/jevplay-games/jev-factorio-agent/pull/439)
 merged as `274b9cc77043e4f88bda1ee8e807d31a4caf64d8`, fresh identity, space and
 autosave checks passed. Host and guest read back a 96 GiB device. `growpart`
 expanded the root partition from 92,168,159 to 199,122,911 sectors while preserving

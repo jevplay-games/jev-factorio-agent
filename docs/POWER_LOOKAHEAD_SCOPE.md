@@ -76,16 +76,16 @@ separately; CI success alone does not prove the final source is deployed.
 
 ## Relationship to earlier repairs
 
-- [PR #280](https://github.com/jevplays-games/jev-factorio-agent/pull/280) prepared
+- [PR #280](https://github.com/jevplay-games/jev-factorio-agent/pull/280) prepared
   lab science before power service and bounded boiler fuel trips. This case is
   a speculative assembler consumer whose evidence changes its scope.
-- [PR #463](https://github.com/jevplays-games/jev-factorio-agent/pull/463) retained
+- [PR #463](https://github.com/jevplay-games/jev-factorio-agent/pull/463) retained
   immediate work when speculative urgency hid it. Here the immediate iron
   transfer was already offered; the inaccurate claim concerned its competitor.
-- [PR #357](https://github.com/jevplays-games/jev-factorio-agent/pull/357) explained
+- [PR #357](https://github.com/jevplay-games/jev-factorio-agent/pull/357) explained
   the existing scheduling tie-breaker. That explanation was present in this
   rejected request, so repeating that prompt change is not a new repair.
-- [PR #530](https://github.com/jevplays-games/jev-factorio-agent/pull/530) retained
+- [PR #530](https://github.com/jevplay-games/jev-factorio-agent/pull/530) retained
   the ordinary production purpose of an identical optional-kit service action.
   It does not qualify or promote power-consumer scope.
 
@@ -108,5 +108,5 @@ separately; CI success alone does not prove the final source is deployed.
 6. Verify fresh useful native receipts and actual OBS Program output. Preserve
    this failed monitoring interval separately from any intervened deployment.
 
-[Issue #495](https://github.com/jevplays-games/jev-factorio-agent/issues/495)
+[Issue #495](https://github.com/jevplay-games/jev-factorio-agent/issues/495)
 remains open until a complete 24-hour useful-operation interval is verified.

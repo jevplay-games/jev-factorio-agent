@@ -47,6 +47,6 @@ For the next incident:
 Regression: `tests/test_tracked_route_kit_purpose.py` replays the accepted native
 capture through BackgroundWorkLoop, input routes, output buffers and outposts.
 It runs offline and cannot call JEV or dispatch gameplay. Related work: issues
-[#495](https://github.com/jevplays-games/jev-factorio-agent/issues/495),
-PRs [#507](https://github.com/jevplays-games/jev-factorio-agent/pull/507) and
-[#508](https://github.com/jevplays-games/jev-factorio-agent/pull/508).
+[#495](https://github.com/jevplay-games/jev-factorio-agent/issues/495),
+PRs [#507](https://github.com/jevplay-games/jev-factorio-agent/pull/507) and
+[#508](https://github.com/jevplay-games/jev-factorio-agent/pull/508).

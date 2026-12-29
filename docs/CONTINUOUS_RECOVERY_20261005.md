@@ -68,10 +68,10 @@ directories instead of starting another controller on the idle dedicated VM.
 ## Verified deployment and limits
 
 The repairs were reviewed and merged in PRs
-[#429](https://github.com/jevplays-games/jev-factorio-agent/pull/429),
-[#430](https://github.com/jevplays-games/jev-factorio-agent/pull/430),
-[#432](https://github.com/jevplays-games/jev-factorio-agent/pull/432) and
-[#434](https://github.com/jevplays-games/jev-factorio-agent/pull/434).
+[#429](https://github.com/jevplay-games/jev-factorio-agent/pull/429),
+[#430](https://github.com/jevplay-games/jev-factorio-agent/pull/430),
+[#432](https://github.com/jevplay-games/jev-factorio-agent/pull/432) and
+[#434](https://github.com/jevplay-games/jev-factorio-agent/pull/434).
 The 17:35 UTC V22 deployment used merged commit
 `9ba7d55477f76130781cbb0b57e2a5e49f4dd9ac`. Its source fingerprint is
 `a2627811f7bb547af902b16616478063b1f1a298ee62c34bb5f7a040a7cb7e14`.

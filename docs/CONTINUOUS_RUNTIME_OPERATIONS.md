@@ -186,8 +186,8 @@ unchanged request until it happens to pass.
 
 ### Combined recovery at 23:20 UTC
 
-[PR341](https://github.com/jevplays-games/jev-factorio-agent/pull/341) and
-[PR344](https://github.com/jevplays-games/jev-factorio-agent/pull/344) merged after
+[PR341](https://github.com/jevplay-games/jev-factorio-agent/pull/341) and
+[PR344](https://github.com/jevplay-games/jev-factorio-agent/pull/344) merged after
 all checks passed on their final heads. Together they disclose the construction
 dependency and offer immediate raw-material deficits beside a ready handcraft.
 A distinct combined diagnostic passed the unchanged selector; 295 focused tests
