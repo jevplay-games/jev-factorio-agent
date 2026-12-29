@@ -330,3 +330,87 @@ def test_consumed_validation_checks_archived_requirements(saved_responses, chang
     with pytest.raises(ValueError):
         lease.validate_consumed_response(consumed, expected_model=model,
             expected_payload_sha256=payload, questions=questions)
+
+@pytest.mark.parametrize("consumed", [False, True], ids=["replay", "consumed"])
+@pytest.mark.parametrize("field", ["state", "phase", "request_sha256", "result_sha256",
+    "error_category", "event_count", "http_status", "failure_at", "identity"])
+def test_receipt_metadata_rejects_deceptive_equality(saved_responses, field, consumed):
+    class Deceptive:
+        def __eq__(self, other):
+            return True
+
+    class DeceptiveString(str):
+        def __eq__(self, other):
+            return True
+
+    wal, requests, _, save = saved_responses
+    provider, lease, _ = asyncio.run(save("first", 1))
+    receipt = lease.inspect()
+    if consumed:
+        receipt = wal.consume_response(lease.identity, lease.wal_request, receipt.result_sha256)
+    value = (DeceptiveString("forged") if field in {
+        "state", "phase", "request_sha256", "result_sha256"} else Deceptive())
+    changed = replace(receipt, **{field: value})
+    before = _snapshot(wal, requests, provider)
+    with pytest.raises(ValueError):
+        if consumed:
+            lease.validate_consumed_response(changed, expected_model=lease.model_id,
+                expected_payload_sha256=lease.request_payload_sha256)
+        else:
+            lease.recover_result(changed)
+    assert _snapshot(wal, requests, provider) == before
+
+
+@pytest.mark.parametrize("consumed", [False, True], ids=["replay", "consumed"])
+@pytest.mark.parametrize("location", ["result", "nested", "cooldown"])
+def test_receipt_comparison_never_passes_saved_data_to_caller(saved_responses, consumed, location):
+    captured = []
+
+    class Capture:
+        def __eq__(self, other):
+            captured.append(other)
+            return True
+
+    wal, _, _, save = saved_responses
+    _, lease, _ = asyncio.run(save("first", 1))
+    receipt = lease.inspect()
+    if consumed:
+        receipt = wal.consume_response(lease.identity, lease.wal_request, receipt.result_sha256)
+    if location == "result":
+        changed = replace(receipt, result=Capture())
+    elif location == "nested":
+        changed = replace(receipt, result=MappingProxyType({**receipt.result, "answers": Capture()}))
+    else:
+        changed = replace(receipt, cooldown=Capture())
+    with pytest.raises(ValueError):
+        if consumed:
+            lease.validate_consumed_response(changed, expected_model=lease.model_id,
+                expected_payload_sha256=lease.request_payload_sha256)
+        else:
+            lease.recover_result(changed)
+    assert captured == []
+
+@pytest.mark.parametrize("consumed", [False, True], ids=["replay", "consumed"])
+@pytest.mark.parametrize("field", ["session_id", "actor_id", "observation_id", "decision_id",
+    "request_id", "provider_id", "model_id"])
+def test_receipt_identity_rejects_deceptive_string(saved_responses, field, consumed):
+    class DeceptiveString(str):
+        def __eq__(self, other):
+            return True
+        def __ne__(self, other):
+            return False
+
+    wal, _, _, save = saved_responses
+    _, lease, _ = asyncio.run(save("first", 1))
+    receipt = lease.inspect()
+    if consumed:
+        receipt = wal.consume_response(lease.identity, lease.wal_request, receipt.result_sha256)
+    forged_identity = replace(receipt.identity)
+    object.__setattr__(forged_identity, field, DeceptiveString("forged"))
+    forged = replace(receipt, identity=forged_identity)
+    with pytest.raises(ValueError):
+        if consumed:
+            lease.validate_consumed_response(forged, expected_model=lease.model_id,
+                expected_payload_sha256=lease.request_payload_sha256)
+        else:
+            lease.recover_result(forged)

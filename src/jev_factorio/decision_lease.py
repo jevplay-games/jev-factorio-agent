@@ -17,6 +17,8 @@ from typing import Any
 from .provider_health import _retry_after_seconds
 from .provider_decision_wal import (
     MAX_RESULT_BYTES,
+    MAX_JSON_DEPTH,
+    MAX_JSON_NODES,
     MAY_HAVE_BEEN_SENT,
     NOT_SENT,
     RESPONSE_RECEIVED,
@@ -53,6 +55,59 @@ def _thaw(value: Any) -> Any:
     if isinstance(value, tuple):
         return [_thaw(item) for item in value]
     return value
+
+
+def _detach_receipt_json(value: Any) -> Any:
+    """Copy frozen or plain JSON without calling supplied value methods."""
+    active: set[int] = set()
+    nodes = 0
+
+    def visit(item: Any, depth: int) -> Any:
+        nonlocal nodes
+        nodes += 1
+        if depth > MAX_JSON_DEPTH or nodes > MAX_JSON_NODES:
+            raise ValueError("Receipt JSON exceeds shape bounds")
+        kind = type(item)
+        if item is None or kind in (bool, int, float, str):
+            return item
+        if kind not in (dict, list, tuple, MappingProxyType):
+            raise ValueError("Receipt contains noncanonical JSON")
+        marker = id(item)
+        if marker in active:
+            raise ValueError("Receipt contains cyclic JSON")
+        active.add(marker)
+        try:
+            if kind in (dict, MappingProxyType):
+                result = {}
+                for key, child in item.items():
+                    if type(key) is not str:
+                        raise ValueError("Receipt contains a noncanonical JSON key")
+                    result[key] = visit(child, depth + 1)
+                return result
+            return [visit(child, depth + 1) for child in item]
+        finally:
+            active.remove(marker)
+
+    return visit(value, 0)
+
+
+def _receipt_matches(record: DecisionRecord, saved: DecisionRecord) -> bool:
+    if type(record) is not DecisionRecord or type(record.identity) is not ProviderDecisionIdentity:
+        return False
+    for field in ("session_id", "actor_id", "observation_id", "decision_id",
+                  "request_id", "provider_id", "model_id"):
+        if not _matches_binding(getattr(record.identity, field), getattr(saved.identity, field)):
+            return False
+    for field in ("request_sha256", "phase", "state", "result_sha256",
+                  "error_category", "event_count", "http_status", "failure_at"):
+        supplied, expected = getattr(record, field), getattr(saved, field)
+        if type(supplied) is not type(expected) or supplied != expected:
+            return False
+    cooldown = _detach_receipt_json(record.cooldown)
+    result = _detach_receipt_json(record.result)
+    return (canonical_sha256(cooldown, max_bytes=MAX_RESULT_BYTES)
+            == canonical_sha256(_thaw(saved.cooldown), max_bytes=MAX_RESULT_BYTES)
+            and canonical_sha256(result, max_bytes=MAX_RESULT_BYTES) == saved.result_sha256)
 
 
 def _retry_after(error, now: float) -> tuple[dict | None, int | None]:
@@ -263,12 +318,8 @@ class ProviderDecisionLease:
         wal_request = self.wal_request
         if saved.result is None:
             raise ValueError("Decision WAL does not contain a response")
-        # Python equality equates some distinct JSON values, such as True and 1.
-        if record is not None and (
-                type(record) is not DecisionRecord
-                or record != saved
-                or canonical_sha256(_thaw(record.result), max_bytes=MAX_RESULT_BYTES)
-                != saved.result_sha256):
+        # Do not compare caller objects with saved data: equality can run caller code.
+        if record is not None and not _receipt_matches(record, saved):
             raise ValueError("Supplied decision record differs from the current WAL response")
 
         identity = self.request_identity
