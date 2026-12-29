@@ -1,0 +1,208 @@
+"""A malformed monitor input stays visible and cannot manufacture progress."""
+
+import json
+
+import pytest
+
+from jev_factorio import progress_watch
+
+
+RAW_MARKER = 'RAW_ADAPTER_PAYLOAD'
+NOW = 1000
+HUGE = 10 ** 400
+
+
+def sample(**changes):
+    return {
+        'session_id': 'campaign', 'at': NOW, 'progress_tick': 80,
+        'last_progress_at': 700, 'checkpoint_status': 'running',
+        'owner_phase': 'running', 'owner_alive': True, 'child_alive': True,
+        **changes,
+    }
+
+
+@pytest.fixture
+def poll(monkeypatch, tmp_path):
+    def run(payload, *, now=NOW):
+        raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+        monkeypatch.setattr(progress_watch.time, 'time', lambda: now)
+        monkeypatch.setattr(progress_watch, 'probe_output', lambda probe, timeout: raw)
+        return progress_watch.run_once(['test adapter'], None, tmp_path, 'campaign')
+
+    return run
+
+
+def assert_visible_warning(state, tmp_path, capsys):
+    assert state['attention'] is True
+    assert state['automatic_recovery_allowed'] is False
+    assert state['banner']
+    stored = (tmp_path / 'status.json').read_text()
+    journal = (tmp_path / 'transitions.jsonl').read_text()
+    captured = capsys.readouterr()
+    assert json.loads(stored) == state
+    assert json.loads(journal.splitlines()[-1]) == state
+    assert json.loads(captured.out.splitlines()[-1]) == state
+    for output in (stored, journal, captured.out, captured.err):
+        assert RAW_MARKER not in output
+
+
+def nested_json(depth):
+    return b'[' * depth + json.dumps(RAW_MARKER).encode() + b']' * depth
+
+
+@pytest.mark.parametrize('stored', [
+    b'["RAW_ADAPTER_PAYLOAD"]',
+    b'null',
+    b'{"session_id":"campaign","progress_tick":80,"progress_tick":81,"last_progress_at":999}',
+    b'{"session_id":"campaign","progress_tick":80,"last_progress_at":1e999}',
+    nested_json(4096),
+])
+def test_unusable_stored_state_can_be_replaced(stored, poll, tmp_path, capsys):
+    (tmp_path / 'status.json').write_bytes(stored)
+    state = poll(sample())
+    assert state['status'] == 'no_progress'
+    assert state['progress_tick'] == 80
+    assert state['last_progress_at'] == 700
+    assert_visible_warning(state, tmp_path, capsys)
+    assert poll(sample(progress_tick=81, last_progress_at=NOW))['status'] == 'progressing'
+
+
+@pytest.mark.parametrize('retained', [
+    {'at': HUGE, 'progress_tick': 80, 'last_progress_at': 700},
+    {'progress_tick': 80, 'last_progress_at': HUGE},
+    {'progress_tick': 80, 'last_progress_at': [RAW_MARKER]},
+    {'progress_tick': [RAW_MARKER], 'last_progress_at': 700},
+])
+def test_unusable_retained_watermark_members_do_not_escape(retained, poll, tmp_path, capsys):
+    (tmp_path / 'status.json').write_text(json.dumps({'session_id': 'campaign', **retained}))
+    failed = poll(b'null')
+    assert failed['status'] == 'unknown'
+    assert_visible_warning(failed, tmp_path, capsys)
+    assert poll(sample())['status'] == 'no_progress'
+
+
+@pytest.mark.parametrize('updates', [
+    {'checkpoint_status': [RAW_MARKER]},
+    {'checkpoint_status': {'untrusted': RAW_MARKER}},
+    {'checkpoint_status': 'blocked', 'reason': [RAW_MARKER]},
+    {'checkpoint_status': 'uncertain', 'reason': {'untrusted': RAW_MARKER}},
+    {'at': HUGE},
+    {'last_progress_at': HUGE},
+    {'native_research': {'technology': 'automation', 'force_index': 1,
+                         'progress': HUGE, 'observed_tick': 99}},
+    {'native_smelting': {'force_index': 1, 'observed_tick': 99, 'machines': [
+        {'unit_number': 1, 'recipe': [RAW_MARKER], 'role': 'recipe:iron-plate',
+         'name': 'stone-furnace', 'products_finished': 1, 'crafting': True},
+    ]}},
+])
+def test_invalid_probe_fields_remain_conservative(updates, poll, tmp_path, capsys):
+    assert poll(sample())['status'] == 'no_progress'
+    capsys.readouterr()
+    attempted = sample(progress_tick=81, last_progress_at=NOW)
+    state = poll({**attempted, **updates})
+    assert state['status'] in {'unknown', 'blocked', 'uncertain'}
+    assert state['progress_tick'] == 80
+    assert state['last_progress_at'] == 700
+    assert_visible_warning(state, tmp_path, capsys)
+    assert poll(sample(progress_tick=81, last_progress_at=NOW))['status'] == 'progressing'
+
+
+CRAFT = {'receipt': 'craft-1', 'requested': 20, 'finished': 8,
+         'started_tick': 10, 'last_progress_tick': 30,
+         'deadline_tick': 100, 'observed_tick': 40}
+FURNACE = {'unit_number': 1, 'recipe': 'iron-plate', 'role': 'recipe:iron-plate',
+           'name': 'stone-furnace', 'products_finished': 8, 'crafting': True}
+
+
+@pytest.mark.parametrize('retained, current', [
+    ({'status': [RAW_MARKER], 'blocked_since': 900},
+     {'checkpoint_status': 'blocked', 'reason': 'low choice confidence'}),
+    ({'craft_progress': {**CRAFT, 'finished': -1, 'last_progress_tick': -1}},
+     {'background_craft': CRAFT}),
+    ({'research_progress': {'technology': 'automation', 'force_index': 1,
+                            'progress': -0.1, 'observed_tick': -1}},
+     {'native_research': {'technology': 'automation', 'force_index': 1,
+                          'progress': 0.1, 'observed_tick': 40}}),
+    ({'smelting_progress': {'force_index': 1, 'observed_tick': 30, 'machines': None}},
+     {'native_smelting': {'force_index': 1, 'observed_tick': 40, 'machines': [FURNACE]}}),
+    ({'smelting_progress': {'force_index': 1, 'observed_tick': -1,
+                            'machines': [{**FURNACE, 'products_finished': -1}]}},
+     {'native_smelting': {'force_index': 1, 'observed_tick': 40, 'machines': [FURNACE]}}),
+])
+def test_bad_retained_counters_cannot_create_advancement(retained, current, poll, tmp_path, capsys):
+    previous = {'session_id': 'campaign', 'at': NOW - 1, 'progress_tick': 80,
+                'last_progress_at': 700, **retained}
+    (tmp_path / 'status.json').write_text(json.dumps(previous))
+    state = poll(sample(**current))
+    assert state['status'] in {'unknown', 'blocked', 'no_progress'}
+    assert_visible_warning(state, tmp_path, capsys)
+
+
+def test_monitor_projects_only_validated_furnace_fields(poll, tmp_path, capsys):
+    machine = {**FURNACE, 'adapter_extra': {RAW_MARKER: ['raw value']}}
+    state = poll(sample(native_smelting={
+        'force_index': 1, 'observed_tick': 40, 'machines': [machine],
+    }))
+    assert state['status'] == 'no_progress'
+    assert state['smelting_progress']['machines'] == [{**FURNACE, 'advanced_at': None}]
+    assert_visible_warning(state, tmp_path, capsys)
+
+
+@pytest.mark.parametrize('invalid_fragment', [
+    b'"progress_tick":81',
+    b'"extra":{"same":1,"same":2}',
+    b'"extra":[NaN]',
+    b'"extra":[Infinity]',
+    b'"extra":[-Infinity]',
+    b'"extra":[1e999]',
+    pytest.param(b'"extra":' + nested_json(100), id='over-depth-limit'),
+    pytest.param(b'"extra":' + nested_json(4096), id='decoder-recursion-limit'),
+])
+def test_invalid_probe_json_keeps_watermark_and_allows_next_poll(
+        invalid_fragment, poll, tmp_path, capsys):
+    assert poll(sample())['status'] == 'no_progress'
+    capsys.readouterr()
+    attempted = json.dumps(sample(progress_tick=81, last_progress_at=NOW)).encode()
+    malformed = attempted[:-1] + b',"raw":"RAW_ADAPTER_PAYLOAD",' + invalid_fragment + b'}'
+    failed = poll(malformed)
+    assert failed['status'] == 'unknown'
+    assert failed['probe_error']
+    assert failed['progress_tick'] == 80
+    assert failed['last_progress_at'] == 700
+    assert_visible_warning(failed, tmp_path, capsys)
+    same_tick = poll(sample(last_progress_at=NOW))
+    assert same_tick['status'] == 'no_progress'
+    assert same_tick['last_progress_at'] == 700
+    recovered = poll(sample(progress_tick=81, last_progress_at=NOW))
+    assert recovered['status'] == 'progressing'
+    assert recovered['probe_error'] is None
+    assert recovered['automatic_recovery_allowed'] is False
+
+
+def test_failed_probes_keep_prior_watermark_across_clock_rollback(poll):
+    assert poll(sample(last_progress_at=NOW - 1))['status'] == 'progressing'
+    for now in (NOW - 10, NOW - 9):
+        failed = poll(b'null', now=now)
+        assert failed['status'] == 'unknown'
+        assert failed['progress_tick'] == 80
+        assert failed['last_progress_at'] == NOW - 1
+
+    now = NOW + 120
+    repeated = poll(sample(at=now, last_progress_at=now), now=now)
+    assert repeated['status'] == 'no_progress'
+    assert repeated['last_progress_at'] == NOW - 1
+
+
+@pytest.mark.parametrize('phase, checkpoint_status, expected', [
+    ('stopped_by_service_owner', 'completed', 'stopped'),
+    ('stopped_by_service_owner', [RAW_MARKER], 'stopped'),
+    ('running', 'completed', 'completed'),
+])
+def test_terminal_state_keeps_precedence(phase, checkpoint_status, expected, poll):
+    state = poll(sample(owner_phase=phase, checkpoint_status=checkpoint_status,
+                        child_alive=False, reason=[RAW_MARKER],
+                        native_smelting={'machines': [RAW_MARKER]}))
+    assert state['status'] == expected
+    assert state['attention'] is False
+    assert state['automatic_recovery_allowed'] is False
+    assert RAW_MARKER not in json.dumps(state)
