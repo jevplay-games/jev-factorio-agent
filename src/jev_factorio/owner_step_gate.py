@@ -34,23 +34,39 @@ def _unique_object(pairs: list[tuple[str, object]]) -> dict:
     return result
 
 
+def _private_file_stamp(info: os.stat_result) -> tuple[int, ...]:
+    # Reading can update atime without changing the file or its contents.
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+            info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
 def _private_file(path: Path, *, maximum: int = 4096) -> bytes:
-    if path.is_symlink():
+    entry = path.lstat()
+    if stat.S_ISLNK(entry.st_mode):
         raise StepGateClosed("Owner gate file is a symlink")
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    if (not stat.S_ISREG(entry.st_mode) or entry.st_uid != os.geteuid()
+            or stat.S_IMODE(entry.st_mode) != 0o600 or entry.st_size > maximum):
+        raise StepGateClosed("Owner gate file identity or privacy changed")
+    stamp = _private_file_stamp(entry)
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags)
     try:
-        identity = os.fstat(descriptor)
-        current = path.stat()
-        if (not stat.S_ISREG(identity.st_mode)
-                or (identity.st_dev, identity.st_ino) != (current.st_dev, current.st_ino)
-                or identity.st_uid != os.geteuid()
-                or stat.S_IMODE(identity.st_mode) != 0o600
-                or identity.st_size > maximum):
+        if _private_file_stamp(os.fstat(descriptor)) != stamp:
             raise StepGateClosed("Owner gate file identity or privacy changed")
-        raw = os.read(descriptor, maximum + 1)
-        if len(raw) > maximum:
-            raise StepGateClosed("Owner gate file exceeds its bound")
-        return raw
+
+        raw = bytearray()
+        while len(raw) < entry.st_size:
+            chunk = os.read(descriptor, min(entry.st_size - len(raw), 1024 * 1024))
+            if not chunk:
+                raise StepGateClosed("Owner gate file ended before its expected size")
+            raw.extend(chunk)
+        if os.read(descriptor, 1):
+            raise StepGateClosed("Owner gate file grew during read")
+
+        if (_private_file_stamp(os.fstat(descriptor)) != stamp
+                or _private_file_stamp(path.lstat()) != stamp):
+            raise StepGateClosed("Owner gate file changed during read")
+        return bytes(raw)
     finally:
         os.close(descriptor)
 
