@@ -1044,6 +1044,31 @@ def _qualified_direct_parent_objective(plan, row, parents, facts, *, strict=True
             and compiled.get('basis') == 'speculative_worker_current_raw_target')
 
 
+def _without_direct_parent_purpose(plan, row, tick):
+    """Keep independently observed gather facts when its parent is unqualified."""
+    intent = (plan.materials or {}).get('work_intent')
+    scope = 'unclassified'
+    if (isinstance(intent, dict) and type(tick) is int
+            and type(intent.get('observed_tick')) is int and intent['observed_tick'] == tick
+            and intent.get('scope') in ('immediate', 'lookahead')):
+        scope = intent['scope']
+    reasons = row.get('reasons')
+    projected = dict(
+        row, work_scope=scope, local_target=None, raw_prerequisite=None,
+        direct_alternative_parent_demand_start_evidence=None,
+        local_target_completion_evidence=None,
+        reasons=[reason for reason in (reasons if isinstance(reasons, list) else [])
+                 if reason != 'current_parent_local_target_raw_prerequisite'],
+        work_scope_provenance={
+            'compiled_scope': scope,
+            'qualified_current_scope': None,
+            'basis': 'current_parent_demand_not_verified',
+        })
+    for key in ('current_raw_material_bill', 'raw_machine_prerequisite', 'candidate_local_raw_demand'):
+        projected.pop(key, None)
+    return projected
+
+
 def _qualified_utility_lab_dependency(plan, row, local, tick) -> bool:
     if not isinstance(row, dict) or not isinstance(local, dict):
         return False
@@ -1717,15 +1742,14 @@ def question_batch(state: dict, plans: list[Plan], max_bytes: int = 32000,
         if power_intent_scope and (type(contract['power_intent_scope']) is not int
                 or contract['power_intent_scope'] != 1):
             raise ValueError('Invalid power intent scope contract')
-        qualified_shared_parent = _qualified_shared_parent_comparison(
-            facts, selected, evidence)
         # Version the projection in saved requests. Unmarked durable decisions
         # must still reconstruct their original questions exactly on restart.
         binding = contract.get('candidate_objective_binding') if isinstance(contract, dict) else None
-        bind_retained_targets = current_contract and type(binding) is int and binding in (2, 3, 4, 5)
-        # A stale version-five request must never fall back to historical demand hints.
-        requires_direct_parent = type(binding) is int and binding == 5
-        bind_direct_parent = bind_retained_targets and binding in (4, 5)
+        bind_retained_targets = current_contract and type(binding) is int and binding in (2, 3, 4, 5, 6)
+        # Stale requests with strict binding still require a current parent.
+        requires_direct_parent = type(binding) is int and binding in (5, 6)
+        project_direct_evidence = type(binding) is int and binding == 6
+        bind_direct_parent = bind_retained_targets and binding in (4, 5, 6)
         purpose_plans = list(selected)
         if bind_direct_parent and assessed_purpose_plans is not None:
             # Only the durable two-stage assessment supplies this argument.
@@ -1743,7 +1767,7 @@ def question_batch(state: dict, plans: list[Plan], max_bytes: int = 32000,
                 target_document = candidate_target_objective(
                     plan, evidence.get(plan.id), tick, source_goal,
                     allow_power_promotion=(bind_retained_targets
-                                           and binding in (3, 4, 5)),
+                                           and binding in (3, 4, 5, 6)),
                     respect_power_intent=power_intent_scope,
                     qualified_direct_parent=direct_parent,
                     require_direct_parent=requires_direct_parent)
@@ -1759,6 +1783,16 @@ def question_batch(state: dict, plans: list[Plan], max_bytes: int = 32000,
                         for parent in purpose_plans:
                             if parent.id == parent_id and parent.id not in context['candidate_plans']:
                                 context.setdefault('local_objective_parent_plans', {})[parent.id] = parent.to_dict()
+        if project_direct_evidence:
+            for plan in selected:
+                row = evidence.get(plan.id)
+                if (plan.id not in direct_parent_targets and isinstance(row, dict)
+                        and (row.get('direct_alternative_parent_demand_start_evidence') is not None
+                             or (len(plan.steps) == 1 and plan.steps[0].action == 'factory_gather'
+                                 and 'direct_alternative_to_proposed_outpost' in (plan.materials or {})))):
+                    evidence[plan.id] = _without_direct_parent_purpose(plan, row, tick)
+                    candidate_targets.pop(plan.id, None)
+        qualified_shared_parent = _qualified_shared_parent_comparison(facts, selected, evidence)
         if context.get('local_objective_parent_plans'):
             context['execution_contract'] += (
                 ' local_objective_parent_plans preserves assessed parent demand as evidence only. '

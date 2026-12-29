@@ -7,7 +7,11 @@ import pytest
 from jev_factorio import two_stage_decision as protocol
 from jev_factorio.judgments import question_batch
 from test_buffer_component_demand import captured, context
-from test_two_stage_decision import Client, SOURCE
+from test_two_stage_decision import Client, SOURCE, run
+
+
+PARENT_WITNESS = 'direct_alternative_parent_demand_start_evidence'
+PARENT_REASON = 'current_parent_local_target_raw_prerequisite'
 
 
 def frontier():
@@ -18,17 +22,63 @@ def frontier():
     return snapshot, loop, state, parent, gather
 
 
+def prepare(snapshot, packet, questions, offered, inputs, max_bytes):
+    binding = {'session_id': snapshot.session_id, 'target': 'rocket_launch',
+               'source_revision': SOURCE, 'input_sha256': '1'*64, 'state_sha256': '2'*64,
+               'frontier_sha256': '3'*64, 'native_sha256': protocol.native_digest(snapshot),
+               'confidence_floor': .45, 'max_request_bytes': max_bytes}
+    return protocol.prepare(binding=binding, context=packet, questions=questions,
+                            offered=offered, input_candidate_ids=[p.id for p in inputs])
+
+
+def _assert_gather_start(packet, source, gather):
+    row = packet['candidate_evidence'][gather.id]
+    assert row['gather_start_evidence'] == source['gather_start_evidence']
+    assert row['gather_start_evidence']['resource_in_current_observation'] is True
+    assert row['gather_start_evidence']['fair_target_identity_observed'] is True
+    assert packet['candidate_plans'][gather.id]['steps'] == gather.to_dict()['steps']
+
+
 def test_captured_gather_retains_qualified_target_without_changing_scope_or_costs():
-    _, loop, state, parent, gather = frontier()
+    snapshot, loop, state, parent, gather = frontier()
     before = deepcopy(state)
-    packet, questions, offered = question_batch(state, [parent, gather], max_bytes=48000)
-    assert offered == [parent, gather]
+    plans = [parent, gather]
+    before_plans = deepcopy([plan.to_dict() for plan in plans])
+    packet, questions, offered = question_batch(state, plans, max_bytes=48000)
+    assert offered == plans
+    record = prepare(snapshot, packet, questions, offered, plans, 48000)
+    before_record = deepcopy(record)
+    client = Client(reject=parent.id)
+    result, _ = run(record, client)
+    assert result.plan_id == gather.id
+    (assessment, assessment_questions), (choice, choice_questions) = client.calls
+    assert assessment['selection_contract']['candidate_objective_binding'] == 6
+    assert set(assessment['candidate_plans']) == {parent.id, gather.id}
+    assert 'local_objective_parent_plans' not in assessment
+    assert set(choice['candidate_plans']) == {gather.id}
+    assert set(choice_questions['candidate']['criteria']) == {gather.id, 'observe'}
+    assert choice['local_objective_parent_plans'] == {parent.id: parent.to_dict()}
+    assert choice['validated_assessments'][parent.id]['rejections'] == ['missing_start_evidence']
+    source = before['candidate_evidence'][gather.id]
+    assert source[PARENT_WITNESS]['parent_plan_id'] == parent.id
+    assert source['current_raw_material_bill']['gather_resource'] == 'copper-ore'
+    for phase in (assessment, choice):
+        _assert_gather_start(phase, source, gather)
+        row = phase['candidate_evidence'][gather.id]
+        assert row[PARENT_WITNESS] == source[PARENT_WITNESS]
+        assert row['current_raw_material_bill'] == source['current_raw_material_bill']
+        assert row['work_scope'] == 'immediate'
+        assert PARENT_REASON in row['reasons']
+        assert phase['local_objective']['primary_target'] == gather.materials['local_objective']
+    for question in (assessment_questions[gather.id + '/benefit'],
+                     assessment_questions[gather.id + '/useful_progress'],
+                     choice_questions['candidate']):
+        assert PARENT_WITNESS in question['instructions']
     assert gather.materials['work_intent']['scope'] == 'lookahead'
-    assert packet['candidate_evidence'][gather.id]['work_scope'] == 'immediate'
-    assert packet['local_objective']['primary_target'] == gather.materials['local_objective']
-    assert 'unavailable for this candidate' not in questions[gather.id+'/benefit']['instructions']
     assert gather.steps[0].parameters == {'resource': 'copper-ore', 'quantity': 50}
     assert loop.backend.calls == [] and state == before
+    assert [plan.to_dict() for plan in plans] == before_plans
+    assert record == before_record
 
 
 @pytest.mark.parametrize('version', [2, 3, 4])
@@ -36,12 +86,7 @@ def test_two_stage_choice_keeps_demand_parent_as_evidence_only(version):
     snapshot, _, state, parent, gather = frontier()
     state['selection_contract']['candidate_objective_binding'] = version
     packet, questions, offered = question_batch(state, [parent, gather], max_bytes=48000)
-    binding = {'session_id': snapshot.session_id, 'target': 'rocket_launch',
-               'source_revision': SOURCE, 'input_sha256': '1'*64, 'state_sha256': '2'*64,
-               'frontier_sha256': '3'*64, 'native_sha256': protocol.native_digest(snapshot),
-               'confidence_floor': .45, 'max_request_bytes': 48000}
-    record = protocol.prepare(binding=binding, context=packet, questions=questions,
-                              offered=offered, input_candidate_ids=[p.id for p in offered])
+    record = prepare(snapshot, packet, questions, offered, offered, 48000)
     record['assessment'] = Client(reject=parent.id).evaluate(*protocol.assessment_request(record))
     record['phase'] = 'assessment_received'
     before = deepcopy(record)
@@ -79,14 +124,47 @@ def test_bad_parent_evidence_cannot_supply_a_target(mutation):
 
 @pytest.mark.parametrize('trim', ['subset', 'candidate_limit', 'byte_limit'])
 def test_unassessed_parent_removed_from_packet_cannot_qualify_gather(trim):
-    _, _, state, parent, gather = frontier()
+    snapshot, loop, state, parent, gather = frontier()
+    before = deepcopy(state)
+    before_plans = deepcopy([parent.to_dict(), gather.to_dict()])
     options = {'max_bytes': 48000}
     plans = [gather] if trim == 'subset' else [gather, parent]
     if trim == 'candidate_limit': options['max_candidates'] = 1
     if trim == 'byte_limit':
-        packet, questions, _ = question_batch(state, [gather], max_bytes=48000)
-        options['max_bytes'] = len(json.dumps({'state': packet, 'questions': questions}, ensure_ascii=False).encode())
-    packet, _, offered = question_batch(state, plans, **options)
+        pair_state, pair_questions, pair = question_batch(state, plans, max_bytes=48000)
+        assert pair == plans
+        pair_bytes = json.dumps({'state': pair_state, 'questions': pair_questions},
+                                ensure_ascii=False, allow_nan=False).encode('utf-8')
+        options['max_bytes'] = len(pair_bytes) - 1
+    packet, questions, offered = question_batch(state, plans, **options)
     assert offered == [gather]
-    assert packet['local_objective']['candidate_targets'] == {}
-    assert 'local_objective_parent_plans' not in packet
+    record = prepare(snapshot, packet, questions, offered, plans, options['max_bytes'])
+    client = Client()
+    run(record, client)
+    (assessment, assessment_questions), (choice, choice_questions) = client.calls
+    assert set(assessment['candidate_plans']) == {gather.id}
+    assert list(choice['validated_assessments']) == [gather.id]
+    assert set(choice['candidate_plans']) == {gather.id}
+    assert set(choice_questions['candidate']['criteria']) == {gather.id, 'observe'}
+    source = before['candidate_evidence'][gather.id]
+    assert source[PARENT_WITNESS] is not None and source['current_raw_material_bill'] is not None
+    for phase in (assessment, choice):
+        assert phase['local_objective']['primary_target'] is None
+        assert phase['local_objective']['candidate_targets'] == {}
+        assert 'local_objective_parent_plans' not in phase
+        assert parent.id not in phase['candidate_evidence']
+        _assert_gather_start(phase, source, gather)
+        row = phase['candidate_evidence'][gather.id]
+        assert row.get(PARENT_WITNESS) is None
+        assert row.get('local_target') is None
+        assert row.get('raw_prerequisite') is None
+        assert row.get('current_raw_material_bill') is None
+        assert row['work_scope'] == 'lookahead'
+        assert (row.get('work_scope_provenance') or {}).get('qualified_current_scope') is None
+        assert PARENT_REASON not in row['reasons']
+    for question in (assessment_questions[gather.id + '/benefit'],
+                     assessment_questions[gather.id + '/useful_progress'],
+                     choice_questions['candidate']):
+        assert PARENT_WITNESS not in question['instructions']
+    assert loop.backend.calls == [] and state == before
+    assert [parent.to_dict(), gather.to_dict()] == before_plans
