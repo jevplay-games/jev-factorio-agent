@@ -45,7 +45,15 @@ The report preserves each level's sampling duration. Reads are sequential and
 not atomic. Missing counters are unknown; counter decreases are resets; replaced
 cgroup identities invalidate deltas. `/proc/stat` totals exclude the separately
 reported guest/guest_nice fields because they are already included in user/nice.
-Steal is a fraction of accounting ticks, not a predicted application speedup.
+For the aggregate CPU interval, a decrease in any of the first eight counters,
+including iowait, marks the total delta as a reset and the steal fraction as
+unknown. A growing sum cannot cancel out a component decrease: the ratio would
+combine counters from an unreliable interval. This state does not identify why
+a counter decreased. Independent evidence, such as valid cgroup counters,
+remains reportable. A zero-progress interval has no steal fraction. Older
+samples without component values have an unknown total delta and steal fraction
+because component continuity cannot be established. Steal is a fraction of
+accounting ticks, not a predicted application speedup.
 PSI describes stalled-task time; it is neither utilization nor proof that this
 controller was blocked. Swap deltas are pages, with page size separately reported;
 major faults are not all necessarily swap activity. Memory availability and

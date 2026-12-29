@@ -153,7 +153,10 @@ def parse_proc_stat(text: str) -> dict:
         cpu_ids = None
     # guest and guest_nice are already included in user/nice; do not add twice.
     boot = _keyed(text, {'btime'}).get('btime')
-    return {'total_ticks': sum(values[:8]), 'steal_ticks': values[7], 'boot_epoch': boot,
+    return {'total_ticks': sum(values[:8]), 'steal_ticks': values[7],
+            # Retained only so interval comparison can detect a component reset.
+            # This private field is stripped from the public report.
+            '_aggregate_components': tuple(values[:8]), 'boot_epoch': boot,
             'proc_cpu_ids': sorted(cpu_ids) if cpu_ids is not None else None,
             'advertised_cpu_count': len(cpu_ids) if cpu_ids is not None and cpu_ids else None}
 
@@ -560,6 +563,18 @@ def compare_samples(before: dict, after: dict) -> dict:
     upper_bounds = ([ceiling] if ceiling is not None else []) + ([len(eligible)] if eligible is not None else [])
     cpu_delta = {key: _delta(proc_before.get(key), proc_after.get(key), same_epoch=boot_same)
                  for key in ('total_ticks', 'steal_ticks')}
+    old_components = proc_before.get('_aggregate_components')
+    new_components = proc_after.get('_aggregate_components')
+    if boot_same is True:
+        if (isinstance(old_components, (list, tuple)) and len(old_components) == 8
+                and isinstance(new_components, (list, tuple)) and len(new_components) == 8
+                and all(type(value) is int and value >= 0
+                        for values in (old_components, new_components) for value in values)):
+            if any(new < old for old, new in zip(old_components, new_components)):
+                cpu_delta['total_ticks'] = {'state': 'reset', 'value': None}
+        else:
+            # Samples predating component retention cannot establish continuity.
+            cpu_delta['total_ticks'] = {'state': 'unknown', 'value': None}
     total, steal = cpu_delta['total_ticks']['value'], cpu_delta['steal_ticks']['value']
     steal_ratio = steal / total if total and steal is not None and steal <= total else None
     pressure_delta = {}
