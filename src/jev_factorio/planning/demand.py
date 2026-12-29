@@ -8,8 +8,11 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from fractions import Fraction
 
 from .materials import quantities
+
+MAX_SAFE_INTEGER = 2**53 - 1
 
 
 class SupplyValidationError(ValueError):
@@ -231,11 +234,11 @@ def horizon_demands(snapshot, catalog, goal: str, item: str, amount: int) -> dic
                     if not math.isfinite(units) or not math.isfinite(product):
                         valid = False
                         break
-                    # Preserve whole packs when float multiplication rounds a large
-                    # count across an integer boundary before stock is deducted.
-                    numerator, denominator = progress.as_integer_ratio()
-                    total = count * pack_amount * (denominator - numerator)
-                    remaining = (total + denominator - 1) // denominator
+                    # Keep ordinary progress rounding unless the full bill
+                    # can lose whole packs to float rounding.
+                    if count * pack_amount > MAX_SAFE_INTEGER:
+                        product = count * pack_amount * (1 - Fraction(progress))
+                    remaining = math.ceil(product)
                     pending[name] = min(40, max(0, remaining - int(have)))
                 if valid:
                     for name, wanted in pending.items():

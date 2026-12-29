@@ -33,6 +33,13 @@ def test_missing_progress_skips_science_but_explicit_zero_works():
     }
 
 
+def test_ordinary_progress_does_not_request_a_fully_stocked_pack():
+    state, data = science_state()
+    data.technologies['study']['count'] = 50
+    state.factory['research_progress'] = 0.6
+    assert horizon_demands(state, data, 'rocket_launch', 'green', 2) == {'green': 20}
+
+
 @pytest.mark.parametrize('count,stock,expected', [
     (2**54 + 3, 2**54 + 3, 0),
     (2**54 + 1, 2**54, 1),
