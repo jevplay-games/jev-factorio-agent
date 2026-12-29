@@ -104,7 +104,7 @@ def research_schedule(snapshot, catalog, *, early: bool = False) -> list[dict]:
         count = positive(tech.get('count'))
     except OverflowError:
         return []
-    if count is None:
+    if count is None or count % 1 != 0:
         return []
     energy = positive(tech.get('energy_ticks'))
     speed = positive(lab.get('research_speed'), 1)
@@ -117,7 +117,7 @@ def research_schedule(snapshot, catalog, *, early: bool = False) -> list[dict]:
             continue
         try:
             each = positive(ingredient.get('amount'))
-            if each is None:
+            if each is None or each % 1 != 0:
                 continue
             remaining = math.ceil(count * (1 - progress) * each)
         except OverflowError:

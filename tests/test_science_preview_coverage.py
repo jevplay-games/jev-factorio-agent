@@ -26,7 +26,9 @@ def preview_scenario(measured_lookahead: bool):
 
 
 @pytest.mark.parametrize('measured_lookahead', [False, True], ids=['full-stock', 'measured-margin'])
-@pytest.mark.parametrize('bill_issue', ['ninth-pack', 'invalid-amount', 'duplicate-pack'])
+@pytest.mark.parametrize('bill_issue', [
+    'ninth-pack', 'invalid-amount', 'fractional-amount', 'duplicate-pack',
+])
 def test_incomplete_current_bill_blocks_future_research(measured_lookahead, bill_issue):
     state, data = preview_scenario(measured_lookahead)
     ingredients = data.technologies['study']['ingredients']
@@ -35,6 +37,8 @@ def test_incomplete_current_bill_blocks_future_research(measured_lookahead, bill
     elif bill_issue == 'invalid-amount':
         ingredients[-1]['amount'] = 'unknown'
         state.factory['entities']['utility:lab']['input'].pop('pack-8')
+    elif bill_issue == 'fractional-amount':
+        ingredients[-1]['amount'] = 0.5
     else:
         ingredients[-1]['name'] = 'red'
     before_state, before_catalog = deepcopy(state.__dict__), deepcopy(data.__dict__)
@@ -44,6 +48,15 @@ def test_incomplete_current_bill_blocks_future_research(measured_lookahead, bill
     assert eligibility['reason'] == 'incomplete_current_research_bill'
     assert future_research_demands(state, data) == []
     assert state.__dict__ == before_state and data.__dict__ == before_catalog
+
+
+@pytest.mark.parametrize('measured_lookahead', [False, True], ids=['full-stock', 'measured-margin'])
+def test_fractional_research_count_blocks_preview(measured_lookahead):
+    state, data = preview_scenario(measured_lookahead)
+    data.technologies['study']['count'] = 99.5
+
+    assert future_research_eligibility(state, data)['eligible'] is False
+    assert future_research_demands(state, data) == []
 
 
 @pytest.mark.parametrize('measured_lookahead', [False, True], ids=['full-stock', 'measured-margin'])
@@ -63,9 +76,11 @@ def test_complete_current_bill_allows_expected_preview(measured_lookahead):
     assert state.factory['research'] == 'study'
 
 
-def test_incomplete_current_bill_keeps_valid_refill_demand():
+@pytest.mark.parametrize('invalid_amount', ['unknown', 0.5])
+def test_incomplete_current_bill_keeps_valid_refill_demand(invalid_amount):
     state, data = preview_scenario(measured_lookahead=True)
-    data.technologies['study']['ingredients'][-1]['amount'] = 'unknown'
+    data.technologies['study']['ingredients'][-1]['amount'] = invalid_amount
+    state.factory['entities']['utility:lab']['input'].pop('pack-8')
     state.factory['entities']['utility:lab']['input']['red'] = 2
 
     assert future_research_eligibility(state, data)['reason'] == 'incomplete_current_research_bill'
