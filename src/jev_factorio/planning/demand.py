@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 
 from .materials import quantities
 
+MAX_SAFE_INTEGER = 2**53 - 1
+
 
 class SupplyValidationError(ValueError):
     reason = 'Invalid supply evidence'
@@ -186,20 +188,72 @@ def horizon_demands(snapshot, catalog, goal: str, item: str, amount: int) -> dic
     if goal != 'rocket_launch':
         return result
     factory = snapshot.factory
-    tech = catalog.technologies.get(factory.get('research', ''), {})
-    progress = factory.get('research_progress', 0)
-    if (tech and not tech.get('trigger') and type(progress) in {int, float}
-            and math.isfinite(progress) and 0 <= progress <= 1):
-        lab = factory.get('entities', {}).get('utility:lab', {})
-        for ingredient in tech.get('ingredients', [])[:8]:
-            name = ingredient['name']
-            remaining = math.ceil(tech['count'] * (1 - progress) * ingredient['amount'])
-            wanted = min(40, max(0, remaining - lab.get('input', {}).get(name, 0)))
-            if wanted:
-                result[name] = max(result.get(name, 0), wanted)
+    try:
+        tech = catalog.technologies.get(factory.get('research', ''), {})
+        progress = factory.get('research_progress')
+        if (isinstance(tech, dict) and tech and not tech.get('trigger')
+                and type(progress) in {int, float} and math.isfinite(progress)
+                and 0 <= progress <= 1):
+            count = tech.get('count')
+            ingredients = tech.get('ingredients')
+            if (type(count) is int and count > 0 and math.isfinite(count)
+                    and isinstance(ingredients, list)
+                    and isinstance(factory.get('entities', {}), dict)):
+                bounded = ingredients[:8]
+                lab = factory.get('entities', {}).get('utility:lab', {})
+                stock = lab.get('input', {}) if isinstance(lab, dict) else None
+                pending = {}
+                valid = isinstance(stock, dict)
+                for ingredient in bounded:
+                    if not valid or not isinstance(ingredient, dict):
+                        valid = False
+                        break
+                    name, pack_amount = ingredient.get('name'), ingredient.get('amount')
+                    if (not isinstance(name, str) or not name or name in pending
+                            or ingredient.get('type', 'item') != 'item'
+                            or type(pack_amount) is not int or pack_amount <= 0
+                            or not math.isfinite(pack_amount)
+                            or any(ingredient.get(key) is not None for key in (
+                                'amount_min', 'amount_max', 'shared_probability', 'percent_spoiled',
+                                'quality_min', 'quality_max', 'quality_change'))
+                            or any(ingredient.get(key) is not None and
+                                   (type(ingredient[key]) not in {int, float} or
+                                    ingredient[key] != expected)
+                                   for key, expected in (('probability', 1),
+                                       ('independent_probability', 1), ('extra_count_fraction', 0)))):
+                        valid = False
+                        break
+                    have = stock.get(name, 0)
+                    if (type(have) not in {int, float} or not math.isfinite(have)
+                            or have < 0 or have % 1 != 0):
+                        valid = False
+                        break
+                    units = count * (1 - progress)
+                    product = units * pack_amount
+                    if not math.isfinite(units) or not math.isfinite(product):
+                        valid = False
+                        break
+                    # Partial progress is an approximate observation; on large
+                    # bills its rounding error can amount to whole packs.
+                    if count * pack_amount > MAX_SAFE_INTEGER:
+                        if 0 < progress < 1:
+                            valid = False
+                            break
+                        product = count * pack_amount * (1 - int(progress))
+                    remaining = math.ceil(product)
+                    pending[name] = min(40, max(0, remaining - int(have)))
+                if valid:
+                    for name, wanted in pending.items():
+                        if wanted:
+                            result[name] = max(result.get(name, 0), wanted)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        pass  # Optional science lookahead cannot suppress the immediate task.
     if item == 'coal':
         due = {}
-        for role, machine in factory.get('entities', {}).items():
+        entities = factory.get('entities', {})
+        for role, machine in (entities.items() if isinstance(entities, dict) else ()):
+            if not isinstance(machine, dict):
+                continue
             name = machine.get('name', '')
             if (catalog.machines.get(name, {}).get('burner') or name in {
                     'boiler', 'burner-inserter', 'burner-mining-drill'}):
