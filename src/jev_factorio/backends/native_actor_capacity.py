@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 
 MARKER = 'JEV_ACTOR_RAW_CAPACITY|'
-ITEMS = frozenset({'coal', 'wood', 'iron-ore', 'copper-ore', 'stone'})
+ITEMS = frozenset({'wood', 'iron-ore', 'copper-ore', 'stone'})
 
 
 def _unique_members(pairs: list[tuple[str, object]]) -> dict:
@@ -36,7 +36,7 @@ local supported,method=pcall(function() return inventory.get_insertable_count en
 local counts={}
 local complete=supported and type(method)=="function"
 if complete then
-    for _,name in ipairs({"coal","wood","iron-ore","copper-ore","stone"}) do
+    for _,name in ipairs({"wood","iron-ore","copper-ore","stone"}) do
         local ok,count=pcall(function() return method({name=name,quality="normal"}) end)
         if not ok or type(count)~="number" or count<0 or count%1~=0
             or count>4294967295 then complete=false;break end
@@ -88,8 +88,16 @@ def decode(raw: str, snapshot: dict, primary: dict | None) -> dict | None:
             or any(type(count) is not int or not 0 <= count <= 2**32 - 1
                    for count in counts.values())):
         raise ValueError('Invalid actor capacity item counts')
-    if primary is None:
+    if (not isinstance(primary, dict)
+            or set(primary) != {'schema', 'tick', 'inventory', 'quality', 'method', 'items'}
+            or type(primary['schema']) is not int or primary['schema'] != 1
+            or type(primary['tick']) is not int or primary['tick'] != snapshot.get('tick')
+            or primary['inventory'] != 'character_main'
+            or primary['quality'] != 'normal'
+            or primary['method'] != 'get_insertable_count'
+            or not isinstance(primary['items'], dict) or set(primary['items']) != {'coal'}):
         return None
-    if primary['items']['coal'] != counts['coal']:
-        raise ValueError('Actor capacity differs from primary observation')
-    return {**primary, 'items': dict(counts)}
+    coal = primary['items'].get('coal')
+    if type(coal) is not int or not 0 <= coal <= 2**32 - 1:
+        return None
+    return {**primary, 'items': {'coal': coal, **counts}}

@@ -156,6 +156,10 @@ class PendingConnectorBackend(ReceiptBackend):
             "utility:engine": machine("steam-engine", unit_number=23,
                                       fluid_ports=[{"id": 2, "fluid": "steam"}]),
         })
+        self.state.factory["acceptance_runtime"] = {
+            "session_id": self.state.session_id, "actor_unit": 9,
+            "surface_index": 1, "force_index": 1,
+        }
         self.state.factory["connector_ownership"] = {
             "protocol": 1, "session_id": self.state.session_id,
             "active": None, "routes": {},

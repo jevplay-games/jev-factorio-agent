@@ -45,7 +45,8 @@ from .provenance import gameplay_context
 from .telemetry import (DISPATCH_STAGES, MAX_PHASE_EVENTS, DispatchCancelledBeforeEntry,
                         error_code, fingerprint, make_attempt, phase, trim_phases, utc_now,
                         validate_phase)
-from .wait_record_codec import Encoder as WaitRecordEncoder, encode_line as encode_wait_line
+from .wait_record_codec import (MAX_RECORD_BYTES, Encoder as WaitRecordEncoder,
+                                encode_line as encode_wait_line)
 
 
 MAX_ASYNC_CONTROLLER_WORKERS = 4
@@ -1996,23 +1997,28 @@ class HierarchicalLoop(AgentLoop):
     def _async_validate_saved_response(self, record: dict, wal_record) -> None:
         """Revalidate a response receipt before cancellation or crash reconciliation consumes it."""
         lease = self._async_lease_from_record(record)
+        def validate(result):
+            if (result.identity != lease.request_identity
+                    or result.requested_model != record["provider"]["model_id"]
+                    or result.request_payload_sha256 != record["provider"]["payload_sha256"]):
+                raise ValueError("Archived async response identity or payload binding changed")
+            from .judgments import InvalidJudgment, validate_answers
+
+            try:
+                validate_answers(
+                    record["selector"]["questions"], _json_mutable(result.answers),
+                    quantum=getattr(self._async_provider_client, "answer_quantum", 0))
+            except InvalidJudgment as error:
+                raise ValueError("Archived async response no longer satisfies its exact questions") from error
+
         if wal_record.state == "consumed":
-            from dataclasses import replace
-
-            wal_record = replace(wal_record, state="response_received")
-        result = lease.recover_result(wal_record)
-        if (result.identity != lease.request_identity
-                or result.requested_model != record["provider"]["model_id"]
-                or result.request_payload_sha256 != record["provider"]["payload_sha256"]):
-            raise ValueError("Archived async response identity or payload binding changed")
-        from .judgments import InvalidJudgment, validate_answers
-
-        try:
-            validate_answers(
-                record["selector"]["questions"], _json_mutable(result.answers),
+            lease.validate_consumed_response(
+                wal_record, expected_model=record["provider"]["model_id"],
+                expected_payload_sha256=record["provider"]["payload_sha256"],
+                questions=record["selector"]["questions"],
                 quantum=getattr(self._async_provider_client, "answer_quantum", 0))
-        except InvalidJudgment as error:
-            raise ValueError("Archived async response no longer satisfies its exact questions") from error
+        else:
+            validate(lease.recover_result(wal_record))
 
     def _async_reconcile_terminal_pointer(self) -> None:
         pointer = self.memory.async_decision if self.memory is not None else None
@@ -3403,6 +3409,8 @@ class HierarchicalLoop(AgentLoop):
                             else:
                                 encoded = json.dumps(logged, allow_nan=False) + "\n"
                                 encoded_bytes = encoded.encode("utf-8")
+                            if len(encoded_bytes) > MAX_RECORD_BYTES:
+                                raise ValueError("Gameplay log record exceeds its byte limit")
                         if stream.write(encoded) != len(encoded):
                             raise OSError("Short gameplay log write")
                     except BaseException:
@@ -4918,11 +4926,12 @@ class HierarchicalLoop(AgentLoop):
                         raise ValueError("Typed transfer proof lacks its exact durable phase witness")
                     self._validate_transfer_preflight_binding(
                         proof, attempt, plan, step, index, fresh.session_id)
-                    return self._settle_transfer_preflight_rejection(fresh, plan, proof)
                 except (TypeError, ValueError, KeyError, AttributeError):
                     # A malformed or mismatched proof is not authority to clear
                     # a paid action. Continue through the ordinary ambiguous path.
                     pass
+                else:
+                    return self._settle_transfer_preflight_rejection(fresh, plan, proof)
             if step.action == "factory_connect" and type(error) is ConnectionPreflightRejected:
                 # Only this explicit backend contract proves the connection
                 # mutator was never entered. Generic errors, lost replies and

@@ -18,9 +18,9 @@ class Pages:
     def command(self, script):
         # The only native commands allowed here are read-only detail requests.
         assert 'connector_page(' in script
-        self.calls.append(script)
         args = script.split('connector_page(', 1)[1].split(')', 1)[0]
         receipt, offset, limit = json.loads('[' + args + ']')
+        self.calls.append((receipt, offset, limit))
         page = {'id': receipt, 'valid': True, 'cell_count': len(self.cells[receipt]),
                 'offset': offset, 'cells': deepcopy(self.cells[receipt][offset - 1:offset - 1 + limit])}
         if self.mutate:
@@ -50,6 +50,7 @@ def shared_fixture(count):
         key: capture(native, key, row) for key, row in rows.items()}
     memory.active_plan = {'steps': [{'parameters': {k: shared[k] for k in params}}]}
     snapshot.factory['connector_ownership']['routes'] = rows
+    snapshot.factory['entities']['utility:lab'] = {'unit_number': 15}
     native.calls.clear()
     return memory, snapshot, native, donor_id, shared_id
 
@@ -62,7 +63,24 @@ def test_unchanged_paid_donor_and_shared_reference_reconcile(count):
     assert memory.connector_ownership == before and memory.pending == pending
     assert route_paid_coverage(before['routes'], shared_id)
     assert before['routes'][donor_id]['owned']
-    assert len(native.calls) == (2 if count == 1 else 3)
+    donor_requests = [(donor_id, 1, min(count, 64))]
+    if count > 64:
+        donor_requests.append((donor_id, 65, 1))
+    assert [call for call in native.calls if call[0] == donor_id] == donor_requests
+    assert [call for call in native.calls if call[0] != donor_id] == [(shared_id, 1, 1)]
+
+
+@pytest.mark.parametrize('field', ['shared_target_unit', 'runtime_force_index'])
+def test_observed_identity_requires_exact_integer(field):
+    memory, snapshot, native, _, _ = shared_fixture(65)
+    before, pending = deepcopy(memory.connector_ownership), deepcopy(memory.pending)
+    if field == 'shared_target_unit':
+        snapshot.factory['entities']['utility:lab']['unit_number'] = 15.0
+    else:
+        snapshot.factory['acceptance_runtime']['force_index'] = True
+    with pytest.raises(ValueError):
+        reconcile(memory, snapshot, native, resume=True)
+    assert memory.connector_ownership == before and memory.pending == pending
 
 
 @pytest.mark.parametrize('count,offset,field,value', [
@@ -83,7 +101,7 @@ def test_malformed_page_numbers_retain_obligation(count, offset, field, value):
     with pytest.raises(ValueError):
         reconcile(memory, snapshot, native, resume=True)
     assert memory.connector_ownership == before and memory.pending == pending
-    assert all('connector_page(' in call for call in native.calls)
+    assert (donor_id, offset, min(64, count - offset + 1)) in native.calls
 
 
 @pytest.mark.parametrize('count,offset', [(1, 1), (65, 65)])
@@ -98,7 +116,7 @@ def test_malformed_external_flags_retain_obligation(count, offset, value):
     with pytest.raises(ValueError):
         reconcile(memory, snapshot, native, resume=True)
     assert memory.connector_ownership == before and memory.pending == pending
-    assert all('connector_page(' in call for call in native.calls)
+    assert (donor_id, offset, min(64, count - offset + 1)) in native.calls
 
 
 def test_missing_external_flag_rejected():
@@ -135,4 +153,4 @@ def test_payment_still_requires_integer_zero_or_one(value):
     with pytest.raises(ValueError):
         reconcile(memory, snapshot, native, resume=True)
     assert memory.connector_ownership == before and memory.pending == pending
-    assert all('connector_page(' in call for call in native.calls)
+    assert (donor_id, 1, 1) in native.calls
