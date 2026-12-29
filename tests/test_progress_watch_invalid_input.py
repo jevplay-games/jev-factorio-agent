@@ -114,6 +114,53 @@ FURNACE = {'unit_number': 1, 'recipe': 'iron-plate', 'role': 'recipe:iron-plate'
            'name': 'stone-furnace', 'products_finished': 8, 'crafting': True}
 
 
+@pytest.mark.parametrize('source', ['probe', 'stored'])
+def test_oversized_furnace_counter_warns_and_recovers(source, poll, tmp_path, capsys):
+    native = {'force_index': 1, 'observed_tick': 40, 'machines': [FURNACE]}
+    previous = poll(sample(native_smelting=native))
+    if source == 'stored':
+        previous['smelting_progress']['machines'][0]['products_finished'] = HUGE
+        (tmp_path / 'status.json').write_text(json.dumps(previous))
+    capsys.readouterr()
+    machine = {**FURNACE, 'products_finished': HUGE if source == 'probe' else 9}
+    current = {'force_index': 1, 'observed_tick': 41, 'machines': [machine]}
+    state = poll(sample(checkpoint_status='blocked', reason='low choice confidence',
+                        progress_tick=999 if source == 'probe' else 80,
+                        native_smelting=current))
+    assert state['status'] == 'blocked'
+    assert state['progress_tick'] == 80 and state['last_progress_at'] == 700
+    assert state['probe_error' if source == 'probe' else 'state_error']
+    assert_visible_warning(state, tmp_path, capsys)
+    healthy = poll(sample(progress_tick=81, last_progress_at=NOW,
+                          native_smelting={'force_index': 1, 'observed_tick': 42,
+                                           'machines': [{**FURNACE, 'products_finished': 10}]}))
+    assert healthy['progress_tick'] == 81 and not healthy['state_error']
+
+
+def test_maximum_furnace_counter_is_valid():
+    maximum = {**FURNACE, 'products_finished': 2**53 - 1}
+    native = {'force_index': 1, 'observed_tick': 40, 'machines': [maximum]}
+    assert progress_watch.smelting_progress(native, native, NOW, prior_at=NOW)['machines'][0] == {
+        **maximum, 'advanced_at': None}
+
+
+@pytest.mark.parametrize('key', ['craft_progress', 'research_progress', 'smelting_progress'])
+@pytest.mark.parametrize('probe', [b'null', sample(at=NOW - 31),
+                                  sample(progress_tick=79), sample(progress_tick=None)])
+def test_corrupt_native_baseline_warns_before_early_return(key, probe, poll, tmp_path, capsys):
+    previous = poll(sample())
+    previous[key] = [RAW_MARKER]
+    (tmp_path / 'status.json').write_text(json.dumps(previous))
+    capsys.readouterr()
+    state = poll(probe)
+    assert state['status'] == 'unknown'
+    assert state['progress_tick'] == 80 and state['last_progress_at'] == 700
+    assert state['state_error'] and 'stored state' in state['banner']
+    assert_visible_warning(state, tmp_path, capsys)
+    healthy = poll(sample(progress_tick=81, last_progress_at=NOW))
+    assert healthy['status'] == 'progressing' and not healthy['state_error']
+
+
 @pytest.mark.parametrize('at, episode', [
     (800, {'status': 'blocked', 'blocked_since': 990}),
     (800, {'status': [RAW_MARKER], 'blocked_since': 700}),

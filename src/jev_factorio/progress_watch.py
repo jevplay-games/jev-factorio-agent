@@ -245,7 +245,7 @@ def smelting_progress(sample, previous, now, *, prior_at=None):
                     'iron-plate', 'copper-plate', 'steel-plate')
                 or row.get('role') != 'recipe:' + row['recipe']
                 or row.get('name') not in ('stone-furnace', 'steel-furnace', 'electric-furnace')
-                or not counter(row.get('products_finished'))
+                or not progress_tick(row.get('products_finished'))
                 or type(row.get('crafting')) is not bool
                 or row['role'] in seen_old or row['unit_number'] in seen_old
                 or not _valid_advancement(row.get('advanced_at'), row['products_finished'],
@@ -261,7 +261,7 @@ def smelting_progress(sample, previous, now, *, prior_at=None):
                     'iron-plate', 'copper-plate', 'steel-plate')
                 or machine.get('role') != 'recipe:' + machine['recipe']
                 or machine.get('name') not in ('stone-furnace', 'steel-furnace', 'electric-furnace')
-                or not counter(machine.get('products_finished'))
+                or not progress_tick(machine.get('products_finished'))
                 or type(machine.get('crafting')) is not bool
                 or machine['role'] in seen or machine['unit_number'] in seen):
             raise ValueError('invalid native furnace counter')
@@ -274,7 +274,7 @@ def smelting_progress(sample, previous, now, *, prior_at=None):
         if prior is not None and old.get('force_index') == sample['force_index']:
             count, tick = prior.get('products_finished'), old.get('observed_tick')
             if (not counter(old.get('force_index')) or not counter(prior.get('unit_number'))
-                    or not counter(count) or not progress_tick(tick)
+                    or not progress_tick(count) or not progress_tick(tick)
                     or machine['products_finished'] < count or sample['observed_tick'] < tick
                     or machine['products_finished'] > count and sample['observed_tick'] == tick):
                 raise ValueError('native furnace counter regressed or changed')
@@ -376,6 +376,18 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
         result['rollback_at'] = reference_at
     if rejected_stamp:
         result['rejected_progress_time'] = True
+    native_fields = (('background_craft', 'craft_progress', craft_progress),
+                     ('native_research', 'research_progress', research_progress),
+                     ('native_smelting', 'smelting_progress', smelting_progress))
+    invalid_baselines = set()
+    for _, key, project in native_fields:
+        retained = prior.get(key)
+        if retained is not None:
+            try:
+                project(retained, retained, now, prior_at=prior_at)
+            except ValueError:
+                invalid_baselines.add(key)
+                result['state_error'] = 'Jev warning: invalid stored state'
     if valid_prior_at and now + 2 < prior_at:
         result['reason'] = clock_reason
         return result
@@ -406,20 +418,12 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
     errors = [] if valid_pending else ['invalid pending flag']
     baseline_error = None
     resets = {}
-    for field, key, project in (
-            ('background_craft', 'craft_progress', craft_progress),
-            ('native_research', 'research_progress', research_progress),
-            ('native_smelting', 'smelting_progress', smelting_progress)):
+    for field, key, project in native_fields:
         current = sample.get(field)
         retained = prior.get(key)
         try:
-            # Validate the entire stored record, including its advancement time,
-            # independently of the current observation and its identity.
-            if retained is not None:
-                try:
-                    project(retained, retained, now, prior_at=prior_at)
-                except ValueError as error:
-                    raise _InvalidBaseline('invalid retained native progress evidence') from error
+            if key in invalid_baselines:
+                raise _InvalidBaseline('invalid retained native progress evidence')
             result[key] = project(current, retained if continuous_sample else None,
                                   now, prior_at=prior_at)
         except _InvalidBaseline as error:
