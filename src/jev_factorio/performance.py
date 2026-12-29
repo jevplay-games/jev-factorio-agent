@@ -274,7 +274,7 @@ def summarize(path: Path) -> dict:
                'cpu_timed_records': 0, 'actions': {}, 'capacity_reasons': {},
                'durations_are_inclusive': True,
                'wall_time_or_speedup_inferred': False}
-    def merge(destination, key, count, total, maximum):
+    def merge(destination, key, count, total, maximum, failed=None):
         if any(type(v) is not int or v < 0 for v in (count, total, maximum)):
             raise ValueError('Invalid nonnegative performance counter')
         previous = destination.get(key, {'count': 0, 'total_ns': 0, 'max_ns': 0})
@@ -286,6 +286,8 @@ def summarize(path: Path) -> dict:
             'total_ns': merged_total,
             'max_ns': max(previous['max_ns'], maximum),
         }
+        if failed is not None:
+            destination[key]['failed'] = previous.get('failed', 0) + failed
     opener = gzip.open if path.suffix == '.gz' else open
     from .wait_record_codec import iter_stream
     with opener(path, 'rb') as stream:
@@ -311,8 +313,8 @@ def summarize(path: Path) -> dict:
                 summary['instrumented_records'] += 1
                 summary['actions'][action] = summary['actions'].get(action, 0) + 1
                 for name, value in validated['calls'].items():
-                    merge(summary['calls'], name, value['count'], value['total_ns'], value['max_ns'])
-                    summary['calls'][name]['failed'] = summary['calls'][name].get('failed', 0) + value['failed']
+                    merge(summary['calls'], name, value['count'], value['total_ns'], value['max_ns'],
+                          value['failed'])
                 cpu_calls = validated['cpu_calls']
                 if cpu_calls is not None:
                     summary['cpu_timed_records'] += 1
