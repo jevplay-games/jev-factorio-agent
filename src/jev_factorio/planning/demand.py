@@ -186,17 +186,42 @@ def horizon_demands(snapshot, catalog, goal: str, item: str, amount: int) -> dic
     if goal != 'rocket_launch':
         return result
     factory = snapshot.factory
-    tech = catalog.technologies.get(factory.get('research', ''), {})
-    progress = factory.get('research_progress', 0)
-    if (tech and not tech.get('trigger') and type(progress) in {int, float}
-            and math.isfinite(progress) and 0 <= progress <= 1):
-        lab = factory.get('entities', {}).get('utility:lab', {})
-        for ingredient in tech.get('ingredients', [])[:8]:
-            name = ingredient['name']
-            remaining = math.ceil(tech['count'] * (1 - progress) * ingredient['amount'])
-            wanted = min(40, max(0, remaining - lab.get('input', {}).get(name, 0)))
-            if wanted:
-                result[name] = max(result.get(name, 0), wanted)
+    try:
+        tech = catalog.technologies.get(factory.get('research', ''), {})
+        progress = factory.get('research_progress', 0)
+        if (isinstance(tech, dict) and tech and not tech.get('trigger')
+                and type(progress) in {int, float} and math.isfinite(progress)
+                and 0 <= progress <= 1):
+            count = tech.get('count')
+            ingredients = tech.get('ingredients')
+            if (type(count) is int and count > 0 and isinstance(ingredients, list)
+                    and isinstance(factory.get('entities', {}), dict)):
+                bounded = ingredients[:8]
+                lab = factory.get('entities', {}).get('utility:lab', {})
+                stock = lab.get('input', {}) if isinstance(lab, dict) else None
+                pending = {}
+                valid = isinstance(stock, dict)
+                for ingredient in bounded:
+                    if not isinstance(ingredient, dict):
+                        valid = False
+                        break
+                    name, pack_amount = ingredient.get('name'), ingredient.get('amount')
+                    if (not isinstance(name, str) or not name or type(pack_amount) not in {int, float}
+                            or not math.isfinite(pack_amount) or pack_amount <= 0):
+                        valid = False
+                        break
+                    have = stock.get(name, 0)
+                    if type(have) not in {int, float} or not math.isfinite(have) or have < 0:
+                        valid = False
+                        break
+                    remaining = math.ceil(count * (1 - progress) * pack_amount)
+                    pending[name] = min(40, max(0, remaining - have))
+                if valid:
+                    for name, wanted in pending.items():
+                        if wanted:
+                            result[name] = max(result.get(name, 0), wanted)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        pass  # Optional science lookahead cannot suppress the immediate task.
     if item == 'coal':
         due = {}
         for role, machine in factory.get('entities', {}).items():
