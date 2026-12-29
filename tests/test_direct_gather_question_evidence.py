@@ -80,8 +80,10 @@ def test_assessed_parent_remains_evidence_only_and_explains_choice():
     choice = protocol.choice_request(record)
     assert set(choice['state']['candidate_plans']) == {gather.id}
     assert parent.id not in choice['questions']['candidate']['criteria']
-    assert choice['state']['local_objective_parent_plans'] == {parent.id: parent.to_dict()}
+    serialized_parent = json.loads(json.dumps(parent.to_dict()))
+    assert choice['state']['local_objective_parent_plans'] == {parent.id: serialized_parent}
     assert HINT in choice['questions']['candidate']['instructions']
+    assert protocol.choice_request(json.loads(json.dumps(record))) == choice
     assert record == before
 
 

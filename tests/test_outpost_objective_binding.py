@@ -50,12 +50,15 @@ def test_two_stage_choice_keeps_demand_parent_as_evidence_only(version):
     assert parent.id not in choice['questions']['candidate']['criteria']
     if version == 4:
         assert choice['state']['local_objective']['primary_target'] == gather.materials['local_objective']
-        assert choice['state']['local_objective_parent_plans'] == {parent.id: parent.to_dict()}
+        serialized_parent = json.loads(json.dumps(parent.to_dict()))
+        assert choice['state']['local_objective_parent_plans'] == {parent.id: serialized_parent}
+        assert isinstance(choice['state']['local_objective_parent_plans'][parent.id]['steps'], list)
         assert 'evidence only' in choice['state']['execution_contract']
     else:
         assert choice['state']['local_objective']['candidate_targets'] == {}
         assert 'local_objective_parent_plans' not in choice['state']
     assert len(json.dumps(choice).encode()) <= 48000
+    assert protocol.choice_request(json.loads(json.dumps(record))) == choice
     assert record == before
     protocol.validate(record, snapshot.session_id, 'rocket_launch')
 
