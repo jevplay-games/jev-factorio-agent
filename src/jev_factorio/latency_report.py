@@ -236,7 +236,8 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
     counts = defaultdict(int)
     observed_labels = set()
     records = legacy = incomplete = 0
-    identity = source = source_digest = source_dirty = previous_record_time = None
+    identity = source = source_digest = source_dirty = None
+    previous_record_time = last_known_record_time = None
     profiles_seen = partitions_seen = native_profiles_seen = 0
     timed_iterations = incomplete_iterations = timed_gaps = missing_prior = 0
     previous_iteration_index = None
@@ -302,13 +303,16 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                         samples['phase_inclusive:' + phase['stage']].append(round(phase['seconds'] * 1e9))
                     if phase['stage'] == 'observe' and phase['status'] == 'started' and phase_start is None:
                         phase_start = timestamp(phase['at_utc'])
-                current_time = timestamp(row['recorded_at_utc']) if row.get('recorded_at_utc') else None
-                if current_time is not None and previous_record_time is not None and current_time < previous_record_time:
-                    raise ValueError('Recorded time regressed')
+                recorded_at = row.get('recorded_at_utc')
+                current_time = timestamp(recorded_at) if recorded_at is not None else None
+                if last_known_record_time is not None:
+                    if current_time is not None and current_time < last_known_record_time:
+                        raise ValueError('Recorded time regressed')
+                    if phase_start is not None and phase_start < last_known_record_time:
+                        raise ValueError('Observation predates previous record')
+                # Gap samples require adjacent rows with known endpoints.
                 if phase_start is not None and previous_record_time is not None:
                     delta = (phase_start - previous_record_time).total_seconds()
-                    if delta < 0:
-                        raise ValueError('Observation predates previous record')
                     samples['record_utc_to_next_observe_utc_gap'].append(round(delta * 1e9))
                 if current_time is not None and phase_start is not None:
                     delta = (current_time - phase_start).total_seconds()
@@ -316,6 +320,8 @@ def analyze(path: Path, *, max_records: int = MAX_RECORDS,
                         raise ValueError('Record predates observation')
                     samples['observe_utc_to_record_utc'].append(round(delta * 1e9))
                 previous_record_time = current_time
+                if current_time is not None:
+                    last_known_record_time = current_time
                 profiles = row.get('observation_profiles', [])
                 if not isinstance(profiles, list) or len(profiles) > 4:
                     raise ValueError('Invalid profile count')
