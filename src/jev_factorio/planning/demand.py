@@ -188,7 +188,7 @@ def horizon_demands(snapshot, catalog, goal: str, item: str, amount: int) -> dic
     factory = snapshot.factory
     try:
         tech = catalog.technologies.get(factory.get('research', ''), {})
-        progress = factory.get('research_progress', 0)
+        progress = factory.get('research_progress')
         if (isinstance(tech, dict) and tech and not tech.get('trigger')
                 and type(progress) in {int, float} and math.isfinite(progress)
                 and 0 <= progress <= 1):
@@ -231,7 +231,11 @@ def horizon_demands(snapshot, catalog, goal: str, item: str, amount: int) -> dic
                     if not math.isfinite(units) or not math.isfinite(product):
                         valid = False
                         break
-                    remaining = math.ceil(product)
+                    # Preserve whole packs when float multiplication rounds a large
+                    # count across an integer boundary before stock is deducted.
+                    numerator, denominator = progress.as_integer_ratio()
+                    total = count * pack_amount * (denominator - numerator)
+                    remaining = (total + denominator - 1) // denominator
                     pending[name] = min(40, max(0, remaining - int(have)))
                 if valid:
                     for name, wanted in pending.items():

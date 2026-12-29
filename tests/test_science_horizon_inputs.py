@@ -20,6 +20,33 @@ def test_bad_progress_keeps_only_immediate_demand(field, value):
     assert planner.focus == ('green', 2)
 
 
+def test_missing_progress_skips_science_but_explicit_zero_works():
+    state, data = science_state()
+    del state.factory['research_progress']
+    assert horizon_demands(state, data, 'rocket_launch', 'green', 2) == {'green': 2}
+    planner = ReadyWorkPlanner(data, state, 'rocket_launch')
+    planner._set_focus('green', 2)
+    assert planner.demands == {'green': 2}
+    state.factory['research_progress'] = 0
+    assert horizon_demands(state, data, 'rocket_launch', 'green', 2) == {
+        'green': 40, 'red': 40,
+    }
+
+
+@pytest.mark.parametrize('count,stock,expected', [
+    (2**54 + 3, 2**54 + 3, 0),
+    (2**54 + 1, 2**54, 1),
+])
+def test_large_count_preserves_whole_packs_before_lab_deduction(count, stock, expected):
+    state, data = science_state()
+    state.factory['research_progress'] = 0.0
+    data.technologies['study']['count'] = count
+    data.technologies['study']['ingredients'] = [{'name': 'red', 'amount': 1}]
+    state.factory['entities']['utility:lab']['input'] = {'red': stock}
+    demands = horizon_demands(state, data, 'rocket_launch', 'green', 2)
+    assert demands == ({'green': 2, 'red': expected} if expected else {'green': 2})
+
+
 def test_bad_second_pack_discards_the_whole_speculative_bill_but_keeps_burner():
     state, data = science_state()
     data.technologies['study']['ingredients'][1]['amount'] = 10**1000
