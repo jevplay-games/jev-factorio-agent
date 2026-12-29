@@ -1,5 +1,6 @@
 """A malformed monitor input stays visible and cannot manufacture progress."""
 
+from copy import deepcopy
 import json
 
 import pytest
@@ -142,6 +143,78 @@ def test_maximum_furnace_counter_is_valid():
     native = {'force_index': 1, 'observed_tick': 40, 'machines': [maximum]}
     assert progress_watch.smelting_progress(native, native, NOW, prior_at=NOW)['machines'][0] == {
         **maximum, 'advanced_at': None}
+
+
+@pytest.mark.parametrize('field,key,identity,limit', [
+    ('native_research', 'research_progress', 'force_index', 2**31 - 1),
+    ('native_smelting', 'smelting_progress', 'force_index', 2**31 - 1),
+    ('native_smelting', 'smelting_progress', 'unit_number', 2**53 - 1),
+])
+@pytest.mark.parametrize('size', ['above_limit', 'huge'])
+@pytest.mark.parametrize('source', ['probe', 'stored'])
+def test_oversized_native_identity_warns_and_recovers(
+        field, key, identity, limit, size, source, poll, tmp_path, capsys):
+    native = {'force_index': 1, 'observed_tick': 40}
+    if field == 'native_research':
+        native.update(technology='automation', progress=0.2)
+    else:
+        native['machines'] = [FURNACE]
+    previous = poll(sample(**{field: native}))
+    current = deepcopy(native)
+    current['observed_tick'] = 41
+    if field == 'native_research':
+        current['progress'] = 0.3
+    else:
+        current['machines'][0]['products_finished'] = 9
+
+    blocked = sample(checkpoint_status='blocked', reason='low choice confidence',
+                     **{field: current})
+    if source == 'probe':
+        corrupt = deepcopy(current)
+        blocked.update(progress_tick=999, last_progress_at=NOW)
+        blocked[field] = corrupt
+    else:
+        corrupt = previous[key]
+    record = corrupt['machines'][0] if identity == 'unit_number' else corrupt
+    record[identity] = limit + 1 if size == 'above_limit' else HUGE
+    if source == 'stored':
+        (tmp_path / 'status.json').write_text(json.dumps(previous))
+    capsys.readouterr()
+
+    state = poll(blocked)
+    assert state['status'] == 'blocked'
+    assert state['progress_tick'] == 80 and state['last_progress_at'] == 700
+    if source == 'probe':
+        assert state['probe_error'] == 'invalid probe fields' and state[key] is None
+    else:
+        assert state['state_error'] and not state['probe_error']
+        baseline = state[key]
+        activity = baseline.get('machines', [baseline])[0]
+        assert (activity if identity == 'unit_number' else baseline)[identity] == 1
+        assert activity['advanced_at'] is None
+    assert_visible_warning(state, tmp_path, capsys)
+
+    recovered = poll(sample(progress_tick=81, last_progress_at=NOW, **{field: current}))
+    assert recovered['status'] == 'progressing' and not recovered['attention']
+    assert recovered['progress_tick'] == 81 and recovered['last_progress_at'] == NOW
+    assert recovered[key]['observed_tick'] == 41
+
+
+def test_maximum_native_identities_are_valid_for_probe_and_stored_state(poll):
+    maximum_force = 2**31 - 1
+    furnace = {**FURNACE, 'unit_number': 2**53 - 1}
+    probe = sample(
+        native_research={'force_index': maximum_force, 'observed_tick': 40,
+                         'technology': 'automation', 'progress': 0.2},
+        native_smelting={'force_index': maximum_force, 'observed_tick': 40,
+                         'machines': [furnace]},
+    )
+    poll(probe)
+    state = poll(probe)
+    assert not state['probe_error'] and not state['state_error']
+    assert state['research_progress']['force_index'] == maximum_force
+    assert state['smelting_progress']['force_index'] == maximum_force
+    assert state['smelting_progress']['machines'][0] == {**furnace, 'advanced_at': None}
 
 
 @pytest.mark.parametrize('key', ['craft_progress', 'research_progress', 'smelting_progress'])

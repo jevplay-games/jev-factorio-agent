@@ -34,6 +34,14 @@ def progress_tick(value):
     return counter(value) and value <= 2**53 - 1
 
 
+def _valid_force_index(value):
+    return type(value) is int and 1 <= value <= 2**31 - 1
+
+
+def _valid_unit_number(value):
+    return type(value) is int and 1 <= value <= 2**53 - 1
+
+
 def background_sample(checkpoint):
     """Project the controller's receipt-bound craft observation for its probe.
 
@@ -142,7 +150,7 @@ def research_sample(observation, validation, *, session_id, execution_id, checkp
                 or snapshot['session_id'] != session_id
                 or factory['tick'] != tick or factory['observation_snapshot_schema'] != 2
                 or runtime['schema'] != 1 or runtime['session_id'] != session_id
-                or type(runtime['force_index']) is not int or runtime['force_index'] < 1
+                or not _valid_force_index(runtime['force_index'])
                 or runtime['speed'] != 1 or runtime['tick_paused'] is not False):
             raise ValueError('unbound research observation')
         for event, payload in ((observation, observed), (validation, accepted)):
@@ -168,7 +176,7 @@ def research_progress(sample, previous, now, *, prior_at=None):
     if (not isinstance(sample, dict)
             or not isinstance(sample.get('technology'), str)
             or not 1 <= len(sample['technology']) <= 128
-            or type(sample.get('force_index')) is not int or sample['force_index'] < 1
+            or not _valid_force_index(sample.get('force_index'))
             or not number(sample.get('progress')) or not 0 <= sample['progress'] < 1
             or not progress_tick(sample.get('observed_tick'))):
         raise ValueError('invalid tracked research evidence')
@@ -177,7 +185,7 @@ def research_progress(sample, previous, now, *, prior_at=None):
     if (isinstance(previous, dict) and all(previous.get(k) == sample[k]
                                          for k in ('technology', 'force_index'))):
         old_progress, old_tick = previous.get('progress'), previous.get('observed_tick')
-        if (not counter(previous.get('force_index')) or not progress_tick(old_tick)
+        if (not _valid_force_index(previous.get('force_index')) or not progress_tick(old_tick)
                 or not number(old_progress) or not 0 <= old_progress < 1
                 or sample['progress'] < old_progress or sample['observed_tick'] < old_tick
                 or (sample['progress'] > old_progress and sample['observed_tick'] == old_tick)):
@@ -208,10 +216,11 @@ def smelting_sample(observation, validation, **binding):
                 'stone-furnace', 'steel-furnace', 'electric-furnace')):
             raise ValueError('invalid registered furnace')
         unit = row.get('unit_number')
-        if type(unit) is int and unit > 0:
-            if unit in seen_units:
-                raise ValueError('duplicate registered furnace')
-            seen_units.add(unit)
+        if not _valid_unit_number(unit):
+            raise ValueError('invalid registered furnace unit number')
+        if unit in seen_units:
+            raise ValueError('duplicate registered furnace')
+        seen_units.add(unit)
         # Empty furnaces have no active recipe. Neither idle inventory nor an
         # unrelated recipe supplies activity credit for this registered role.
         if row.get('recipe') != recipe:
@@ -227,21 +236,21 @@ def smelting_progress(sample, previous, now, *, prior_at=None):
     if sample is None:
         return None
     if (not isinstance(sample, dict) or not progress_tick(sample.get('observed_tick'))
-            or not counter(sample.get('force_index'))
-            or sample['force_index'] < 1 or not isinstance(sample.get('machines'), list)
+            or not _valid_force_index(sample.get('force_index'))
+            or not isinstance(sample.get('machines'), list)
             or len(sample['machines']) > 3):
         raise ValueError('invalid native smelting evidence')
     old = previous if isinstance(previous, dict) else {}
     old_machines = old.get('machines', [])
     if not isinstance(old_machines, list) or len(old_machines) > 3:
         raise _InvalidBaseline('invalid retained native smelting evidence')
-    if old and (not counter(old.get('force_index')) or old['force_index'] < 1
+    if old and (not _valid_force_index(old.get('force_index'))
                 or not progress_tick(old.get('observed_tick'))):
         raise _InvalidBaseline('invalid retained native smelting evidence')
     seen_old = set()
     for row in old_machines:
-        if (not isinstance(row, dict) or not counter(row.get('unit_number'))
-                or row['unit_number'] == 0 or row.get('recipe') not in (
+        if (not isinstance(row, dict) or not _valid_unit_number(row.get('unit_number'))
+                or row.get('recipe') not in (
                     'iron-plate', 'copper-plate', 'steel-plate')
                 or row.get('role') != 'recipe:' + row['recipe']
                 or row.get('name') not in ('stone-furnace', 'steel-furnace', 'electric-furnace')
@@ -256,8 +265,8 @@ def smelting_progress(sample, previous, now, *, prior_at=None):
               'force_index': sample['force_index'], 'machines': []}
     seen = set()
     for machine in sample['machines']:
-        if (not isinstance(machine, dict) or not counter(machine.get('unit_number'))
-                or machine['unit_number'] <= 0 or machine.get('recipe') not in (
+        if (not isinstance(machine, dict) or not _valid_unit_number(machine.get('unit_number'))
+                or machine.get('recipe') not in (
                     'iron-plate', 'copper-plate', 'steel-plate')
                 or machine.get('role') != 'recipe:' + machine['recipe']
                 or machine.get('name') not in ('stone-furnace', 'steel-furnace', 'electric-furnace')
@@ -273,9 +282,7 @@ def smelting_progress(sample, previous, now, *, prior_at=None):
         row['advanced_at'] = None
         if prior is not None and old.get('force_index') == sample['force_index']:
             count, tick = prior.get('products_finished'), old.get('observed_tick')
-            if (not counter(old.get('force_index')) or not counter(prior.get('unit_number'))
-                    or not progress_tick(count) or not progress_tick(tick)
-                    or machine['products_finished'] < count or sample['observed_tick'] < tick
+            if (machine['products_finished'] < count or sample['observed_tick'] < tick
                     or machine['products_finished'] > count and sample['observed_tick'] == tick):
                 raise ValueError('native furnace counter regressed or changed')
             stamp = prior.get('advanced_at')
