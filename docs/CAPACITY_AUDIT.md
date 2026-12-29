@@ -51,6 +51,23 @@ controller was blocked. Swap deltas are pages, with page size separately reporte
 major faults are not all necessarily swap activity. Memory availability and
 ancestor limits are reported separately, not conflated with reserved capacity.
 
+In a comparison report, each `levels[].cpu_max` remains the ending `cpu.max`
+observation: it describes the ceiling seen at the end of that sample only.
+`levels[].cpu_max_interval` compares the exact quota and period settings seen at
+the two sample endpoints for that ordinal hierarchy level. Its state is
+`observed_equal` when both endpoint settings were observed and equal, `changed`
+when both were observed and differ, and `unavailable` when the comparison could
+not be made. The `reason` field explains unavailable comparisons, including a
+missing prior observation, changed or unknown boot evidence, a replaced or
+unidentified level, or an unknown limit. The bounded `before` and `after`
+settings contain only normalized quota and period values.
+It does not infer that a level stayed stable between reads. Exact settings are
+compared, so different quota/period pairs are reported as changed even when
+their CPU-equivalent ratios are equal. Unlimited is an observed setting and
+transitions to or from it are changes when both endpoints are otherwise
+comparable. Counter deltas keep their independent identity, boot, and timing
+rules: a quota change alone does not invalidate a legitimate counter delta.
+
 Record source SHA, configuration digest, workload, initial-save binding,
 comparison windows and regression limits **before** examining a treatment.
 Collect application wall/process-CPU clocks, science consumption/progress,
