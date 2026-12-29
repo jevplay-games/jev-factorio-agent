@@ -379,6 +379,7 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
     continuous_sample = valid_prior_at and 0 <= now - prior_at < stall_seconds
     valid_pending = 'pending' not in sample or type(sample['pending']) is bool
     errors = [] if valid_pending else ['invalid pending flag']
+    baseline_error = None
     resets = {}
     for field, key, project in (
             ('background_craft', 'craft_progress', craft_progress),
@@ -387,16 +388,20 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
         current = sample.get(field)
         retained = prior.get(key) if continuous_sample else None
         try:
-            if retained is not None and not isinstance(retained, dict):
-                raise _InvalidBaseline('invalid retained native progress evidence')
+            # Validate stored counters separately from changes between polls.
+            if retained is not None:
+                try:
+                    project(retained, None, now)
+                except ValueError as error:
+                    raise _InvalidBaseline('invalid retained native progress evidence') from error
             result[key] = project(current, retained, now, prior_at=prior_at)
         except _InvalidBaseline as error:
             result['state_error'] = 'Jev warning: invalid stored state'
-            errors.append(str(error))
+            baseline_error = str(error)
             try:
                 resets[key] = project(current, None, now)
-            except ValueError:
-                pass
+            except ValueError as probe_error:
+                errors.append(str(probe_error))
         except ValueError as error:
             errors.append(str(error))
     craft_stamp = (result['craft_progress'] or {}).get('advanced_at')
@@ -429,7 +434,8 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
         # A policy wait affects the next foreground choice. It does not stop an
         # already admitted native craft whose receipt-bound counter is moving.
         # Native uncertainty and unrelated holds keep their attention priority.
-        policy_wait = (valid_phase and not errors and status == 'blocked'
+        policy_wait = (valid_phase and not errors and not baseline_error
+                       and status == 'blocked'
                        and isinstance(reason, str) and reason in (
                            'low choice confidence', 'Candidate evidence insufficient'))
         if (policy_wait
@@ -451,8 +457,12 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
         result['reason'] = 'unrecognized controller state'
     elif not valid_phase:
         result['reason'] = 'invalid owner phase'
+    elif not valid_reason:
+        result['reason'] = 'invalid controller reason'
     elif errors:
         result['reason'] = errors[0]
+    elif baseline_error:
+        result['reason'] = baseline_error
     elif number(craft_stamp) and now - craft_stamp < stall_seconds:
         result.update(status='progressing', reason='tracked craft is advancing', attention=False)
     elif number(research_stamp) and now - research_stamp < stall_seconds:
@@ -467,19 +477,19 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
     # Newly learned receipts may be historical, so retain their supplied
     # completion time. An invalid probe cannot replace the last usable watermark.
     valid_controller = (
-        valid_phase and valid_pending and status in ('running', 'blocked', 'uncertain', 'completed')
-        and all(type(sample.get(key)) is bool for key in ('owner_alive', 'child_alive'))
-        and (status not in ('blocked', 'uncertain') or valid_reason))
-    if valid_controller and not errors and result['status'] != 'unknown':
+        valid_phase and valid_pending and valid_reason
+        and status in ('running', 'blocked', 'uncertain', 'completed')
+        and all(type(sample.get(key)) is bool for key in ('owner_alive', 'child_alive')))
+    valid_probe = valid_controller and not errors
+    if valid_probe:
         result.pop('rollback_at', None)
         if prior_tick is None or tick > prior_tick:
             result.pop('rejected_progress_time', None)
         result.update(progress_tick=tick, last_progress_at=stamp,
                       progress_age_seconds=max(0, now - stamp) if stamp is not None else None)
-    else:
+    if not valid_probe or baseline_error:
         result.update(craft_progress=None, research_progress=None, smelting_progress=None)
-        # Keep only clean baselines when all errors came from retained state.
-        if valid_controller and len(resets) == len(errors):
+        if valid_probe:
             result.update(resets)
     return result
 
@@ -645,6 +655,9 @@ def run_once(probe, display, state_dir, session_id, *, timeout=10,
         previous = read_json(root / 'status.json')
         if not isinstance(previous, dict):
             raise ValueError('stored state requires a JSON object')
+        stored_session = previous.get('session_id')
+        if not isinstance(stored_session, str) or not stored_session.strip():
+            raise ValueError('stored state requires a session ID')
     except FileNotFoundError:
         previous = {}
     except (OSError, ValueError):

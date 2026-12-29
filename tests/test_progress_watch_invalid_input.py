@@ -468,3 +468,56 @@ def test_non_object_retained_baseline_warns_and_recovers(key, field, current, in
     recovered = poll(sample(last_progress_at=999, **{field: current}))
     assert recovered['status'] == 'progressing'
     assert not recovered['attention'] and not recovered['state_error']
+
+
+@pytest.mark.parametrize('key,field,current,corrupt', [
+    ('smelting_progress', 'native_smelting',
+     {'force_index': 1, 'observed_tick': 40, 'machines': [FURNACE]}, {'machines': None}),
+    ('craft_progress', 'background_craft', CRAFT, {'finished': -1}),
+    ('research_progress', 'native_research',
+     {'technology': 'automation', 'force_index': 1, 'progress': 0.1, 'observed_tick': 40},
+     {'progress': -1}),
+])
+def test_baseline_reset_preserves_new_completion(key, field, current, corrupt, poll, tmp_path):
+    previous = poll(sample(**{field: current}))
+    previous[key].update(corrupt)
+    (tmp_path / 'status.json').write_text(json.dumps(previous))
+    probe = sample(progress_tick=81, **{field: current})
+    state = poll(probe)
+    assert state['attention'] and 'stored state' in state['banner']
+    assert state['progress_tick'] == 81 and state['last_progress_at'] == 700
+    baseline = state[key]
+    assert baseline.get('machines', [baseline])[0]['advanced_at'] is None
+    repeated = poll({**probe, 'at': NOW + 1, 'last_progress_at': NOW + 1}, now=NOW + 1)
+    assert repeated['status'] == 'no_progress' and not repeated['state_error']
+    assert repeated['last_progress_at'] == 700
+
+
+@pytest.mark.parametrize('changes,expected', [
+    ({'reason': []}, 'unknown'),
+    ({'reason': {}, 'checkpoint_status': 'completed'}, 'completed'),
+    ({'reason': False, 'owner_phase': 'stopped_by_service_owner'}, 'stopped'),
+])
+def test_bad_reason_preserves_watermark_and_terminal_status(changes, expected, poll):
+    poll(sample())
+    state = poll(sample(progress_tick=999, last_progress_at=NOW, **changes))
+    assert state['status'] == expected
+    assert state['attention'] is (expected == 'unknown')
+    assert state['progress_tick'] == 80 and state['last_progress_at'] == 700
+    assert poll(sample(progress_tick=81, last_progress_at=NOW))['status'] == 'progressing'
+
+
+@pytest.mark.parametrize('identity', [
+    {}, {'session_id': [RAW_MARKER]}, {'session_id': None}, {'session_id': '  '},
+])
+def test_bad_stored_identity_warns_once_and_discards_history(identity, poll, tmp_path, capsys):
+    (tmp_path / 'status.json').write_text(json.dumps({
+        **identity, 'progress_tick': 80, 'last_progress_at': 700,
+    }))
+    recent = sample(last_progress_at=NOW)
+    state = poll(recent)
+    assert state['last_progress_at'] == NOW
+    assert 'stored state' in state['banner']
+    assert_visible_warning(state, tmp_path, capsys)
+    recovered = poll(recent)
+    assert not recovered['attention'] and not recovered['state_error']
