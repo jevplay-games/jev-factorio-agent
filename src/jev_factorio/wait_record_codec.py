@@ -402,7 +402,10 @@ class Encoder:
         # subtrees therefore need not be copied again during preparation.
         row = copy.deepcopy(row)
         scope = _scope(self.channel, row)
-        full_size = len(canonical(row))
+        if self.channel == "gameplay":
+            full_size, _ = _measure_json(row)
+        else:
+            full_size = len(canonical(row))
         can_reference = (
             wait and anchor_candidate and scope is not None and self.anchor is not None
             and canonical(scope) == canonical(self.scope)

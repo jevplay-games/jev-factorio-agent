@@ -310,6 +310,26 @@ def _dashboard_record(tick: int, *, amount: int = 3) -> dict:
     }
 
 
+def test_dashboard_oversized_decision_truncates_and_continues(tmp_path):
+    path = tmp_path / "events.jsonl"
+    with EventWriter(path) as writer:
+        writer.emit("decision_recorded", 7, record=_dashboard_record(1))
+        assert writer._wait_record_encoder.anchor is not None
+        oversized = _dashboard_record(2)
+        oversized["large"] = [["😀" * 2000] * 100 for _ in range(8)]
+        writer.emit("decision_recorded", 7, record=oversized)
+        assert not writer.disabled
+        assert writer._wait_record_encoder.anchor is None
+        writer.emit("decision_recorded", 7, record=_dashboard_record(3))
+        writer.emit("cycle_started", 2)
+
+    lines = [json.loads(line) for line in path.read_text().splitlines()]
+    assert lines[1]["data"] == {"_display_truncated": "Event exceeds dashboard byte limit"}
+    assert MARKER not in lines[2]
+    assert lines[2]["data"]["record"]["tick"] == 3
+    assert lines[3]["kind"] == "cycle_started"
+
+
 def test_dashboard_writer_and_monitor_expand_wait_events_and_report_corruption(tmp_path):
     path = tmp_path / "events.jsonl"
     with EventWriter(path) as writer:
