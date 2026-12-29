@@ -13,7 +13,7 @@ from test_background_work import ReceiptBackend, ScenarioLoop
 from test_solid_kit_acquisition import kit_loop
 
 
-def background_loop(tmp_path):
+def background_loop(tmp_path, target='automation_science'):
     backend = ReceiptBackend()
     backend.solid_routes_supported = True
     route_state = fixture()
@@ -26,7 +26,7 @@ def background_loop(tmp_path):
     backend.observe = observe
     kind = solid_loop_type(ScenarioLoop)
     loop = kind(backend, policy='deterministic', factory_scheduling='ready-work',
-        target='automation_science', checkpoint=str(tmp_path / 'background.json'), tick_seconds=0,
+        target=target, checkpoint=str(tmp_path / 'background.json'), tick_seconds=0,
         solid_intents=INTENTS, solid_science_policy=True)
     loop.memory = loop.memory_type(backend.state.session_id, loop.target, active_goal=loop.target,
         completed_goals={goal: 0 for goal in loop.order[:-1]}, last_tick=backend.state.tick)

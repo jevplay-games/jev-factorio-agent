@@ -195,6 +195,8 @@ class CoalSupplyMixin:
         return snapshot
 
     def _observe_solid(self, stage="observe"):
+        if stage == "observe":
+            self._coal_release_inputs = None
         if self._coal_protocol_fault:
             raise ValueError("Coal protocol fault is latched; reconstruct before continuing")
         self._coal_protocol_rejected_observation = False
@@ -247,7 +249,7 @@ class CoalSupplyMixin:
                         raise ValueError("Untracked paid coal part")
             if data["committed"]:
                 self.memory.coal_commitments = {target: coal.commitment(row) for target, row in rows.items()}
-            self._reconcile_coal_funding(snapshot)
+            self._reconcile_coal_funding(snapshot, stage)
             if not self._coal_fault:
                 super()._finalize_solid_funding(snapshot)
         except (ValueError, KeyError, TypeError, AttributeError, IndexError):
@@ -516,7 +518,7 @@ class CoalSupplyMixin:
         # _observe_solid invokes the parent hook once after those checks succeed.
         return
 
-    def _reconcile_coal_funding(self, snapshot):
+    def _reconcile_coal_funding(self, snapshot, stage):
         if self._coal_fault or self._solid_fault or self.memory.status == "uncertain":
             return
         state = self.memory.coal_funding
@@ -537,8 +539,8 @@ class CoalSupplyMixin:
             # receipt remains unresolved; only actual final-kit stock is held.
             reserved.subtract(self.memory.reservations.get(self.memory.active_plan["id"], {}))
         external = coal_funding.spendable_reservations(dict(+reserved), state)
-        held = coal_funding.held_stock(snapshot, self.catalog, state["kit"], external,
-                                      getattr(self, "_job", lambda: None)())
+        job = getattr(self, "_job", lambda: None)()
+        held = coal_funding.held_stock(snapshot, self.catalog, state["kit"], external, job)
         if any(held.get(item, 0) < n for item, n in state["held"].items()):
             raise ValueError("An unaccounted mutation consumed a held coal-kit component")
         state["held"] = held
@@ -556,28 +558,30 @@ class CoalSupplyMixin:
         elif state["actions"] >= coal_funding.MAX_ACTIONS and self.memory.active_plan is None:
             if any(held.get(k, 0) < v for k, v in state["kit"].items()):
                 reason = "kit_action_budget"
+        evidence = {}
         if reason is None:
-            try:
-                if solid_funding.bill_catalog_digest(state["kit"], snapshot, self.catalog) != state["catalog_sha256"]:
-                    reason = "kit_catalog_changed"
-            except (ValueError, KeyError, TypeError, AttributeError):
-                reason = "kit_catalog_unavailable"
-        if reason is None:
-            try:
-                solid_funding._acquire_bill(
-                    state["kit"], state["key"], snapshot, self.catalog,
-                    reserved=external, job=getattr(self, "_job", lambda: None)(),
-                    failures=self.memory.failures, budget_check=coal_funding.failure_count,
-                    protect_final_stock=True)
-            except solid_funding.KitBudgetExhausted:
-                reason = "kit_acquisition_failure_budget"
-            except (ValueError, KeyError, TypeError, AttributeError):
-                pass  # Temporary stock/queue visibility is not budget exhaustion.
+            reason = coal_funding.bill_release_reason(
+                state, snapshot, self.catalog, reserved=external,
+                job=job, failures=self.memory.failures)
+            if reason and self._solid_science_policy:
+                # Bind detached replay inputs to the existing abandonment event.
+                # A dispatch can replace the fresh observation in the record.
+                try:
+                    inputs = {"stage": stage,
+                              "catalog": coal_funding.bill_catalog_inputs(
+                                  state["kit"], self.catalog, snapshot.researched or [])}
+                    if stage == "pre_dispatch_observe":
+                        inputs["observation"] = coal_funding.bill_observation(snapshot)
+                    evidence["inputs_sha256"] = solid_funding.digest(inputs)
+                    self._coal_release_inputs = inputs
+                except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+                    pass  # An unrecordable catalog must not prevent native cleanup.
         if reason:
             old = self.memory.failures.get(state["key"], 0)
             self.memory.failures[state["key"]] = max(2, old)
             if old < 2:
-                self.memory.event("coal_kit_abandoned", key=state["key"], reason=reason, tick=snapshot.tick)
+                self.memory.event("coal_kit_abandoned", key=state["key"], reason=reason,
+                                  tick=snapshot.tick, **evidence)
             if (self.memory.active_plan or {}).get("id") != state["key"]:
                 self.memory.coal_funding = None
 
@@ -647,9 +651,12 @@ class CoalSupplyMixin:
         return super()._verify_pending(snapshot)
 
     def _record_extras(self):
+        kit = deepcopy(self._coal_kit_evidence)
+        if getattr(self, "_coal_release_inputs", None) is not None:
+            kit["release_inputs"] = deepcopy(self._coal_release_inputs)
         return {**super()._record_extras(), "coal_supply": True,
                 "coal_supply_evidence": deepcopy(self._coal_evidence), "coal_supply_fault": self._coal_fault,
-                "coal_kit_policy": self._coal_kit_policy, "coal_kit_evidence": deepcopy(self._coal_kit_evidence),
+                "coal_kit_policy": self._coal_kit_policy, "coal_kit_evidence": kit,
                 "coal_economic_admission": self._coal_economic_admission,
                 "coal_admission_evidence": deepcopy(self._coal_admission_evidence)}
 

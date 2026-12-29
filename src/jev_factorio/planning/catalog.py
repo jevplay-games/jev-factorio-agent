@@ -73,18 +73,26 @@ class Catalog:
         ]
         return self._select_recipe(item, choices)
 
+    @staticmethod
+    def _indexed_products(recipe):
+        if recipe.get('hidden'):
+            return ()
+        # Match recipe_for's any(): each recipe appears at most once.
+        return dict.fromkeys(product['name'] for product in recipe['products']
+                             if product.get('probability', 1) == 1
+                             and product.get('amount', 0) > 0)
+
     def _product_index(self):
         by_product = {}
         for recipe in self.recipes.values():
-            if recipe.get("hidden"):
-                continue
-            # Match recipe_for's any(): each recipe appears at most once.
-            products = dict.fromkeys(product["name"] for product in recipe["products"]
-                                     if product.get("probability", 1) == 1
-                                     and product.get("amount", 0) > 0)
-            for item in products:
+            for item in self._indexed_products(recipe):
                 by_product.setdefault(item, []).append(recipe)
         return MappingProxyType({item: tuple(rows) for item, rows in by_product.items()})
+
+    @staticmethod
+    def _technology_unlocks(technology):
+        return {effect.get('recipe') for effect in technology['effects']
+                if effect.get('type') == 'unlock-recipe' and isinstance(effect.get('recipe'), str)}
 
     def _decision_indexes(self):
         """Read-only lookup structures for ONE synchronous material expansion.
@@ -96,10 +104,7 @@ class Catalog:
         """
         unlocked_by = {}
         for name, technology in self.technologies.items():
-            recipes = {effect.get("recipe") for effect in technology["effects"]
-                       if effect.get("type") == "unlock-recipe"
-                       and isinstance(effect.get("recipe"), str)}
-            for recipe in recipes:
+            for recipe in self._technology_unlocks(technology):
                 unlocked_by.setdefault(recipe, []).append(name)
         return (self._product_index(),
                 MappingProxyType({name: tuple(sorted(rows))
@@ -109,6 +114,19 @@ class Catalog:
                       researched: list[str]) -> MaterialPlan:
         return self.material_demands({item: amount}, inventory, researched)
 
+    @staticmethod
+    def _material_recipe(recipe, unlocked_by, researched_now):
+        enabled = recipe['enabled'] or any(
+            name in researched_now for name in unlocked_by.get(recipe['name'], ()))
+        if (not enabled or recipe.get('hidden') or not recipe['products']
+                or 'barrel' in recipe['name']
+                or any(product.get('probability', 1) != 1 or product.get('amount', 0) <= 0
+                       for product in recipe['products'])):
+            return None
+        return Recipe(recipe['name'],
+                      {entry['name']: entry['amount'] for entry in recipe['ingredients']},
+                      {entry['name']: entry['amount'] for entry in recipe['products']})
+
     def material_demands(self, demand: dict[str, int], inventory: dict,
                          researched: list[str], *, max_quantity: int | None = None) -> MaterialPlan:
         """Expand several tasks against one shared stock ledger."""
@@ -117,19 +135,10 @@ class Catalog:
         researched_now = frozenset(researched)
         selections = {}
         for recipe in self.recipes.values():
-            enabled = recipe["enabled"] or any(
-                name in researched_now for name in unlocked_by.get(recipe["name"], ()))
-            if (not enabled or recipe.get("hidden")
-                    or not recipe["products"]
-                    or "barrel" in recipe["name"]
-                    or any(product.get("probability", 1) != 1
-                           or product.get("amount", 0) <= 0 for product in recipe["products"])):
+            material = self._material_recipe(recipe, unlocked_by, researched_now)
+            if material is None:
                 continue
-            recipes.append(Recipe(
-                recipe["name"],
-                {entry["name"]: entry["amount"] for entry in recipe["ingredients"]},
-                {entry["name"]: entry["amount"] for entry in recipe["products"]},
-            ))
+            recipes.append(material)
             for product in recipe["products"]:
                 item = product["name"]
                 if item not in selections:
