@@ -185,3 +185,72 @@ def test_partial_or_inconsistent_binding_never_claims_a_stable_target(tmp_path, 
     report = audit.compare_samples(before, after)
     assert report['target_binding']['state'] == 'unknown'
     assert report['capacity']['scope'] != 'observed_target_membership'
+
+
+def _proc_stat(pid, start_time):
+    # The start time is field 22; keep a space and ')' in comm to exercise the
+    # kernel format's final-close-paren parsing without exposing it in reports.
+    fields = ['S'] + [str(i) for i in range(4, 22)] + [str(start_time)] + ['0'] * 3
+    return f'{pid} (fixture process ) name) ' + ' '.join(fields) + '\n'
+
+
+def _numeric_process_fixture(tmp_path, start_time=1234):
+    proc, cg, leaf = fixture_tree(tmp_path)
+    pid = '4242'
+    (proc/'self').rename(proc/pid)
+    (proc/pid/'stat').write_text(_proc_stat(pid, start_time))
+    return proc, cg, leaf, pid
+
+
+def test_membership_continuity_without_process_identity_never_claims_pid_reuse_checked(tmp_path):
+    proc, cg, leaf = fixture_tree(tmp_path)
+    before = audit.read_sample(proc_root=proc, cgroup_root=cg)
+    after = audit.read_sample(proc_root=proc, cgroup_root=cg)
+    report = audit.compare_samples(before, after)
+    assert before['target_binding']['state'] == 'observed_stable'
+    assert report['target_binding']['state'] == 'observed_stable'
+    assert report['target_binding']['process_state'] == 'unavailable'
+    assert report['target_binding']['pid_reuse_checked'] is False
+
+
+def test_verified_stable_process_identity_is_distinct_from_membership_only(tmp_path):
+    proc, cg, leaf, pid = _numeric_process_fixture(tmp_path)
+    before = audit.read_sample(proc_root=proc, cgroup_root=cg, pid=pid)
+    after = audit.read_sample(proc_root=proc, cgroup_root=cg, pid=pid)
+    report = audit.compare_samples(before, after)
+    assert report['target_binding']['state'] == 'observed_stable'
+    assert report['target_binding']['process_state'] == 'verified_stable'
+    assert report['target_binding']['pid_reuse_checked'] is True
+    assert pid not in json.dumps(report)
+    assert '1234' not in json.dumps(report)
+
+
+def test_process_replacement_without_group_change_is_reported_without_identity_details(tmp_path, monkeypatch):
+    proc, cg, leaf, pid = _numeric_process_fixture(tmp_path)
+    before = audit.read_sample(proc_root=proc, cgroup_root=cg, pid=pid)
+    original = audit._text
+    changed = False
+
+    def read(path):
+        nonlocal changed
+        value = original(path)
+        if path == proc/pid/'stat' and not changed:
+            changed = True
+            (proc/pid/'stat').write_text(_proc_stat(pid, 5678))
+        return value
+
+    monkeypatch.setattr(audit, '_text', read)
+    during = audit.read_sample(proc_root=proc, cgroup_root=cg, pid=pid)
+    after = audit.read_sample(proc_root=proc, cgroup_root=cg, pid=pid)
+    report = audit.compare_samples(before, after)
+    assert changed
+    assert during['target_binding']['state'] == 'observed_stable'
+    assert during['target_binding']['process_identity'] == 'replaced'
+    assert report['target_binding']['process_state'] == 'replaced'
+    assert report['target_binding']['pid_reuse_checked'] is True
+    assert report['capacity']['affinity_cpu_count'] is None
+    serialized = json.dumps(report)
+    assert pid not in serialized
+    assert '1234' not in serialized
+    assert '5678' not in serialized
+    assert str(tmp_path) not in serialized

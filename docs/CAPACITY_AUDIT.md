@@ -213,13 +213,29 @@ cgroup, **not a verified claim about the selected process**. Existing per-level
 inode/boot/counter-continuity checks remain in force.
 
 `target_binding` publishes only bounded state and selection labels, never the
-membership path. `observed_stable` means only that the two membership reads
-agreed; it does not prove a single-tick snapshot, stable quota/affinity throughout
-the interval, absence of an unseen move-and-return, or PID reuse protection.
-`pid_reuse_checked` stays false. Legacy samples retain their numerical fields
-with `legacy_target_binding_unverified`; no missing binding is reported as a
-measured zero or a newly verified process. Unknown bindings must not be used as
-an acceptance pass by a consuming report.
+membership path. Membership continuity and process identity are separate
+claims. Matching membership reads alone establish only `observed_stable` cgroup
+membership; they do not establish PID reuse protection. Process identity is
+verified only when bounded process metadata provides the same process start
+identity at both sample boundaries. A verified match is stable identity; a
+changed start identity is replacement, even if the PID and cgroup membership
+are unchanged. Missing, malformed or unavailable process metadata leaves
+identity unverified. The report's `process_state` distinguishes
+`verified_stable`, `replaced` and `unavailable`. The no-process-evidence case
+must keep `pid_reuse_checked` false. These states do not prove a single-tick snapshot, stable quota/affinity
+throughout the interval, or absence of an unseen move-and-return.
+
+Across a comparison interval, compare endpoint identity evidence as well as
+membership evidence. Matching verified identities support continuity; verified
+replacement means the samples refer to different process instances; missing or
+legacy identity evidence remains unverified. Do not attribute the later
+process's affinity to the earlier instance; comparison output suppresses its
+affinity count when replacement is verified. Report only bounded
+identity state: never disclose PIDs, start times, process arguments or private
+paths. Legacy samples retain numerical fields with
+`legacy_target_binding_unverified`; no missing binding or identity is reported
+as a measured zero or newly verified process. Unknown bindings or identity must
+not be used as an acceptance pass by a consuming report.
 
 The change adds exactly one membership-file read per new sample. There is no
 retry loop, hierarchy scan, host write, controller/game call or change to quota
@@ -276,3 +292,19 @@ membership is too deep to bind, an independently selected explicit leaf can
 still be sampled; the binding is unknown and process affinity is excluded.
 An oversized membership observed at the end of a sample likewise makes the
 binding unavailable. These limits do not change any cgroup policy.
+
+
+## CPU accounting row validation
+
+`/proc/stat` aggregate CPU accounting is parsed independently from per-CPU
+rows. Aggregate deltas remain usable when per-CPU records are absent, malformed
+or ambiguous. Infer advertised CPU count only from fully validated per-CPU
+records; each row must have a canonical numeric CPU identifier and valid
+unsigned accounting counters. Zero-padded aliases such as `cpu1` and `cpu01`
+refer to the same CPU and invalidate per-CPU inference rather than counting as
+two CPUs. Sparse numbering is valid: the count is the number of distinct valid
+records, not the largest CPU suffix plus one. Malformed per-CPU counters or
+aggregate-only input therefore leave the per-CPU count unknown while preserving
+valid aggregate accounting. This CPU accounting evidence is distinct from
+process affinity and from cgroup quota limits. Independently observed cgroup
+limits remain available when `/proc/stat` per-CPU evidence is unavailable.

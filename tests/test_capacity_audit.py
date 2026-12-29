@@ -61,6 +61,42 @@ def test_guest_ticks_are_not_added_twice():
     assert data['steal_ticks']==8
 
 
+def test_proc_stat_uses_only_validated_per_cpu_rows_for_cpu_ids():
+    # Sparse numbering is valid: these rows establish two CPUs, IDs 0 and 3.
+    data=parse_proc_stat(
+        'cpu 100 20 30 40 5 6 7 8 9 10\n'
+        'cpu0 10 2 3 4 0 0 0 1 0 0\n'
+        'cpu3 20 4 6 8 0 0 0 2 0 0\n')
+    assert data['total_ticks']==216
+    assert data['steal_ticks']==8
+    assert data['proc_cpu_ids']==[0, 3]
+    assert data['advertised_cpu_count']==2
+
+
+@pytest.mark.parametrize('rows', [
+    # Zero-padded aliases must not count as two distinct processor IDs.
+    'cpu1 1 2 3 4 5 6 7 8\ncpu01 1 2 3 4 5 6 7 8\n',
+    # A malformed per-CPU counter invalidates topology inference.
+    'cpu0 1 2 3 4 5 6 7 nope\n',
+    # An incomplete per-CPU accounting row is not evidence of a CPU ID.
+    'cpu2 1 2 3\n',
+])
+def test_invalid_per_cpu_rows_do_not_invalidate_aggregate_accounting(rows):
+    data=parse_proc_stat('cpu 100 20 30 40 5 6 7 8 9 10\n'+rows)
+    assert data['total_ticks']==216
+    assert data['steal_ticks']==8
+    assert data['proc_cpu_ids'] is None
+    assert data['advertised_cpu_count'] is None
+
+
+def test_aggregate_only_proc_stat_has_no_advertised_cpu_count():
+    data=parse_proc_stat('cpu 100 20 30 40 5 6 7 8 9 10\n')
+    assert data['total_ticks']==216
+    assert data['steal_ticks']==8
+    assert data['proc_cpu_ids'] is None
+    assert data['advertised_cpu_count'] is None
+
+
 def test_counter_resets_and_missing_measurements_remain_unknown(tmp_path):
     proc,cg,leaf=fixture_tree(tmp_path)
     before=read_sample(proc_root=proc,cgroup_root=cg)
