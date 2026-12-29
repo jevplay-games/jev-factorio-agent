@@ -112,7 +112,7 @@ def _check_route_identities(memory: CampaignMemory, observation: GameSnapshot | 
 
     def occupy(surface, unit, name, point):
         offsets = ((-1, 0, 1) if name == 'electric-mining-drill'
-                   else (-.5, .5) if name == 'burner-mining-drill' else (0,))
+                   else (-.5, .5) if name in ('burner-mining-drill', 'stone-furnace') else (0,))
         for dx in offsets:
             for dy in offsets:
                 tile = (surface, point['x'] + dx, point['y'] + dy)
@@ -148,15 +148,22 @@ def _check_route_identities(memory: CampaignMemory, observation: GameSnapshot | 
             for source, saved in owners.items():
                 row = rows.get(source, {})
                 source_entity = entities.get(source, {})
+                furnace_point = source_entity.get('position')
                 if (source_entity.get('name') != 'stone-furnace'
                         or type(source_entity.get('unit_number')) is not int
                         or source_entity['unit_number'] != saved['source_unit']
+                        or not isinstance(furnace_point, dict) or set(furnace_point) != {'x', 'y'}
+                        or any(type(v) not in (int, float) or not math.isfinite(v)
+                               or abs(v) > 1_000_000 or v % 1 != 0
+                               for v in furnace_point.values())
                         or row.get('source_unit') != saved['source_unit']
                         or row.get('layout') != saved['layout']
                         or row.get('parts') != saved['parts']
                         or row.get('state') != 'ready' or row.get('topology') is not True
                         or not module.current(row, observation)):
                     raise CompletionRefused("Observed route differs from retained ownership")
+                bind(source, saved['source_unit'], 'stone-furnace', furnace_point)
+                occupy(runtime['surface_index'], saved['source_unit'], 'stone-furnace', furnace_point)
                 for key, part in saved['parts'].items():
                     entity = entities.get(part['role'], {})
                     point = entity.get('position')

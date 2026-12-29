@@ -46,8 +46,9 @@ def geometry_observation(value):
     entities, input_rows, output_rows = {}, {}, {}
     for index, source in enumerate(sorted(set(inputs) | set(outputs))):
         unit = (inputs.get(source) or outputs[source])['source_unit']
-        entities[source] = dict(name='stone-furnace', unit_number=unit)
         base = 1000 + index * 100
+        entities[source] = dict(name='stone-furnace', unit_number=unit,
+                                position={'x': base, 'y': 1030})
         if source in inputs:
             saved = inputs[source]
             try:
@@ -824,7 +825,10 @@ def test_fuel_target_furnace_type(tmp_path, owner, name):
     _, route = value['solid_commitments'].popitem()
     route.update(route=f'solid:5001:{unit}:coal:fuel', item='coal')
     route['source'].update(role='fuel-chest', name='wooden-chest', inventory='chest', recipe='')
-    route['target'].update(role=role, unit_number=unit, name=name, inventory='fuel', recipe='')
+    route['target'].update(role=role, unit_number=unit, name=name, inventory='fuel', recipe='',
+                           position={'x': 7, 'y': 0},
+                           bounds={'left_top': {'x': 6, 'y': -1},
+                                   'right_bottom': {'x': 8, 'y': 1}})
     for part, paid in route['parts'].items():
         paid.update(role=f"{route['route']}:{part}", receipt=f'fuel:{part}')
     value['solid_commitments'][route['route']] = route
@@ -1406,3 +1410,69 @@ def test_connector_avoids_observed_input_and_output_footprints(tmp_path, family,
     raw = save(path, value)
     load_checkpoint_bytes(raw, value['session_id'], value['target'], checkpoint_path=path)
     unchanged(path, raw, value, allowed=False, input_observation=observation)
+
+
+@pytest.mark.parametrize('successor', [False, True])
+@pytest.mark.parametrize('dx,dy,allowed', [(-.5, -.5, False), (.5, -.5, False),
+                                          (-.5, .5, False), (.5, .5, False),
+                                          (1.5, .5, True)])
+def test_connector_avoids_observed_furnace(tmp_path, successor, dx, dy, allowed):
+    value = successor_checkpoint() if successor else asdict(input_with_output())
+    source = GROWTH if successor else SOURCE
+    owner = connector_owner()
+    owner['session_id'] = value['session_id']
+    route = next(iter(owner['routes'].values()))
+    route['session_id'] = value['session_id']
+    route['cells'][0]['unit_number'] = 999999
+    value['connector_ownership'] = owner
+    complete_fixture(value)
+    observation = geometry_observation(value)
+    furnace = observation.factory['entities'][source]['position']
+    route['cells'][0]['position'] = {'x': furnace['x'] + dx, 'y': furnace['y'] + dy}
+    path = tmp_path / 'checkpoint.json'
+    raw = save(path, value)
+    load_checkpoint_bytes(raw, value['session_id'], value['target'], checkpoint_path=path)
+    unchanged(path, raw, value, allowed=allowed, input_observation=observation)
+
+
+@pytest.mark.parametrize('position', [None, {}, {'x': float('nan'), 'y': 0},
+                                      {'x': .5, 'y': 0}, {'x': 1000001, 'y': 0}])
+def test_observed_furnace_requires_valid_position(tmp_path, position):
+    value = asdict(input_with_output())
+    complete_fixture(value)
+    observation = geometry_observation(value)
+    observation.factory['entities'][SOURCE]['position'] = position
+    path = tmp_path / 'checkpoint.json'
+    unchanged(path, save(path, value), value, allowed=False, input_observation=observation)
+
+
+@pytest.mark.parametrize('displaced', [False, True])
+def test_solid_endpoint_matches_observed_furnace_position(tmp_path, displaced):
+    from test_cross_family_paid_identity import _solid_memory
+
+    value = asdict(input_with_output())
+    solid = asdict(_solid_memory())
+    value.update({key: row for key, row in solid.items() if key.startswith('solid_')})
+    old_id, route = next(iter(value['solid_commitments'].items()))
+    furnace_unit = value['input_commitments'][SOURCE]['source_unit']
+    target = route['target']
+    target.update(role=SOURCE, unit_number=furnace_unit, name='stone-furnace', inventory='fuel',
+                  recipe='', position={'x': 7, 'y': 0},
+                  bounds={'left_top': {'x': 6, 'y': -1},
+                          'right_bottom': {'x': 8, 'y': 1}})
+    route['item'] = 'coal'
+    new_id = f"solid:{route['source']['unit_number']}:{furnace_unit}:{route['item']}:fuel"
+    route['route'] = new_id
+    for key, part in route['parts'].items():
+        part['role'] = f'{new_id}:{key}'
+        part['receipt'] += ':solid'
+    value['solid_commitments'][new_id] = value['solid_commitments'].pop(old_id)
+    value['solid_intents'][0].update(target=SOURCE, destination='fuel', item='coal')
+    complete_fixture(value)
+    observation = geometry_observation(value)
+    if displaced:
+        observation.factory['entities'][SOURCE]['position']['x'] += 10
+    path = tmp_path / 'checkpoint.json'
+    raw = save(path, value)
+    load_checkpoint_bytes(raw, value['session_id'], value['target'], checkpoint_path=path)
+    unchanged(path, raw, value, allowed=not displaced, input_observation=observation)
