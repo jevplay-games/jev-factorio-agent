@@ -70,6 +70,30 @@ def test_malformed_geometry_or_phase_is_not_authority(mutation):
     with pytest.raises(ValueError): routes.sources(state)
 
 
+@pytest.mark.parametrize('layout, allowed', [
+    ('input:17:1', True), ('input:17:1:belts:3', True), ('input:17:joint:belts:3', True),
+    ('input:17:1:belts:2', False), ('input:17:joint:belts:4', False),
+    ('input:18:1:belts:3', False), ('input:17:1:belts:03', False),
+    ('input:17:1:belts:0', False), ('input:17:1:belts:65', False),
+])
+def test_counted_layout_matches_original_steps(layout, allowed):
+    state = fixture()
+    row(state)['layout'] = layout
+    if allowed:
+        assert routes.sources(state)[SOURCE] == row(state)
+    else:
+        with pytest.raises(ValueError):
+            routes.sources(state)
+
+
+def test_counted_layout_cannot_hide_an_invalid_step():
+    state = fixture()
+    row(state)['layout'] = 'input:17:1:belts:3'
+    row(state)['steps'].append(None)
+    with pytest.raises(ValueError):
+        routes.sources(state)
+
+
 @pytest.mark.parametrize("field,value", [("paid", True), ("paid", 0), ("unit_number", True), ("receipt", ""), ("role", "")])
 def test_malformed_receipt_is_rejected(field, value):
     state = fixture(); p = parameters(state); build(state, p)

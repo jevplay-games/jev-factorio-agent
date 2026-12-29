@@ -10,10 +10,13 @@ from __future__ import annotations
 from copy import deepcopy
 import hashlib
 import json
-from dataclasses import asdict
+import math
+import re
+from dataclasses import asdict, replace
 from collections import Counter
+from types import SimpleNamespace
 
-from .planning import solid_funding
+from .planning import coal_funding, solid_funding
 from .telemetry import fingerprint, validate_attempt
 from .skills import Step
 from .state import GameSnapshot
@@ -193,17 +196,25 @@ def _solid_build_admitted(record, plan, step, reservations, outcomes, bindings, 
         funding=expected_funding, failures=budgets)
 
 
-def _project_budget_open(proof: dict, budgets: dict, step_value: dict) -> bool:
+def _project_failure_floor(key: str, budgets: dict) -> int | None:
     from .solid_routes import MAX_BELTS
     parts = ['kit', 'receive', 'send', *[f'belt:{index}' for index in range(1, MAX_BELTS + 1)]]
-    counts = [_budget(budgets, proof['key'] + ':' + part) for part in parts]
-    if any(count is None or count >= 2 for count in counts):
+    counts = [_budget(budgets, key + ':' + part) for part in parts]
+    return None if None in counts else max(counts)
+
+
+def _project_budget_open(key: str, budgets: dict, step_value: dict | None = None) -> bool:
+    """Construction limits apply even when the next kit action was not captured."""
+    floor = _project_failure_floor(key, budgets)
+    if floor is None or floor >= 2:
         return False
+    if step_value is None:
+        return True
     step = _kit_step(step_value)
     parameters = step.parameters or {}
     ordinary = 'factory:' + step.action + ':' + parameters.get('role', parameters.get('recipe', ''))
     count = _budget(budgets, ordinary)
-    return count is not None and counts[0] + count < 2
+    return count is not None and budgets.get(key + ':kit', 0) + count < 2
 
 
 def _native_bound(state: dict, record: dict, *, paid: bool = False,
@@ -253,17 +264,520 @@ def _selection_matches(record: dict, plan_id: str, expected_source=None) -> bool
     return True
 
 
-def _ordinary_frontier_matches(record: dict, definition: dict) -> bool:
+def _has_route_commitments(source):
+    connector = source.get('connector_ownership')
+    return (any(source.get(name) for name in (
+                'solid_commitments', 'coal_commitments', 'output_commitments',
+                'input_commitments', 'outpost_commitments', 'successor_projects'))
+            or connector is not None and (not isinstance(connector, dict) or connector.get('routes') != {}))
+
+
+def _bounded_demands_match(demands, local, factory):
+    """Check horizon_demands bounds without the research or machine catalog."""
+    item, amount = local['item'], local['inventory_target']
+    if not isinstance(demands, dict) or item not in demands:
+        return False
+    if local['ultimate_goal'] != 'rocket_launch':
+        return _same(demands, {item: amount})
+    # Only the local coal objective can be raised by burner demand.
+    local_limit = max(amount, 50) if item == 'coal' else amount
+    progress = factory.get("research_progress", 0)
+    research_possible = (isinstance(factory.get("research"), str) and bool(factory["research"])
+                         and type(progress) in {int, float} and math.isfinite(progress)
+                         and 0 <= progress < 1)
+    research_items = 0
+    for name, count in demands.items():
+        if not isinstance(name, str) or not name or type(count) is not int or count <= 0:
+            return False
+        if name == item:
+            if count < amount:
+                return False
+            if count <= local_limit:
+                continue
+        if not research_possible or count > 40:
+            return False
+        research_items += 1
+    return research_items <= 8
+
+
+def _bill_deferral_matches(record, selected):
+    """Check the visible prerequisites without reconstructing the missing gather or catalog."""
+    if (record.get('factory_scheduling', 'ready-work') != 'ready-work'
+            or any(record.get(name) is not None for name in (
+                'capital_investment', 'solid_funding', 'coal_funding'))
+            or record.get('reservations') or _has_route_commitments(record)):
+        return False
+    snapshot = GameSnapshot(**record['state'])
+    factory = snapshot.factory
+    if (factory.get('coal_supply', {}).get('committed')
+            or (factory.get('connector_ownership') or {}).get('routes')
+            or any(row.get('parts') for row in (factory.get('output_buffers', {}).get('sources') or {}).values())
+            or any(row.get('state') != 'proposed'
+                   for group, field in (('solid_routes', 'routes'), ('input_routes', 'sources'),
+                                        ('mining_outposts', 'sources'))
+                   for row in (factory.get(group, {}).get(field) or {}).values())):
+        return False
+
+    materials = selected.materials or {}
+    bill = materials.get('shared_bill_craft')
+    local = materials.get('local_objective')
+    intent = materials.get('work_intent')
+    if not all(isinstance(value, dict) for value in (bill, local, intent, materials.get('batches'))):
+        return False
+    step = selected.steps[0]
+    parameters = step.parameters or {}
+    target = bill.get('bill_inventory_target')
+    carried = bill.get('inventory_now')
+    produced = bill.get('planned_product_units')
+    batches = parameters.get('batches')
+    if (intent.get('scope') != 'lookahead' or not _same(intent.get('observed_tick'), snapshot.tick)
+            or local.get('ultimate_goal') != selected.goal
+            or not isinstance(local.get('item'), str) or not local['item']
+            or type(local.get('inventory_target')) is not int or local['inventory_target'] <= 0
+            or bill.get('basis') != 'current_catalog_shared_material_bill'
+            or not _same(bill.get('observed_tick'), snapshot.tick)
+            or bill.get('local_target_item') != local['item']
+            or not _same(bill.get('local_target_amount'), local['inventory_target'])
+            or bill.get('craft_item') != step.item
+            or type(target) is not int or type(carried) is not int or not 0 <= carried < target
+            or not _same(snapshot.inventory.get(step.item, 0), carried)
+            or type(produced) is not int or produced < target - carried
+            or type(batches) is not int or batches <= 0 or produced % batches
+            or not _same(step.threshold, carried + produced)
+            or not step.costs or step.effect != 'craft_job_complete'
+            or not isinstance(parameters.get('receipt'), str) or not parameters['receipt']
+            or factory.get('player_connected') is not True or factory.get('player_bound') is not True
+            or not _same(factory.get('crafting_queue'), 0)
+            or not _same(factory.get('craft_jobs_protocol'), 1)
+            or not step.allowed(snapshot) or step.satisfied(snapshot)):
+        return False
+    # The controller rebuilds scheduling evidence for the retained craft.
+    # Its native output and bounded demand must agree with the plan.
+    evidence = record['planning_diagnostics'].get('candidate_evidence')
+    row = evidence.get(selected.id) if isinstance(evidence, dict) else None
+    if (not isinstance(row, dict) or set(evidence) != {selected.id}
+            or not _same(row.get('compiler_order'), 0)
+            or not _same(row.get('local_target'), local)
+            or row.get('work_scope') != 'lookahead' or row.get('unknowns') != []
+            or type(row.get('urgency')) is not int or row['urgency'] != 0
+            or row.get('research_deadline_tick') is not None):
+        return False
+    shared = row.get('shared_bill_craft')
+    start = row.get('craft_start_evidence')
+    demands = shared.get('bounded_workload_demands') if isinstance(shared, dict) else None
+    if not _bounded_demands_match(demands, local, factory):
+        return False
+    # The scheduler expands only the shortfall against forecast stock. Even
+    # without recipes, unreserved inventory and collectible outputs are known.
+    from .planning.demand import SupplyLedger
+    try:
+        stock = SupplyLedger.capture(snapshot, SimpleNamespace(recipes={})).forecast_stock()
+    except (ValueError, TypeError, KeyError, AttributeError, ArithmeticError):
+        return False
+    # The recorded target counts recipe ingredients. The same item can also
+    # appear as a top-level demand, and each batch can cover both uses.
+    units_before_last_batch = target + demands.get(step.item, 0) - (produced - produced // batches)
+    if stock.get(step.item, 0) + 1e-9 >= units_before_last_batch:
+        return False
+    return (isinstance(start, dict)
+            and any(stock.get(item, 0) < amount for item, amount in demands.items())
+            and shared.get('basis') == 'current_catalog_shared_material_bill_and_native_recipe'
+            and shared.get('forecast_is_not_paid_stock_or_completed_output') is True
+            and shared.get('background_overlap_requires_native_admission') is True
+            and _same(shared.get('observed_tick'), snapshot.tick)
+            and shared.get('local_target_item') == local['item']
+            and shared.get('craft_item') == step.item
+            and _same(shared.get('bounded_bill_inventory_target'), target)
+            and _same(shared.get('inventory_now'), carried)
+            and _same(shared.get('unfilled_bill_units'), target - carried)
+            and _same(shared.get('expected_products_after_native_verification'), produced)
+            and _same(start.get('observed_tick'), snapshot.tick)
+            and start.get('native_recipe') == parameters.get('recipe')
+            and all(start.get(key) is True for key in (
+                'input_costs_match_native_recipe', 'inputs_in_inventory_now',
+                'recipe_unlocked_and_handcraftable', 'player_connected_and_bound',
+                'crafting_queue_empty', 'craft_job_protocol_ready',
+                'native_receipt_required_for_completion'))
+            and _same(start.get('expected_products_after_native_verification'), {step.item: produced}))
+
+
+def _independent_research_gather(record, selected, snapshot, base_id):
+    """BackgroundWorkLoop can replace a research wait even with no craft job."""
+    research = snapshot.factory.get('research')
+    if (record.get('background_work') is not True or selected.goal != 'rocket_launch'
+            or not research or research in (snapshot.researched or [])
+            or not snapshot.factory.get('entities', {}).get('utility:lab')):
+        return False
+    diagnostics = record['planning_diagnostics']
+    if 'independent_research_gather_ids' in diagnostics:
+        ids = diagnostics['independent_research_gather_ids']
+        return isinstance(ids, list) and base_id in ids
+
+    # Older captures lack per-plan origin. Campaign runs record independent
+    # eligibility, and a selected prefetch carries its own bound local demand.
+    evidence = record.get('background_eligibility') or {}
+    if evidence.get('job_active') is False and evidence.get('reason') == 'eligible_work':
+        return True
+    materials = selected.materials or {}
+    local = materials.get('local_objective') or {}
+    item, amount = local.get('item'), local.get('inventory_target')
+    return (local.get('ultimate_goal') == selected.goal and item and type(amount) is int and amount > 0
+            and _same(materials.get('work_intent', {}).get('observed_tick'), snapshot.tick)
+            and selected.description.startswith(f'Prefetch research supply: {amount} {item}. '))
+
+
+def _capital_gather_bound(snapshot, plan_id, marker, investment):
+    from .planning import capital
+
+    if not isinstance(marker, dict) or set(marker) != {'spec', 'stage', 'observed_tick'}:
+        return False
+    spec, stage = marker['spec'], marker['stage']
+    try:
+        capital.validate_spec(spec)
+        if investment is not None:
+            capital.validate_state(investment, snapshot.tick)
+            if (not _same(spec, investment['spec']) or snapshot.tick >= investment['deadline_tick']):
+                return False
+    except (ValueError, TypeError, KeyError):
+        return False
+    entity = snapshot.factory.get('entities', {}).get(spec['role'])
+    if investment is None or investment['unit_number'] is None:
+        if entity is not None or stage != 'kit':
+            return False
+    elif (not isinstance(entity, dict) or entity.get('name') != spec['machine']
+          or not _same(entity.get('unit_number'), investment['unit_number']) or stage != 'supply'):
+        return False
+    return (plan_id.startswith(f"{spec['key']}:{stage}:factory:factory_gather:")
+            and _tick(marker['observed_tick']) and marker['observed_tick'] <= snapshot.tick)
+
+
+def _gather_identity_matches(record, plan_id, selected, history, session_id, *,
+                             deferred=False, legacy_background=False, late_capital=False,
+                             recompiled_capital=False):
+    """Recover the base gather before accepting its failure-budget identity."""
+    from .planning.decision_support import _position
+    from .planning.factory import FactoryPlanner
+    from .planning.gather_remainder import gather_remainder_plan
+    from .skills import Plan
+    from .factory_contract import canonical_resource_site
+
+    snapshot = GameSnapshot(**record['state'])
+    prefix, marker, tail = plan_id.rpartition('factory:factory_gather:')
+    match = re.match(r'(wood|coal|iron-ore|copper-ore|stone):target:([1-9][0-9]*):site:', tail)
+    if not marker or not match or (deferred and prefix):
+        return False
+    resource, target_text = match.groups()
+    target = int(target_text)
+    carried = snapshot.inventory.get(resource, 0)
+    if (type(carried) is not int or carried < 0
+            or not 0 < target - carried <= (1 if resource == 'wood' else 50)):
+        return False
+    planner = FactoryPlanner.__new__(FactoryPlanner)
+    planner.factory = snapshot.factory
+    identity = planner._fair_resource_identity(resource, target)
+    if identity is None:
+        return False
+    site = snapshot.factory['fair_resource_targets'][resource]
+    parameters = {'resource': resource, 'quantity': target - carried}
+    if resource == 'wood':
+        parameters['site'] = canonical_resource_site(site, resource)
+        if parameters['site'] is None:
+            return False
+    step = Step('factory_gather', 'inventory', resource, target, parameters=parameters)
+    if deferred:
+        if (not selected.steps or resource == selected.steps[0].item
+                or not step.allowed(snapshot) or step.satisfied(snapshot)
+                or _position(snapshot.player_position) is None or _position(site['position']) is None):
+            return False
+    base_id = prefix + marker + identity
+    gather = Plan(base_id, selected.goal, 'Gather', (step,))
+    if plan_id == selected.id:
+        if (len(selected.steps) != 1 or selected.steps[0].action != step.action
+                or selected.steps[0].item != resource or selected.steps[0].effect != step.effect
+                or not _same(selected.steps[0].threshold, target)
+                or not _same(selected.steps[0].parameters, step.parameters)):
+            return False
+        gather = replace(selected, id=base_id)
+    if late_capital or recompiled_capital:
+        return ((not deferred or recompiled_capital) and plan_id == base_id and resource in snapshot.nearby_resources
+                and step.allowed(snapshot) and not step.satisfied(snapshot)
+                and (plan_id != selected.id or not selected.steps[0].costs))
+    # Old background controllers bypassed remainder compilation.
+    if record['planning_diagnostics']['schema'] == 1 and (
+            legacy_background or _independent_research_gather(record, selected, snapshot, base_id)):
+        return plan_id == base_id
+    return gather_remainder_plan(gather, snapshot, history, session_id).id == plan_id
+
+
+def _partial_gather_reconciled(receipt, record, fresh, plan, index, pending, attempt):
+    """Only a pending gather reconciliation can create a new partial receipt."""
+    try:
+        from .skills import Plan
+        snapshot = GameSnapshot(**record['state'])
+        owned = Plan.from_dict(plan)
+        step = owned.steps[index]
+        quantity = (step.parameters or {}).get('quantity')
+        observed = snapshot.inventory.get(step.item, 0)
+        # Poll reconciliation records one observation and does not dispatch.
+        return (record.get('action') == 'reconcile'
+                and _same(record['state'], record.get('after_state'))
+                and not any(e.get('kind') == 'plan_committed' for e in fresh)
+                and sum(e.get('kind') == 'gather_partial_progress' for e in fresh) == 1
+                and isinstance(pending, dict) and isinstance(attempt, dict)
+                and pending.get('action') == attempt.get('action') == 'factory_gather'
+                and attempt.get('plan_id') == owned.id
+                and _same(attempt.get('step_index'), index)
+                and attempt.get('step_sha256') == fingerprint(asdict(step))
+                and _same(attempt.get('started_tick'), pending.get('started_tick'))
+                and _tick(pending.get('started_tick')) and pending['started_tick'] <= snapshot.tick
+                and pending.get('dispatch') in {'prepared', 'ambiguous'}
+                and type(pending.get('polls')) is int and pending['polls'] > 0
+                and step.action == 'factory_gather' and step.effect == 'inventory'
+                and (step.parameters or {}).get('resource') == step.item
+                and type(quantity) is int and quantity > 0
+                and type(observed) in {int, float} and math.isfinite(observed)
+                and 0 <= step.threshold - quantity < observed < step.threshold
+                and _same(receipt.get('plan'), plan) and _same(receipt.get('step_index'), index)
+                and receipt.get('session_id') == snapshot.session_id
+                and _same(receipt.get('tick'), snapshot.tick)
+                and _same(receipt.get('started_tick'), pending.get('started_tick'))
+                and receipt.get('attempt_id') == attempt.get('id')
+                and isinstance(attempt.get('id'), str) and bool(attempt['id'])
+                and _same(receipt.get('observed_inventory'), observed)
+                and any(e.get('kind') == 'plan_failed' and e.get('plan') == owned.id
+                        and e.get('tick') == snapshot.tick
+                        for e in fresh[fresh.index(receipt) + 1:]))
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError):
+        return False
+
+
+def _ordinary_frontier_matches(record: dict, definition: dict, budgets: dict,
+                               initial_attribution: dict, final_attribution: dict,
+                               funding, *, committed=False, selection_memory=None,
+                               capital_at_selection=None) -> bool:
+    from .planning import connection_identity, fuel_failure_budget
+    from .skills import Plan
     diagnostics = record.get('planning_diagnostics')
-    if (not isinstance(diagnostics, dict) or diagnostics.get('schema') != 1
+    if (not isinstance(diagnostics, dict) or diagnostics.get('schema') not in (1, 2)
             or type(diagnostics.get('schema')) is not int
             or diagnostics.get('boundary') != 'post_capability_frontier'
             or not _same(diagnostics.get('observed_tick'), record['state']['tick'])):
         return False
     key = definition.get('id')
-    for field in ('generated_plan_ids', 'eligible_plan_ids'):
-        if not isinstance(diagnostics.get(field), list) or key not in diagnostics[field]:
+    fields = ('generated_plan_ids', 'eligible_plan_ids', 'duplicate_plan_ids',
+              'deferred_plan_ids', 'ranked_plan_ids')
+    for field in fields:
+        values = diagnostics.get(field)
+        if (not isinstance(values, list)
+                or any(not isinstance(value, str) or not value for value in values)):
             return False
+    generated, eligible, duplicates, deferred, ranked = (diagnostics[field] for field in fields)
+
+    research_ids = diagnostics.get('independent_research_gather_ids', [])
+    if (not isinstance(research_ids, list) or len(research_ids) > 8
+            or any(value not in generated or ':remainder-quantity:' in value
+                   or 'factory:factory_gather:' not in value or _budget(budgets, value) not in (0, 1)
+                   for value in research_ids)
+            or len(set(research_ids)) != len(research_ids)):
+        return False
+    if research_ids and (diagnostics['schema'] != 1 or set(research_ids) != {
+            value for value in generated if 'factory:factory_gather:' in value}):
+        return False
+
+    # A changed receipt has no recorded effective tick. Every connection
+    # under that prefix must still agree on whether the floor applied.
+    floor_states = {}
+
+    selected = Plan.from_dict(definition)
+    recompiled = diagnostics.get('capital_recompiled_gather_ids', [])
+    if (not isinstance(recompiled, list)
+            or any(not isinstance(value, str) or value not in generated
+                   or ':remainder-quantity:' in value or not value.startswith('factory:factory_gather:')
+                   for value in recompiled)
+            or len(set(recompiled)) != len(recompiled)
+            or recompiled and (selected.goal != 'rocket_launch'
+                               or record.get('factory_scheduling') != 'ready-work')):
+        return False
+    capital_gather_id = None
+    selected_marker = (selected.materials or {}).get('capital_investment')
+    origin = diagnostics.get('capital_frontier_gather')
+    if origin is None and diagnostics['schema'] == 1 and capital_at_selection is not None and (
+            generated == [selected.id] and selected_marker and ':remainder-quantity:' not in selected.id
+            and selected.steps[0].action == 'factory_gather'):
+        # The old frontier returned a retained gather as its only candidate.
+        origin = {'id': selected.id, 'investment': selected_marker}
+    if origin is not None:
+        snapshot = GameSnapshot(**record['state'])
+        if (selected.goal != 'rocket_launch' or record.get('factory_scheduling') != 'ready-work'
+                or snapshot.factory.get('crafting_queue', 0) or funding is not None
+                or not isinstance(origin, dict) or set(origin) != {'id', 'investment'}
+                or origin['id'] not in generated or origin['id'] in deferred
+                or not _capital_gather_bound(snapshot, origin['id'], origin['investment'], capital_at_selection)
+                or not _same(origin['investment']['observed_tick'], snapshot.tick)
+                or origin['id'] == selected.id and not _same(origin['investment'], selected_marker)
+                or capital_at_selection is not None and generated != [origin['id']]
+                or capital_at_selection is None and _budget(budgets, origin['investment']['spec']['key']) not in (0, 1)
+                or _budget(budgets, origin['id']) not in (0, 1)):
+            return False
+        capital_gather_id = origin['id']
+    if selection_memory is None:
+        history = record.get('history', [])
+        # Standalone frontier checks only have the captured record suffix.
+        for index in range(len(history) - 1, -1, -1):
+            event = history[index]
+            if event.get('kind') == 'plan_committed' and event.get('plan') == selected.id:
+                history = history[:index]
+                break
+        session_id = record['state'].get('session_id', '')
+    else:
+        history = selection_memory.history
+        session_id = selection_memory.session_id
+
+    background_active = getattr(selection_memory, 'background_job', None) is not None
+    partial_ids = {entry['plan']['id'] for entry in history
+                   if entry.get('kind') == 'gather_partial_progress'
+                   and isinstance(entry.get('plan'), dict) and isinstance(entry['plan'].get('id'), str)}
+    partial_bases = {fuel_failure_budget.REMAINDER.sub('', value) for value in partial_ids}
+
+    def budget_matches(plan_id, rejected=None):
+        late_capital = plan_id == capital_gather_id
+        recompiled_capital = (plan_id in recompiled or diagnostics['schema'] == 1
+                              and selected.goal == 'rocket_launch'
+                              and record.get('factory_scheduling') == 'ready-work'
+                              and not (record.get('background_work') is True
+                                       and (record['state']['factory'].get('research')
+                                            or diagnostics.get('independent_research_gather_ids')))
+                              and plan_id.startswith('factory:factory_gather:')
+                              and ':remainder-quantity:' not in plan_id)
+        if ((late_capital or recompiled_capital or ':remainder-quantity:' in plan_id
+             or plan_id in partial_bases or plan_id in deferred)
+                and not _gather_identity_matches(record, plan_id, selected, history, session_id,
+                                                 deferred=plan_id in deferred,
+                                                 legacy_background=background_active,
+                                                 late_capital=late_capital,
+                                                 recompiled_capital=recompiled_capital)):
+            return False
+        direct = _budget(budgets, plan_id)
+        if direct is None:
+            return False
+        if plan_id.startswith('solid-project:') and plan_id.endswith(':kit'):
+            direct = _project_failure_floor(plan_id.removesuffix(':kit'), budgets)
+            if direct is None:
+                return False
+        if rejected is None and plan_id.startswith('coal-kit:'):
+            from . import coal_supply
+            snapshot = GameSnapshot(**record['state'])
+            try:
+                rows = coal_supply.sources(snapshot)
+                targets = snapshot.factory['coal_supply']['targets']
+                if (not rows or plan_id != coal_funding.project_key(targets)
+                        or coal_funding.build_budget_exhausted(rows, budgets)):
+                    return False
+            except (ValueError, KeyError, TypeError, AttributeError):
+                return False
+        prefix, separator, suffix = plan_id.rpartition(connection_identity.PREFIX)
+        legacy = prefix + separator if separator and suffix else None
+        counts = {False: direct}
+        if legacy is not None:
+            floor = _budget(budgets, legacy)
+            if floor is None:
+                return False
+            if _same(initial_attribution.get(legacy), final_attribution.get(legacy)):
+                # Validate only this prefix against the intermediate budgets.
+                stable = {legacy: initial_attribution[legacy]} if legacy in initial_attribution else {}
+                counts = {not stable: connection_identity.connection_failures(plan_id, budgets, stable)}
+            else:
+                counts = {True: max(direct, floor)}
+                for attribution in (initial_attribution, final_attribution):
+                    if legacy not in attribution:
+                        continue
+                    try:
+                        connection_identity.validate_attribution({legacy: attribution[legacy]}, budgets)
+                    except ValueError:
+                        continue
+                    counts[False] = direct
+                    break
+
+        # An uncaptured alternative could be a site-aggregated service gather.
+        coal = direct
+        if rejected is not None and fuel_failure_budget._site(plan_id) is not None:
+            plan = SimpleNamespace(id=plan_id, materials={'fuel_service': True},
+                                   steps=[SimpleNamespace(action='factory_gather', parameters={'resource': 'coal'})])
+            coal = fuel_failure_budget.acquisition_failures(plan, budgets)
+        possible = {state for state, count in counts.items()
+                    if (count < 2 if rejected is None else rejected in (count, max(count, coal)))}
+        if legacy is not None:
+            possible &= floor_states.get(legacy, possible)
+            floor_states[legacy] = possible
+        return bool(possible)
+
+    if not all(budget_matches(value) for value in eligible):
+        return False
+    rejections = diagnostics.get('failure_budget_rejections')
+    if not isinstance(rejections, list):
+        return False
+    rejected_counts = {}
+    for row in rejections:
+        if (not isinstance(row, dict) or set(row) != {'plan_id', 'reason', 'failures'}
+                or not isinstance(row['plan_id'], str) or not row['plan_id']
+                or row['reason'] != 'plan_failure_budget'
+                or not _tick(row['failures']) or row['failures'] < 2):
+            return False
+        if row['plan_id'] in rejected_counts and rejected_counts[row['plan_id']] != row['failures']:
+            return False
+        plan_id = row['plan_id']
+        if not budget_matches(plan_id, row['failures']):
+            return False
+        rejected_counts[row['plan_id']] = row['failures']
+    # Budget counts are keyed by ID before filtering; every occurrence of a
+    # rejected ID must be rejected, in generated order.
+    if ([value for value in generated if value not in rejected_counts] != eligible
+            or [value for value in generated if value in rejected_counts]
+            != [row['plan_id'] for row in rejections]):
+        return False
+    # The first candidate cannot duplicate an earlier signature. All other
+    # discarded occurrences must form an ordered subsequence of the input.
+    # Match from the right so the last selected ID is marked discarded
+    # whenever any ordered assignment of duplicate occurrences permits it.
+    if key not in eligible:
+        return False
+    last = len(eligible) - 1 - eligible[::-1].index(key)
+    positions = iter(range(len(eligible) - 1, 0, -1))
+    discarded = set()
+    for value in reversed(duplicates):
+        index = next((i for i in positions if eligible[i] == value), None)
+        if index is None:
+            return False
+        discarded.add(index)
+    # Budgeting and ranking both keep the last definition for each ID,
+    # unless duplicate removal between those stages discarded it.
+    if last not in discarded:
+        if fuel_failure_budget.acquisition_failures(selected, budgets) >= 2:
+            return False
+    if (coal_funding.MARKER in (selected.materials or {}) and len(selected.steps) == 1
+            and coal_funding.failure_count(selected, budgets) >= 2):
+        return False
+    remaining = Counter(value for i, value in enumerate(eligible) if i not in discarded)
+    if 'defer_reason' not in diagnostics:
+        return False
+    reason = diagnostics['defer_reason']
+    if deferred:
+        if (record.get('policy') != 'jev' or funding is not None
+                or selection_memory is not None and selection_memory.status != 'running'
+                or reason != 'complete_current_bill_craft_before_independent_raw_gather'
+                or sum(remaining.values()) != 2 or len(deferred) != 1
+                or deferred[0] == key or len(selected.steps) != 1
+                or selected.steps[0].action != 'factory_craft_job'
+                or committed or not _bill_deferral_matches(record, selected)):
+            return False
+    elif reason is not None:
+        return False
+    for value in deferred:
+        if remaining[value] <= 0:
+            return False
+        remaining[value] -= 1
+    if any(value in deferred or remaining[value] <= 0 for value in ranked):
+        return False
     frontier = diagnostics.get('candidate_frontier')
     if not isinstance(frontier, list) or not frontier:
         return False
@@ -703,7 +1217,12 @@ def _dispatch_admitted(step: Step, record: dict, owner: str, reservations: dict,
         if not successors.investment_step_allowed(projects, plan, step, snapshot):
             return False
     job = CraftJob.from_dict(job_data) if job_data is not None else None
-    if (job is not None and not job.permits(step) or not step.allowed(snapshot) or record.get('capital_investment') is not None
+    investment = record.get('capital_investment')
+    if investment is not None and (plan is None or step.action != 'factory_gather' or step.costs
+            or not _capital_gather_bound(snapshot, plan.id, (plan.materials or {}).get('capital_investment'), investment)
+            or not _gather_identity_matches(record, plan.id, plan, [], snapshot.session_id, late_capital=True)):
+        return False
+    if (job is not None and not job.permits(step) or not step.allowed(snapshot)
             or step.action == 'factory_place' and
                str((step.parameters or {}).get('role', '')).startswith('capacity:')):
         return False
@@ -850,6 +1369,262 @@ def _goal_clears(target, previous, active, record, fresh, pending):
     return goals, current, clear_before, clear_after
 
 
+def _coal_bill_release(state, snapshot, budgets, reserved, job, inputs):
+    from .planning.catalog import Catalog
+
+    data = inputs['catalog']
+    if (not isinstance(data, dict) or set(data) != {'recipes', 'technologies', 'version', 'hand_categories'}
+            or not isinstance(data['version'], str) or not data['version'].startswith('2.0.')
+            or not isinstance(data['hand_categories'], dict)
+            or not isinstance(data['recipes'], dict) or len(data['recipes']) > coal_funding.MAX_BILL_RECIPES
+            or not isinstance(data['technologies'], dict) or len(data['technologies']) > 10000
+            or any(not isinstance(name, str) or _budget(budgets, name) is None for name in budgets)):
+        raise ValueError('Invalid coal bill inputs')
+    # Replay even a failed expansion (e.g. a cycle). A missing proof or a
+    # decoding error is never itself evidence that the catalog was unavailable.
+    catalog = Catalog(**data, machines={})
+    if not _same(coal_funding.bill_catalog_inputs(state['kit'], catalog, snapshot.researched or []), data):
+        raise ValueError('Unrelated coal catalog entries')
+    reason = coal_funding.bill_release_reason(state, snapshot, catalog, reserved=reserved,
+                                             job=job, failures=budgets)
+    if reason is None:
+        raise ValueError('No coal bill release at this observation')
+    return dict(kind='coal_kit_abandoned', key=state['key'], reason=reason, tick=snapshot.tick,
+                inputs_sha256=solid_funding.digest(inputs))
+
+
+def _coal_observation(state, observation, budgets, active_id, pending, reservations, job, inputs=None):
+    """Return the release proved by a native observation, before any plan failure."""
+    from . import coal_supply
+    from .craft_jobs import CraftJob
+
+    snapshot = GameSnapshot(**observation)
+    rows = coal_supply.sources(snapshot)
+    supply = snapshot.factory['coal_supply']
+    coal_funding.validate_state(state, snapshot.tick, supply['targets'])
+    if any(not coal_supply.current(row, snapshot) for row in rows.values()):
+        raise ValueError('Coal ownership is not current')
+    key = state['key']
+    if supply['committed']:
+        if (pending != coal_supply.COMMAND
+                or not all(coal_supply.reconciles(saved, rows[target]) for target, saved in state['bundle'].items())):
+            raise ValueError('Coal handoff changed bundle')
+        return dict(kind='coal_kit_paid_handoff', key=key, tick=snapshot.tick)
+
+    # Only carried stock contributes to holds. The replayed reservations
+    # already exclude the unpaid kit's own holds.
+    reserved = _observed_reservations(snapshot, reservations, exclude=active_id if pending else None)
+    job = CraftJob.from_dict(job) if job else None
+    held = coal_funding.held_stock(snapshot, SimpleNamespace(recipes={}), state['kit'], reserved, job)
+    if any(held.get(item, 0) < count for item, count in state['held'].items()):
+        raise ValueError('Coal kit lost held stock')
+    state['held'] = held
+    if pending:
+        return None
+    if not coal_funding.bound(state, rows):
+        reason = 'kit_bundle_changed'
+    elif snapshot.tick >= state['deadline_tick']:
+        reason = 'kit_deadline'
+    elif budgets.get(key, 0) >= 2:
+        reason = 'kit_failure_budget'
+    elif coal_funding.build_budget_exhausted(rows, budgets):
+        reason = 'kit_build_failure_budget'
+    elif state['actions'] >= coal_funding.MAX_ACTIONS and active_id is None and held != state['kit']:
+        reason = 'kit_action_budget'
+    elif inputs is not None:
+        return _coal_bill_release(state, snapshot, budgets, reserved, job, inputs)
+    else:
+        return None
+    return dict(kind='coal_kit_abandoned', key=key, reason=reason, tick=snapshot.tick)
+
+
+def _coal_transitions(state, record, fresh, budgets, active_id, pending, reservations, job, seen):
+    """Replay coal events in controller order, freezing the lock and counts at compilation."""
+    from .skills import Plan
+
+    commits = [event for event in fresh if event.get('kind') == 'plan_committed']
+    commit = commits[0] if commits else None
+    definition = (commit or {}).get('definition') or {}
+    acquiring = (coal_funding.MARKER in (definition.get('materials') or {})
+                 or definition.get('id', '').startswith('coal-kit:'))
+    events = [event for event in fresh if isinstance(event.get('kind'), str)
+              and event['kind'].startswith('coal_kit_')]
+    inputs = record.get('coal_kit_evidence', {}).get('release_inputs')
+    if inputs is not None:
+        if (not isinstance(inputs, dict) or inputs.get('stage') not in {'observe', 'pre_dispatch_observe'}
+                or set(inputs) != ({'stage', 'catalog'} if inputs['stage'] == 'observe'
+                                   else {'stage', 'catalog', 'observation'})
+                or pending is not None or not any(e.get('kind') == 'coal_kit_abandoned' for e in events)):
+            raise ValueError('Unexpected coal release evidence')
+    if state is None and not events and not acquiring:
+        return None, False, budgets, None
+    if record.get('coal_supply_fault') or record.get('solid_route_fault'):
+        if events or commits:
+            raise ValueError('Cannot establish coal release across an ownership fault')
+        return state, state is not None, budgets, None
+
+    key = state['key'] if state is not None else definition.get('id')
+    count = _budget(budgets, key)
+    if count is None:
+        raise ValueError('Missing coal failure budget')
+    state = deepcopy(state)
+    expected = []
+    first = None
+    selection_budgets = budgets
+    predispatch = inputs is not None and inputs['stage'] == 'pre_dispatch_observe'
+    if state is not None:
+        first = _coal_observation(state, record['state'], budgets, active_id,
+                                  (pending or {}).get('action'), reservations, job,
+                                  None if predispatch else inputs)
+        if first is not None:
+            if first['kind'] == 'coal_kit_paid_handoff':
+                state = None
+            else:
+                if count >= 2:
+                    first = None  # Already exhausted projects release silently.
+                count = max(2, count)
+                selection_budgets = {**budgets, key: count}
+                if active_id != key:
+                    state = None
+            if first is not None:
+                expected.append(first)
+
+    locked = state is not None
+    if acquiring:
+        plan = Plan.from_dict(definition)
+        snapshot = GameSnapshot(**record['state'])
+        if (record.get('coal_kit_policy') is not True or job is not None or pending is not None
+                or plan.id != key or count >= 2):
+            raise ValueError('Coal acquisition is locked')
+        if state is None:
+            expected.append(dict(kind='coal_kit_committed', key=key, tick=snapshot.tick))
+            state = coal_funding.start(plan, snapshot, SimpleNamespace(recipes={}),
+                                       _observed_reservations(snapshot, reservations))
+        else:
+            state['actions'] += 1
+        coal_funding.validate_state(state, snapshot.tick, snapshot.factory['coal_supply']['targets'])
+        coal_funding.validate_active(state, plan, snapshot.tick, plan.goal)
+        if not _same(plan.materials[coal_funding.MARKER]['observed_tick'], snapshot.tick):
+            raise ValueError('Stale coal acquisition')
+
+    if commit:
+        expected.append(commit)
+        active_id = commit['plan']
+    if state is not None:
+        # A post-dispatch observation can hand off the bundle while the build
+        # is pending. Abandonment must precede dispatch or await reconciliation.
+        action = (pending or {}).get('action') or record.get('action')
+        now = record['after_state']['tick']
+        attempts = (_current_dispatch_attempts(record, record['state']['tick'], now, seen)
+                    if pending is None and (predispatch or now >= state['deadline_tick']) else [])
+        if predispatch:
+            observation = inputs['observation']
+            supply = observation['factory']['coal_supply']
+            before = record['state']
+            if (active_id is None or observation['session_id'] != before['session_id']
+                    or any(not _same(supply[k], before['factory']['coal_supply'][k])
+                           for k in ('actor_index', 'surface_index', 'force_index', 'targets'))
+                    or not _tick(observation['tick']) or not before['tick'] <= observation['tick'] <= now):
+                raise ValueError('Coal pre-dispatch observation changed ownership')
+            if attempts:
+                if (attempts[0]['plan_id'] != active_id or attempts[0]['started_tick'] != observation['tick']
+                        or active_id == key):
+                    raise ValueError('Coal release does not match dispatch')
+            elif (action not in {'observe', 'verify'} or not _same(
+                    observation, coal_funding.bill_observation(GameSnapshot(**record['after_state'])))):
+                raise ValueError('Missing coal pre-dispatch observation')
+            later = _coal_observation(state, observation, selection_budgets, active_id,
+                                      None, reservations, job, inputs)
+        elif (attempts and attempts[0]['plan_id'] == active_id
+                and attempts[0]['started_tick'] >= state['deadline_tick']):
+            # The attempt anchors the pre-dispatch observation even when the
+            # post-action record has advanced beyond the deadline.
+            later = dict(kind='coal_kit_abandoned', key=key, reason='kit_deadline',
+                         tick=attempts[0]['started_tick'])
+        else:
+            later = _coal_observation(state, record['after_state'], selection_budgets, active_id,
+                                      None if action in {'observe', 'verify'} else action, reservations, job)
+        if later is not None and (later['kind'] == 'coal_kit_paid_handoff' or count < 2):
+            expected.append(later)
+            if later['kind'] == 'coal_kit_paid_handoff':
+                state = None
+            else:
+                count = 2
+                if active_id != key:
+                    state = None
+
+    # An active acquisition stays owned until _clear_plan. Its precondition
+    # failure charges a separate attempt after the observer sets the floor.
+    failures = [e for e in fresh if e.get('kind') == 'plan_failed' and e.get('plan') == key]
+    if failures and (active_id != key or len(failures) != 1):
+        raise ValueError('Unowned coal failure')
+    expected.extend(failures)
+    observed = [e for e in fresh if e in events or e in commits or e in failures]
+    if inputs is not None and not any('inputs_sha256' in event for event in expected):
+        raise ValueError('Unused coal release inputs')
+    if not _same(observed, expected) or _budget(record['failure_budgets'], key) != count + len(failures):
+        raise ValueError('Coal events or failure budget disagree with observations')
+    return state, locked, selection_budgets, first
+
+
+def _capital_transition(investment, state):
+    """Match the first observation. Production completes before the deadline check."""
+    from .planning import capital
+
+    if investment is None:
+        return None
+    tick = state['tick']
+    capital.validate_state(investment, tick)
+    spec = investment['spec']
+    unit = investment['unit_number']
+    baseline = investment['products_baseline']
+    entity = state['factory'].get('entities', {}).get(spec['role'])
+    expiry = None
+    if _tick(tick) and tick >= investment['deadline_tick']:
+        expiry = dict(kind='capital_abandoned', key=spec['key'], reason='bounded_investment_deadline',
+                      unit_number=unit, tick=tick)
+    # At ordinary selection there is no pending placement to bind a new unit.
+    if unit is None:
+        return expiry if entity is None else None
+    if (not isinstance(entity, dict) or entity.get('name') != spec['machine']
+            or not _same(entity.get('unit_number'), unit)):
+        return None
+    if entity.get('recipe') != spec['recipe']:
+        return expiry if baseline is None else None
+    finished = entity.get('products_finished')
+    if finished is None:
+        return expiry  # Missing telemetry leaves the bounded wait in force.
+    if type(finished) is not int or finished < (baseline or 0):
+        return None
+    if baseline is None:
+        return expiry
+    output = entity.get('output', {}).get(spec['item'], 0)
+    if type(output) not in (int, float) or not math.isfinite(output) or output < 0:
+        return None
+    if finished == baseline or output == 0:
+        return expiry
+    return dict(kind='capital_completed', key=spec['key'], unit_number=unit,
+                recipe=spec['recipe'], products_finished=finished, output=output, tick=tick)
+
+
+def _capital_deadline_matches(expected, events, record, memory):
+    """Only the idle capital frontier can abandon an investment before selection."""
+    from .capital_controller import _unresolved_work
+
+    if expected is None or not _same(events, [expected]):
+        return False
+    snapshot = GameSnapshot(**record['state'])
+    key = expected['key']
+    retained = record.get('capital_investment')
+    return (memory.target == memory.active_goal == 'rocket_launch'
+            and record.get('factory_scheduling', 'ready-work') == 'ready-work'
+            and _same(snapshot.factory.get('crafting_queue'), 0)
+            and not _unresolved_work(memory, snapshot)
+            and _budget(memory.failures, key) in (0, 1)
+            and _budget(record.get('failure_budgets'), key) == 2
+            and (retained is None or retained['spec']['key'] != key))
+
+
 def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list[str]:
     """Check retained kit ownership and every observed transition, without I/O.
 
@@ -921,8 +1696,22 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
         active_goal = initial.get('active_goal')
         background_job = deepcopy(initial.get('background_job'))
         background_attempt = deepcopy(initial.get('background_attempt'))
+        background_step = initial.get('background_step')
         previous_routes = initial.get('solid_commitments', {})
+        from .memory import CampaignMemory, ordinary_history
         previous_history = initial.get('history', [])
+        previous_status = initial.get('status')
+        previous_capital = initial.get('capital_investment')
+        coal_state = deepcopy(initial.get('coal_funding')) if policy else None
+        coal_policy = policy and initial.get('coal_kit_policy') is True
+        if coal_policy and any('coal_funding' not in checkpoint for checkpoint in (initial, final)):
+            issues.add('solid_funding_checkpoint_field_missing')
+        if coal_state is not None:
+            coal_funding.validate_state(coal_state, previous_tick, initial['coal_targets'])
+        # Records expose only the last eight events. Replay the checkpoint's
+        # ordinary ring so receipts survive until the controller evicts them.
+        replay_memory = CampaignMemory(initial.get('session_id'), initial.get('target'),
+                                       history=ordinary_history(previous_history))
         reservations = deepcopy(initial.get('reservations', {}))
         outcomes = deepcopy(initial.get('attempt_outcomes', []))
         ordinary_plan = deepcopy(initial.get('active_plan')) if policy else None
@@ -976,13 +1765,31 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
             fresh = _new_history(previous_history, history)
             dispatch_job, background_completed = _background_observed(
                 background_job, background_attempt, record, fresh) if policy else (None, [])
-            for value in background_completed:
-                if value['finished_tick'] == before_tick:
-                    outcomes.append(deepcopy(value))
-                    outcomes = outcomes[-64:]
+            # dispatch_job is still set if the job finished only on the
+            # later observation, even when both observations share a tick.
+            completed_before_selection = bool(background_completed) and dispatch_job is None
+            if completed_before_selection:
+                outcomes = (outcomes + deepcopy(background_completed))[-64:]
             completed_goals, active_goal, goal_clear_before, goal_clear_after = _goal_clears(
                 initial.get('target'), completed_goals, active_goal, record, fresh, previous_pending) if policy else (
                 completed_goals, active_goal, False, False)
+            coal_locked = coal_state is not None
+            coal_release = None
+            selection_budgets = previous_budgets
+            if policy:
+                try:
+                    if coal_policy and not (record.get('coal_supply_fault') or record.get('solid_route_fault')):
+                        for observation in (record['state'], record['after_state']):
+                            supply = observation['factory']['coal_supply']
+                            epoch = {k: supply[k] for k in ('actor_index', 'surface_index', 'force_index')}
+                            if (not _same(epoch, initial.get('coal_epoch'))
+                                    or not _same(supply['targets'], initial['coal_targets'])):
+                                raise ValueError('Coal observer changed ownership')
+                    coal_state, coal_locked, selection_budgets, coal_release = _coal_transitions(
+                        coal_state, record, fresh, previous_budgets, (ordinary_plan or {}).get('id'),
+                        previous_pending, reservations, dispatch_job, seen_attempts)
+                except (KeyError, TypeError, ValueError, AttributeError, IndexError):
+                    issues.add('solid_funding_coal_transition_unproven')
             if goal_clear_before:
                 if ordinary_plan is not None:
                     reservations.pop(ordinary_plan.get('id'), None)
@@ -999,25 +1806,74 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
             selected_kits = {value.get('key') for value in fresh if value.get('kind') == 'solid_kit_committed'}
             ordinary_commits = [value for value in fresh if value.get('kind') == 'plan_committed'
                                 and policy and value.get('plan') not in selected_kits]
+            selection_memory = None
+            partial_gather = False
+            # Only fresh recovery-specific events override the preceding status.
+            # Running Jev selections also persist a blocked_recovery_attempt.
+            blocked_selection = any(entry.get('kind') in {
+                'blocked_decision_reevaluation_consumed', 'legacy_capability_block_resumed'}
+                for entry in fresh)
+            # Apply observation and goal events before freezing the ring.
+            # The plan commit itself can evict an already used receipt.
+            precompile = {'goal_completed', 'goal_activated'}
+            before_selection = fresh[:fresh.index(ordinary_commits[0])] if ordinary_commits else []
+            capital_at_selection = previous_capital
+            if coal_release is not None:
+                precompile.add(coal_release['kind'])
             if ordinary_commits:
-                if ordinary_plan is not None or active_kit or previous_pending is not None or len(ordinary_commits) != 1:
-                    issues.add('solid_funding_ordinary_plan_replaced')
-                event = ordinary_commits[0]
-                count = _budget(previous_budgets, event.get('plan'))
-                if count is None or count >= 2:
-                    issues.add('solid_funding_ordinary_budget_exhausted')
-                if (set(event) != {'kind', 'plan', 'source', 'tick', 'definition'}
-                        or not isinstance(event.get('source'), str)
-                        or not _tick(event.get('tick')) or event['tick'] != before_tick
-                        or not _selection_matches(record, event.get('plan'), event.get('source'))):
-                    issues.add('solid_funding_ordinary_selection_unproven')
-                if not isinstance(event.get('definition'), dict) or not _ordinary_frontier_matches(record, event['definition']):
-                    issues.add('solid_funding_ordinary_frontier_unproven')
-                ordinary_plan = deepcopy(event.get('definition'))
-                ordinary_index = 0
-                if not isinstance(ordinary_plan, dict) or ordinary_plan.get('id') != event.get('plan'):
-                    issues.add('solid_funding_ordinary_plan_definition_missing')
-                    ordinary_plan = {'id': event.get('plan')}
+                transition = _capital_transition(previous_capital, record['state'])
+                capital_completed = transition is not None and transition['kind'] == 'capital_completed'
+                early = [event for event in before_selection if event.get('kind') == 'capital_completed']
+                if capital_completed and _same(early, [transition]):
+                    precompile.add('capital_completed')
+                elif early or capital_completed:
+                    issues.add('solid_funding_capital_completion_unproven')
+            if completed_before_selection:
+                precompile.add('background_job_completed')
+            if working is not None:
+                precompile.update({'solid_kit_abandoned', 'solid_kit_paid_handoff'})
+            for entry in fresh:
+                kind = entry.get('kind')
+                if (ordinary_commits and selection_memory is None
+                        and (kind not in precompile or entry.get('tick') != before_tick)):
+                    selection_memory = SimpleNamespace(history=replay_memory.history,
+                        session_id=replay_memory.session_id,
+                        status='blocked' if blocked_selection else previous_status,
+                        target=initial.get('target'), active_goal=active_goal, failures=selection_budgets,
+                        pending=previous_pending, attempt=previous_attempt, transfer_recovery=recovery,
+                        background_job=dispatch_job,
+                        background_attempt=None if completed_before_selection else background_attempt,
+                        background_step=None if completed_before_selection else background_step)
+                    # The deadline check follows compilation but precedes scheduling.
+                    # Freeze gather receipts before the abandonment can evict one.
+                    abandoned = [e for e in before_selection if e.get('kind') == 'capital_abandoned']
+                    if abandoned:
+                        if (kind == 'capital_abandoned'
+                                and _capital_deadline_matches(transition, abandoned, record, selection_memory)):
+                            selection_budgets = {**selection_budgets, entry['key']: 2}
+                            capital_at_selection = None
+                        else:
+                            issues.add('solid_funding_capital_abandonment_unproven')
+                if entry == coal_release and selection_memory is not None:
+                    issues.add('solid_funding_coal_transition_unproven')
+                if kind == 'capital_completed' and kind in precompile:
+                    if selection_memory is not None:
+                        issues.add('solid_funding_capital_completion_unproven')
+                        continue
+                    capital_at_selection = None
+                if (policy and kind == 'background_job_completed'
+                        and (not background_completed or completed_before_selection and selection_memory is not None)):
+                    issues.add('solid_funding_background_completion_unproven')
+                    continue
+                if policy and kind == 'gather_partial_progress':
+                    partial_gather = _partial_gather_reconciled(
+                        entry, record, fresh, ordinary_plan, ordinary_index,
+                        previous_pending, previous_attempt)
+                    if not partial_gather:
+                        issues.add('solid_funding_partial_gather_unreconciled')
+                        continue
+                if kind != 'paid_duplicate_selection_reconciled':
+                    replay_memory.event(**entry)
             if any(value.get('kind') == 'plan_committed' and (
                     not _tick(value.get('tick')) or value['tick'] > now) for value in history):
                 issues.add('solid_funding_plan_history_invalid')
@@ -1034,6 +1890,9 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
             handed_off = False
             new_commits = 0
             committed_proof = None
+            # The observer can release funding before an ordinary selection.
+            # Replay only those transitions, leaving later dispatch failures out.
+            funding_at_selection = working
             abandoned_keys: set[str] = set()
             for event in _funding_events(record.get('history', [])):
                 event_digest = hashlib.sha256(_encoded(event)).digest()
@@ -1062,11 +1921,11 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
                             or not starting and (not _same(_identity(working), _identity(proof))
                                                  or proof['actions'] != working['actions'] + 1)
                             or prior_budget is None or prior_budget >= 2
-                            or not _project_budget_open(proof, previous_budgets, event['step'])
+                            or not _project_budget_open(proof['key'], previous_budgets, event['step'])
                             or previous_pending is not None
                             or dispatch_job is not None or record.get('background_job') is not None
                             or active_kit
-                            or ordinary_plan is not None
+                            or ordinary_plan is not None or ordinary_commits
                             or proof['key'] in abandoned_keys
                             or not _tick(before_tick) or event_tick != before_tick
                             or event_tick >= proof['deadline_tick']
@@ -1083,21 +1942,30 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
                     if working is None or not _same(working, proof):
                         issues.add('solid_funding_release_proof_mismatch')
                         continue
+                    released_before_selection = event in before_selection
                     if kind == 'solid_kit_abandoned':
-                        count = _budget(current_budgets, proof['key'] + ':kit')
+                        count = _budget(current_budgets, event['key'])
                         reason = event.get('reason')
                         if (count is None or count < 2 or not isinstance(reason, str)
                                 or not 0 < len(reason) <= 128 or not _tick(before_tick)
-                                or event_tick < before_tick):
+                                or event_tick < before_tick
+                                or released_before_selection and event_tick != before_tick):
                             issues.add('solid_funding_abandonment_not_reconciled')
                             continue
+                        # A release already required by the first observation
+                        # cannot be moved past an ordinary commit at the same tick.
+                        if (ordinary_commits and not released_before_selection
+                                and (prior_unbound or action_budget_due or before_tick >= proof['deadline_tick'])):
+                            issues.add('solid_funding_abandonment_not_reconciled')
                         expected_count = _abandonment_count(proof, event, record,
-                                _budget(previous_budgets, proof['key'] + ':kit'), fresh, active_kit, active_step,
+                                _budget(previous_budgets, event['key']), fresh, active_kit, active_step,
                                 kit_terminal_clear and _same(prior, proof))
                         if expected_count is None:
                             issues.add('solid_funding_abandonment_trigger_unproven')
                         elif count != expected_count:
                             issues.add('solid_funding_abandonment_budget_mismatch')
+                        elif released_before_selection:
+                            selection_budgets = {**selection_budgets, event['key']: expected_count}
                         # Later events cannot reuse the pre-record budget after
                         # this transition established that the project is spent.
                         abandoned_keys.add(proof['key'])
@@ -1111,6 +1979,34 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
                             continue
                         handed_off = True
                     working = None
+                    if released_before_selection:
+                        funding_at_selection = None
+            if ordinary_commits:
+                if ordinary_plan is not None or active_kit or previous_pending is not None or len(ordinary_commits) != 1:
+                    issues.add('solid_funding_ordinary_plan_replaced')
+                event = ordinary_commits[0]
+                count = _budget(selection_budgets, event.get('plan'))
+                if count is None or count >= 2:
+                    issues.add('solid_funding_ordinary_budget_exhausted')
+                if (set(event) != {'kind', 'plan', 'source', 'tick', 'definition'}
+                        or not isinstance(event.get('source'), str)
+                        or not _tick(event.get('tick')) or event['tick'] != before_tick
+                        or not _selection_matches(record, event.get('plan'), event.get('source'))):
+                    issues.add('solid_funding_ordinary_selection_unproven')
+                if not isinstance(event.get('definition'), dict) or not _ordinary_frontier_matches(
+                        record, event['definition'], selection_budgets,
+                        initial.get('connection_failure_attribution', {}),
+                        final.get('connection_failure_attribution', {}), funding_at_selection,
+                        selection_memory=selection_memory,
+                        capital_at_selection=capital_at_selection,
+                        committed=bool(capital_at_selection or coal_locked or reservations or dispatch_job or recovery
+                                       or _has_route_commitments(initial))):
+                    issues.add('solid_funding_ordinary_frontier_unproven')
+                ordinary_plan = deepcopy(event.get('definition'))
+                ordinary_index = 0
+                if not isinstance(ordinary_plan, dict) or ordinary_plan.get('id') != event.get('plan'):
+                    issues.add('solid_funding_ordinary_plan_definition_missing')
+                    ordinary_plan = {'id': event.get('plan')}
             if handoff_due and not handed_off:
                 issues.add('solid_funding_paid_handoff_missing')
             deferred_release = (current is not None and _same(prior, current) and _deferred_release(
@@ -1278,13 +2174,18 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
                     None if background_completed else background_job)
                 failures = [value for value in fresh if value.get('kind') == 'plan_failed' and value.get('plan') == plan.id]
                 prior_count = _budget(previous_budgets, plan.id)
+                coal_abandoned = (coal_state is not None and coal_state['key'] == plan.id
+                                and any(e.get('kind') == 'coal_kit_abandoned' for e in fresh))
+                if coal_abandoned:
+                    prior_count = 2
                 failed = (len(failures) == 1 and set(failures[0]) == {'kind', 'plan', 'reason', 'tick'}
                     and isinstance(failures[0]['reason'], str) and bool(failures[0]['reason'])
                     and _tick(failures[0]['tick']) and failures[0]['tick'] == now
                     and prior_count is not None and _budget(current_budgets, plan.id) == prior_count + 1
-                    and record.get('action') == 'observe' and record.get('verified') is False
-                    and previous_pending is None and record.get('pending') is None and record.get('attempt') is None
-                    and step is not None and not step.satisfied(snapshot) and not step.allowed(snapshot))
+                    and record.get('verified') is False and record.get('pending') is None and record.get('attempt') is None
+                    and step is not None and not step.satisfied(snapshot)
+                    and (partial_gather or previous_pending is None and record.get('action') == 'observe'
+                         and (coal_abandoned or not step.allowed(snapshot))))
                 if failures and not failed and not terminal_clear:
                     issues.add('solid_funding_ordinary_failure_unproven')
                 if (len(verified) == 1 and ordinary_index == len(plan.steps) or record.get('action') == 'verify'
@@ -1305,6 +2206,9 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
                 if active_kit:
                     reservations.pop(current['key'] + ':kit', None)
                     active_kit = False
+            if (coal_state is not None and ordinary_plan is None and record.get('pending') is None
+                    and record.get('status') != 'uncertain' and current_budgets.get(coal_state['key'], 0) >= 2):
+                coal_state = None
             if policy and (background_job is None or background_completed) and record.get('background_job') is not None:
                 if not admitted_background:
                     issues.add('solid_funding_background_admission_unproven')
@@ -1326,15 +2230,20 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
                     seen_attempts.add(value['id'])
             background_job = deepcopy(record.get('background_job'))
             background_attempt = deepcopy(record.get('background_attempt'))
+            background_step = record.get('background_step')
             previous_tick = now
             previous_budgets = current_budgets
             previous_pending = record.get('pending')
             previous_attempt = record.get('attempt')
             previous_routes = record.get('after_state', {}).get('factory', {}).get('solid_routes', {}).get('routes', {})
             previous_history = history
+            previous_status = record.get('status')
+            previous_capital = record.get('capital_investment')
         if policy and (not _same(initial.get('successor_schema'), final.get('successor_schema'))
                        or not _same(successor_projects, final.get('successor_projects', {}))):
             issues.add('solid_funding_final_successor_mismatch')
+        if policy and not _same(coal_state, final.get('coal_funding')):
+            issues.add('solid_funding_final_coal_mismatch')
         if policy and not _same(recovery, final.get('transfer_recovery')):
             issues.add('solid_funding_final_transfer_recovery_mismatch')
         if policy and (not _same(background_job, final.get('background_job'))

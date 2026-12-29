@@ -100,17 +100,81 @@ def _keyed(text: str | None, allowed: set[str]) -> dict:
 
 
 def parse_proc_stat(text: str) -> dict:
-    rows = [line.split()[1:] for line in text.splitlines() if line.startswith('cpu ')]
+    lines = text.splitlines()
+    rows = [line.split()[1:] for line in lines if line.startswith('cpu ')]
     if len(rows) != 1 or len(rows[0]) < 8:
         raise ValueError('Missing aggregate CPU accounting')
     values = [_integer(value) for value in rows[0]]
-    cpu_names = [line.split()[0] for line in text.splitlines() if re.match(r'^cpu[0-9]+ ', line)]
-    if len(cpu_names) != len(set(cpu_names)):
-        raise ValueError('Duplicate CPU accounting row')
+    # CPU IDs are useful only when every per-CPU row is structurally sound.
+    # Only canonical decimal IDs can establish advertised CPUs.
+    cpu_ids = []
+    cpu_rows_valid = True
+    for line in lines:
+        parts = line.split()
+        if not parts or not parts[0].startswith('cpu') or parts[0] == 'cpu':
+            continue
+        match = re.fullmatch(r'cpu([0-9]{1,5})', parts[0])
+        if match is None:
+            cpu_rows_valid = False
+            continue
+        try:
+            if len(parts) < 9:
+                raise ValueError('Incomplete per-CPU accounting row')
+            [_integer(value) for value in parts[1:]]
+            cpu_id = int(match.group(1))
+            if match.group(1) != str(cpu_id) or cpu_id > MAX_CPU:
+                raise ValueError('CPU ID exceeds audit budget')
+            cpu_ids.append(cpu_id)
+        except ValueError:
+            cpu_rows_valid = False
+    if len(cpu_ids) != len(set(cpu_ids)):
+        cpu_rows_valid = False
+    if not cpu_rows_valid or not cpu_ids:
+        cpu_ids = None
     # guest and guest_nice are already included in user/nice; do not add twice.
     boot = _keyed(text, {'btime'}).get('btime')
     return {'total_ticks': sum(values[:8]), 'steal_ticks': values[7], 'boot_epoch': boot,
-            'advertised_cpu_count': len(cpu_names)}
+            'proc_cpu_ids': sorted(cpu_ids) if cpu_ids is not None else None,
+            'advertised_cpu_count': len(cpu_ids) if cpu_ids is not None and cpu_ids else None}
+
+
+def _process_identity(text: str | None, expected_pid: str) -> tuple[int, int] | None:
+    """Read only PID and start ticks from proc stat; never retain command text."""
+    if text is None:
+        return None
+    # comm may contain whitespace, newlines and parentheses. The last closing
+    # parenthesis precedes the state; numeric fields cannot contain one.
+    match = re.fullmatch(r'([1-9][0-9]{0,9}) \((.*)\) (.*)', text.rstrip('\n'), re.DOTALL)
+    if match is None:
+        return None
+    head, _, fields = match.groups()
+    tail = fields.split()
+    if len(tail) < 20 or tail[0] not in set('RSDZTWtXxKWP I'.replace(' ', '')):
+        return None
+    if expected_pid != 'self' and head != expected_pid:
+        return None
+    try:
+        # Fields 4-8 and 16-21 are signed; 9-15 and 22 are unsigned.
+        for value in tail[1:6] + tail[13:19]:
+            if not re.fullmatch(r'-?[0-9]{1,20}', value):
+                raise ValueError('Invalid signed stat field')
+        for value in tail[6:13]:
+            _integer(value)
+        start_ticks = _integer(tail[19])
+        pid_number = _integer(head, positive=True)
+    except ValueError:
+        return None
+    return pid_number, start_ticks
+
+
+def _sample_process_identity(first, last) -> dict:
+    if first is None or last is None:
+        state = 'unavailable'
+    elif first == last:
+        state = 'observed_match'
+    else:
+        state = 'replaced'
+    return {'state': state, 'token': last if state == 'observed_match' else None}
 
 
 def _pressure(text: str, *, reject_unknown=False) -> dict:
@@ -211,6 +275,7 @@ def read_sample(*, proc_root: Path = Path('/proc'), cgroup_root: Path = Path('/s
     began = time.monotonic_ns()
     proc_root, cgroup_root = Path(proc_root), Path(cgroup_root).resolve()
     process = proc_root / pid
+    identity_first = _process_identity(_text(process / 'stat'), pid)
     explicit_leaf = leaf is not None
     membership = _unified_membership(_text(process / 'cgroup'))
     if membership is not None and sum(part not in ('', '.') for part in membership.split('/')) >= MAX_LEVELS:
@@ -277,6 +342,7 @@ def read_sample(*, proc_root: Path = Path('/proc'), cgroup_root: Path = Path('/s
         sample['page_size_bytes'] = None
     # Bracket the complete sequential sample, not just individual cgroup files.
     # Stable directory inodes do not prove that the selected PID stayed in them.
+    identity_last = _process_identity(_text(process / 'stat'), pid)
     final_membership = _unified_membership(_text(process / 'cgroup'))
     if (final_membership is not None
             and sum(part not in ('', '.') for part in final_membership.split('/')) >= MAX_LEVELS):
@@ -293,9 +359,12 @@ def read_sample(*, proc_root: Path = Path('/proc'), cgroup_root: Path = Path('/s
         sample['affinity'] = None
         if not explicit_leaf:
             sample['levels'] = []
+    process_identity = _sample_process_identity(identity_first, identity_last)
     sample['target_binding'] = {'state': binding_state,
         'selection': 'explicit_leaf' if explicit_leaf else 'automatic',
         'pid_reuse_checked': False,
+        'process_identity': process_identity['state'],
+        '_process_identity_token': process_identity['token'],
         'semantics': 'two_membership_reads_not_atomic_no_PID_reuse_check'}
     sample['ended_ns'] = time.monotonic_ns()
     return sample
@@ -325,12 +394,30 @@ def _binding_report(sample: dict) -> dict:
     if (selection not in ('automatic', 'explicit_leaf')
             or state == 'explicit_unbound' and selection != 'explicit_leaf'):
         state = 'unknown'
+    process_state = raw.get('process_identity', 'unavailable')
+    process_token = raw.get('_process_identity_token')
     return {
         'state': state if state in ('observed_stable', 'changed', 'unknown', 'explicit_unbound') else 'unknown',
         'selection': selection if selection in ('automatic', 'explicit_leaf') else 'legacy',
+        'process_state': process_state if process_state in ('observed_match', 'replaced') else 'unavailable',
+        'process_token': process_token,
         'pid_reuse_checked': False,
         'semantics': 'two_membership_reads_not_atomic_no_PID_reuse_check'
                     if raw else 'legacy_target_binding_unverified'}
+
+
+def _process_identity_across_samples(before: dict, after: dict, boot_same) -> tuple[str, bool]:
+    first, last = before.get('process_token'), after.get('process_token')
+    first_state, last_state = before.get('process_state'), after.get('process_state')
+    if 'replaced' in (first_state, last_state):
+        return 'replaced', False
+    if first_state != 'observed_match' or last_state != 'observed_match':
+        return 'unavailable', False
+    if boot_same is False or (first is not None and last is not None and first != last):
+        return 'replaced', False
+    if boot_same is None or first is None or last is None:
+        return 'unavailable', False
+    return 'observed_match', False
 
 
 def _interval_binding(before: dict, after: dict, boot_same) -> dict:
@@ -373,6 +460,9 @@ def compare_samples(before: dict, after: dict) -> dict:
     levels = []
     proc_before, proc_after = before['proc_stat'], after['proc_stat']
     boot_same = _same_epoch(proc_before.get('boot_epoch'), proc_after.get('boot_epoch'))
+    first_binding, last_binding = _binding_report(before), _binding_report(after)
+    process_identity, pid_reuse_checked = _process_identity_across_samples(
+        first_binding, last_binding, boot_same)
     old = {row['level']: row for row in before['levels']}
     for row in after['levels']:
         previous = old.get(row['level'], {})
@@ -395,7 +485,9 @@ def compare_samples(before: dict, after: dict) -> dict:
     limits = [(row['cpu_max'].get('cpu_equivalents'), row['level']) for row in after['levels']
               if row['cpu_max']['state'] == 'finite']
     ceiling = min((value for value, _ in limits), default=None)
-    affinity = after['affinity']
+    # A later process instance must not inherit the earlier sample's identity
+    # in a comparison. Keep independent cgroup bounds, but suppress affinity.
+    affinity = None if process_identity == 'replaced' else after['affinity']
     eligible = None if affinity is None else set(affinity)
     for row in after['levels']:
         if row['cpus'] is not None:
@@ -411,7 +503,10 @@ def compare_samples(before: dict, after: dict) -> dict:
             (before['pressure'].get(resource) or {}).get(kind, {}).get('total_usec'),
             (after['pressure'].get(resource) or {}).get(kind, {}).get('total_usec'), same_epoch=boot_same)
             for kind in ('some', 'full')}
-    target_binding = _binding_report(after)
+    target_binding = last_binding
+    target_binding['process_state'] = process_identity
+    target_binding['pid_reuse_checked'] = pid_reuse_checked
+    target_binding.pop('process_token', None)
     if target_binding.get('state') == 'observed_stable':
         capacity_scope = 'observed_target_membership'
     elif target_binding.get('selection') == 'explicit_leaf':

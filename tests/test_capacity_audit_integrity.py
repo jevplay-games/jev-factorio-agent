@@ -49,13 +49,21 @@ def test_invalid_memory_is_not_published_as_available_capacity(tmp_path):
     assert audit.compare_samples(before, after)['memory'] == {}
 
 
-@pytest.mark.parametrize('text', [
-    'cpu 1 2 3 4 5 6 7 8\ncpu 8 7 6 5 4 3 2 1\n',
-    'cpu 1 2 3 4 5 6 7 8\ncpu0 0\ncpu0 0\n',
-])
-def test_duplicate_cpu_accounting_rows_rejected(text):
+def test_duplicate_aggregate_cpu_accounting_rows_rejected():
     with pytest.raises(ValueError):
-        audit.parse_proc_stat(text)
+        audit.parse_proc_stat('cpu 1 2 3 4 5 6 7 8\ncpu 8 7 6 5 4 3 2 1\n')
+
+
+@pytest.mark.parametrize('rows', [
+    'cpu0 0\ncpu0 0\n',
+    'cpu0 1 2 3 4 5 6 7 8\ncpu0 1 2 3 4 5 6 7 8\n',
+])
+def test_duplicate_per_cpu_rows_leave_aggregate_accounting_available(rows):
+    data = audit.parse_proc_stat('cpu 1 2 3 4 5 6 7 8\n' + rows)
+    assert data['total_ticks'] == 36
+    assert data['steal_ticks'] == 8
+    assert data['proc_cpu_ids'] is None
+    assert data['advertised_cpu_count'] is None
 
 
 @pytest.mark.parametrize('text', ['max 999', 'max 1000001', '999 100000'])

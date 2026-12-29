@@ -4177,46 +4177,9 @@ class HierarchicalLoop(AgentLoop):
         return self._record(snapshot, "observe", "Waiting for the in-flight postcondition")
 
     def _gather_remainder_plan(self, plan: Plan, snapshot: GameSnapshot) -> Plan:
-        if len(plan.steps) != 1 or plan.steps[0].action != "factory_gather":
-            return plan
-        step = plan.steps[0]
-        requested = (step.parameters or {}).get("quantity")
-        observed = snapshot.inventory.get(step.item)
-        if (type(requested) is not int or requested <= 0
-                or type(observed) is not int or observed < 0
-                or requested != step.threshold - observed):
-            return plan
-        for receipt in reversed(self.memory.history):
-            if receipt.get("kind") != "gather_partial_progress":
-                continue
-            try:
-                original = Plan.from_dict(receipt["plan"])
-                previous = original.steps[0]
-                quantity = (previous.parameters or {}).get("quantity")
-                valid = (
-                    receipt.get("session_id") == snapshot.session_id == self.memory.session_id
-                    and len(original.steps) == 1 and type(receipt.get("step_index")) is int
-                    and receipt["step_index"] == 0
-                    and type(receipt.get("tick")) is int
-                    and type(receipt.get("started_tick")) is int
-                    and 0 <= receipt["started_tick"] <= receipt["tick"] <= snapshot.tick
-                    and isinstance(receipt.get("attempt_id"), str) and bool(receipt["attempt_id"])
-                    and type(receipt.get("observed_inventory")) is int
-                    and receipt["observed_inventory"] == observed
-                    and original.goal == plan.goal
-                    and previous.action == step.action and previous.effect == step.effect == "inventory"
-                    and previous.item == step.item
-                    and previous.threshold == step.threshold
-                    and type(quantity) is int and requested < quantity
-                    and 0 <= previous.threshold - quantity < observed < previous.threshold
-                    and (previous.parameters or {}).get("resource") == step.item
-                    and original.id in {plan.id, f"{plan.id}:remainder-quantity:{quantity}"}
-                )
-            except (KeyError, TypeError, ValueError, AttributeError, IndexError):
-                continue
-            if valid:
-                return replace(plan, id=f"{plan.id}:remainder-quantity:{requested}")
-        return plan
+        from .planning.gather_remainder import gather_remainder_plan
+
+        return gather_remainder_plan(plan, snapshot, self.memory.history, self.memory.session_id)
 
     def _plan_failure_count(self, plan: Plan) -> int:
         from .planning.connection_identity import connection_failures
@@ -4333,6 +4296,8 @@ class HierarchicalLoop(AgentLoop):
             # verifies. Its admitted source reevaluation must nevertheless use
             # the same capital intent, deadline and cost filters as normal work.
             self._source_reevaluation_planning = blocked_reevaluation
+            snapshot._capital_frontier_gather = None
+            snapshot._capital_recompiled_gather_ids = []
             try:
                 with phase("planning", self._diagnostic_trace):
                     plans, blocker = self._trace.call(
@@ -4350,7 +4315,7 @@ class HierarchicalLoop(AgentLoop):
             # This boundary is after capability/capital compilation, not a claim
             # that every Lua survey or earlier eligibility rejection was retained.
             self._planning_diagnostics = {
-                "schema": 1, "observed_tick": snapshot.tick,
+                "schema": 2, "observed_tick": snapshot.tick,
                 "boundary": "post_capability_frontier",
                 "generated_plan_ids": [p.id for p in generated],
                 "eligible_plan_ids": [p.id for p in plans],
@@ -4358,6 +4323,11 @@ class HierarchicalLoop(AgentLoop):
                 "duplicate_plan_ids": [], "ranked_plan_ids": [],
                 "deferred_plan_ids": [], "defer_reason": None,
             }
+            if snapshot._capital_frontier_gather is not None:
+                self._planning_diagnostics["capital_frontier_gather"] = snapshot._capital_frontier_gather
+            recompiled = [p.id for p in generated if p.id in snapshot._capital_recompiled_gather_ids]
+            if recompiled:
+                self._planning_diagnostics["capital_recompiled_gather_ids"] = list(dict.fromkeys(recompiled))
             if self._trace.enabled:
                 self._trace.emit("candidate_set_filtered", {
                     **deepcopy(self._planning_diagnostics), "filter": "existing_plan_failure_budget"})

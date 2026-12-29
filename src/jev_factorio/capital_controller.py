@@ -262,6 +262,11 @@ def frontier(loop, snapshot):
                 and not plan.steps[0].satisfied(snapshot)
                 and loop.memory.failures.get(plan.id, 0) < 2
                 and capital.costs_allowed(plan, snapshot, state, loop.catalog))
+    def record_gather(plan):
+        if plan.steps[0].action == 'factory_gather':
+            snapshot._capital_frontier_gather = {
+                'id': plan.id, 'investment': plan.materials[capital.MARKER]}
+
     safe = [plan for plan in original
             if admissible(plan)
             and capital.costs_allowed(plan, snapshot, state, loop.catalog)]
@@ -281,7 +286,8 @@ def frontier(loop, snapshot):
         planner = current_planner()
         planner._economic_acquiring = True
         try:
-            ordinary = [p for p in planner.candidates() if feasible(p)]
+            ordinary = list(planner.candidates())
+            ordinary = [p for p in ordinary if feasible(p)]
             tracked = getattr(loop, '_tracked_plan', None)
             if tracked:
                 ordinary = [tracked(p, snapshot) for p in ordinary]
@@ -289,6 +295,8 @@ def frontier(loop, snapshot):
             for candidate in [*ordinary, *safe]:
                 retained.setdefault(candidate.id, candidate)
             safe = list(retained.values())
+            snapshot._capital_recompiled_gather_ids = [p.id for p in ordinary
+                if p.steps[0].action == 'factory_gather']
         finally:
             planner._economic_acquiring = False
     # Preserve native binding and urgent power/burner maintenance.
@@ -313,6 +321,7 @@ def frontier(loop, snapshot):
                                                      'factory_connect', 'factory_craft', 'factory_craft_job'}
                                     for s in p.steps)]
                     return work or [plan], ''
+                record_gather(plan)
                 return [plan], ''
         except (ValueError, KeyError):
             pass  # Never bypass capability guards with a less capable planner.
@@ -334,5 +343,6 @@ def frontier(loop, snapshot):
         if feasible(plan):
             # A single profitable investment is a committed strategic alternative,
             # not eight interchangeable acquisition tasks that can eat one another's kit.
+            record_gather(plan)
             return [plan, *[p for p in safe if p.id != plan.id]][:8], blocker
     return safe, blocker

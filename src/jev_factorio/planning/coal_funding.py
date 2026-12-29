@@ -7,6 +7,7 @@ Only current owned stock and enabled deterministic hand recipes can fund it.
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Iterable
 from copy import deepcopy
 from dataclasses import asdict, replace
 import math
@@ -28,6 +29,7 @@ from .service_policy import position
 MARKER = 'coal_kit'
 MAX_ACTIONS = funding.MAX_ACTIONS
 MAX_TICKS = funding.MAX_TICKS
+MAX_BILL_RECIPES = 512
 STATE_FIELDS = {'schema', 'key', 'bundle', 'kit', 'held', 'catalog_sha256',
                 'started_tick', 'deadline_tick', 'actions'}
 MARKER_FIELDS = {'schema', 'key', 'bundle_sha256', 'catalog_sha256', 'observed_tick'}
@@ -227,6 +229,96 @@ def spendable_reservations(reserved: dict | None, state: dict | None) -> dict:
     if any(value < 0 for value in result.values()):
         raise ValueError('Coal funding holds missing from reservation accounting')
     return {key: value for key, value in result.items() if value}
+
+
+def bill_release_reason(state: dict, snapshot: GameSnapshot, catalog: Catalog, *,
+                        reserved: dict, job, failures: dict) -> str | None:
+    """Recheck the bound catalog before pricing any remaining acquisition."""
+    try:
+        if funding.bill_catalog_digest(state['kit'], snapshot, catalog) != state['catalog_sha256']:
+            return 'kit_catalog_changed'
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return 'kit_catalog_unavailable'
+    try:
+        funding._acquire_bill(state['kit'], state['key'], snapshot, catalog,
+                              reserved=reserved, job=job, failures=failures,
+                              budget_check=failure_count, protect_final_stock=True)
+    except funding.KitBudgetExhausted:
+        return 'kit_acquisition_failure_budget'
+    except (ValueError, KeyError, TypeError, AttributeError):
+        pass  # Temporary stock/queue visibility is not budget exhaustion.
+    return None
+
+
+def bill_observation(snapshot: GameSnapshot) -> dict:
+    """Keep just the ownership, stock and action gates used at fresh dispatch."""
+    state = snapshot.for_jev()
+    fields = ('session_id', 'tick', 'world_kind', 'game_version', 'player_position',
+              'inventory', 'researched', 'victory')
+    factory = ('entities', 'coal_supply', 'solid_routes', 'successors', 'mining_outposts',
+               'output_buffers', 'input_routes', 'production_sites', 'player_connected',
+               'player_bound', 'crafting_queue', 'craft_jobs_protocol', 'craft_job_actor',
+               'launch_readiness', 'bootstrap_output_pending', 'inventory_insertable')
+    return {**{k: state[k] for k in fields},
+            'factory': {k: state['factory'][k] for k in factory if k in state['factory']}}
+
+
+def bill_catalog_inputs(kit: dict, catalog: Catalog, researched: Iterable[str] = ()) -> dict:
+    """Retain kit dependencies and catalog-wide failures at this observation.
+
+    Following only selected batches would lose ambiguous or cyclic recipes
+    precisely when material expansion fails.
+    """
+    technologies, unlocks, unlocked_by = {}, {}, {}
+    researched_now = frozenset(researched)
+    for name, tech in catalog.technologies.items():
+        try:
+            unlocks[name] = catalog._technology_unlocks(tech)
+        except (KeyError, TypeError, AttributeError):
+            technologies[name] = {'effects': tech['effects']} if isinstance(tech, dict) and 'effects' in tech else {}
+        else:
+            for recipe in unlocks[name]:
+                unlocked_by.setdefault(recipe, []).append(name)
+
+    producers, ingredients, material_ids = {}, {}, {}
+    recipes = {}
+    for name, recipe in catalog.recipes.items():
+        try:
+            catalog._indexed_products(recipe)
+            material = catalog._material_recipe(recipe, unlocked_by, researched_now)
+            if material is not None:
+                material_ids.setdefault(material.id, []).append(name)
+            ingredients[name] = [item['name'] for item in recipe['ingredients']]
+            for product in recipe['products']:
+                producers.setdefault(product['name'], set()).add(name)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            # Material expansion checks the whole catalog before walking the kit.
+            recipes[name] = recipe
+    for names in material_ids.values():
+        if len(names) > 1:
+            recipes.update((name, catalog.recipes[name]) for name in names)
+
+    visited = set()
+    pending = set(kit)
+    while pending:
+        for name in producers.get(pending.pop(), ()):
+            if name not in visited:
+                visited.add(name)
+                recipes[name] = catalog.recipes[name]
+                pending.update(item for item in ingredients[name] if isinstance(item, str))
+    if len(recipes) > MAX_BILL_RECIPES:
+        raise ValueError('Coal bill recipe evidence exceeds bound')
+    recipe_names = set(recipes)
+    recipe_names.update(recipe['name'] for recipe in recipes.values()
+                        if isinstance(recipe, dict) and isinstance(recipe.get('name'), str))
+    for name, unlocked in unlocks.items():
+        relevant = unlocked & recipe_names
+        if relevant:
+            technologies[name] = {'effects': [effect for effect in catalog.technologies[name]['effects']
+                if effect.get('type') == 'unlock-recipe' and isinstance(effect.get('recipe'), str)
+                and effect['recipe'] in relevant]}
+    return deepcopy({'version': catalog.version, 'hand_categories': catalog.hand_categories,
+                     'recipes': recipes, 'technologies': technologies})
 
 
 def candidate(snapshot: GameSnapshot, catalog: Catalog, *, reserved=None, job=None,
