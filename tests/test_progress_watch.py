@@ -277,7 +277,8 @@ def test_native_research_progress_preserves_foreground_wait_and_expires(reason):
 
 
 @pytest.mark.parametrize('fault', ['validation', 'observation_id', 'session', 'execution',
-                                  'world', 'tick', 'future_checkpoint', 'stale', 'future', 'paused'])
+                                  'world', 'tick', 'future_checkpoint', 'stale', 'future',
+                                  'paused', 'force_index'])
 def test_research_projection_rejects_unaccepted_mismatched_or_stale_records(fault):
     from jev_factorio.progress_watch import research_sample
     observation, validation, args = native_research_pair()
@@ -291,6 +292,7 @@ def test_research_projection_rejects_unaccepted_mismatched_or_stale_records(faul
     elif fault == 'stale': args['now'] += 31
     elif fault == 'future': args['now'] -= 3
     elif fault == 'paused': observation['payload']['snapshot']['factory']['acceptance_runtime']['tick_paused'] = True
+    elif fault == 'force_index': observation['payload']['snapshot']['factory']['acceptance_runtime']['force_index'] = 2**31
     with pytest.raises(ValueError): research_sample(observation, validation, **args)
 
 
