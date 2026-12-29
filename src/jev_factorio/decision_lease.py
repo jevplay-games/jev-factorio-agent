@@ -35,6 +35,10 @@ def _matches_binding(value: object, expected: str) -> bool:
     return type(value) is str and value == expected
 
 
+def _wal_path_id(wal: ProviderDecisionWAL) -> str:
+    return hashlib.sha256(str(Path(wal.path).resolve()).encode("utf-8")).hexdigest()
+
+
 def _copy_json(value: Any) -> Any:
     encoded = json.dumps(value, ensure_ascii=False, allow_nan=False,
                          sort_keys=True, separators=(",", ":"))
@@ -197,7 +201,7 @@ class ProviderDecisionLease:
             sort_keys=True, separators=(",", ":"),
         )
         request_digest = canonical_sha256(wal_request)
-        wal_id = hashlib.sha256(str(Path(wal.path).resolve()).encode("utf-8")).hexdigest()
+        wal_id = _wal_path_id(wal)
         if not callable(clock) or not math.isfinite(float(clock())):
             raise ValueError("Decision lease requires a finite wall-clock source")
         return cls(wal, binding, request_identity, encoded, wal_request_json,
@@ -254,8 +258,16 @@ class ProviderDecisionLease:
     def reserve(self) -> DecisionRecord:
         return self.wal.reserve(self.identity, self.wal_request)
 
+    def _bound_wal(self) -> ProviderDecisionWAL:
+        # A copied ledger can have the same request digest but stale consumption state.
+        wal = self.wal
+        if (not isinstance(wal, ProviderDecisionWAL)
+                or not _matches_binding(self.wal_id, _wal_path_id(wal))):
+            raise ValueError("Decision lease differs from the durable WAL request binding")
+        return wal
+
     def inspect(self) -> DecisionRecord:
-        return self.wal.inspect(self.identity, self.wal_request)
+        return self._bound_wal().inspect(self.identity, self.wal_request)
 
     def inspect_optional(self) -> DecisionRecord | None:
         try:
@@ -329,12 +341,13 @@ class ProviderDecisionLease:
         trace_sha256 = canonical_sha256(_detach_receipt_json(self.trace_binding))
         provider_id, model_id = self.provider_id, self.model_id
         health_state_sha256 = self.health_state_sha256
+        wal = self._bound_wal()
         if consumed:
-            saved = self.wal.inspect(self.identity, wal_request)
+            saved = wal.inspect(self.identity, wal_request)
             if saved.state != "consumed":
                 raise ValueError("Decision WAL does not contain a consumed response")
         else:
-            saved = self.wal.recover_response(self.identity, wal_request)
+            saved = wal.recover_response(self.identity, wal_request)
         if saved.result is None:
             raise ValueError("Decision WAL does not contain a response")
         # Do not compare caller objects with saved data: equality can run caller code.

@@ -4,7 +4,9 @@ import asyncio
 from copy import deepcopy
 from dataclasses import replace
 import json
+import shutil
 from types import MappingProxyType
+from unittest.mock import patch
 from uuid import uuid4
 
 import httpx
@@ -140,16 +142,19 @@ def test_subclass_equality_cannot_hide_changed_identity_fields(saved_responses, 
 @pytest.mark.parametrize("consumed", [False, True], ids=["replay", "consumed"])
 @pytest.mark.parametrize("field", [
     "session_id", "actor_id", "observation_id", "decision_id", "request_id",
-    "request_sha256", "request_payload_sha256",
+    "request_sha256", "request_payload_sha256", "wal_id",
 ])
 def test_string_subclass_cannot_hide_changed_binding(saved_responses, field, consumed):
     class PermissiveString(str):
+        def __eq__(self, other):
+            return True
+
         def __ne__(self, other):
             return False
 
     wal, requests, _, save = saved_responses
     provider, lease, _ = asyncio.run(save("first", 1))
-    if field in {"request_sha256", "request_payload_sha256"}:
+    if field in {"request_sha256", "request_payload_sha256", "wal_id"}:
         changed = replace(lease, **{field: PermissiveString("0" * 64)})
     else:
         identity = replace(lease.request_identity, **{field: PermissiveString(str(uuid4()))})
@@ -183,6 +188,58 @@ def test_saved_responses_cannot_be_swapped_between_same_model_leases(saved_respo
         with pytest.raises((ValueError, ProviderDecisionWALError)):
             lease.recover_result(wrong_record)
         assert _snapshot(wal, requests, first, second) == before
+
+
+@pytest.mark.parametrize("change", ["wal", "wal_id"])
+@pytest.mark.parametrize("mode", ["implicit", "supplied", "consumed", "circuit", "acknowledge"])
+def test_mismatched_wal_is_rejected_before_read(saved_responses, tmp_path, change, mode):
+    wal, requests, circuit, save = saved_responses
+    provider, lease, _ = asyncio.run(save("first", 1))
+    receipt = lease.inspect()
+    if change == "wal":
+        copied = ProviderDecisionWAL(tmp_path / "copy.json")
+        shutil.copy(wal.path, copied.path)
+        changed = replace(lease, wal=copied)
+    else:
+        changed = replace(lease, wal_id="0" * 64)
+
+    if mode in {"consumed", "acknowledge"}:
+        # Consumption on a copy must not count as consumption on the original.
+        receipt = changed.wal.consume_response(
+            lease.identity, lease.wal_request, receipt.result_sha256,
+        )
+    elif change == "wal":
+        # The copy still has a replayable answer after the original was consumed.
+        wal.consume_response(lease.identity, lease.wal_request, receipt.result_sha256)
+
+    reopened = circuit("first")
+    before = _snapshot(wal, requests, provider, reopened)
+    ledger_before = changed.wal.path.read_bytes()
+
+    async def recover():
+        try:
+            if mode == "circuit":
+                await reopened.evaluate_async(
+                    {"tick": 1}, QUESTIONS, identity=lease.request_identity, decision_lease=changed,
+                )
+            elif mode == "acknowledge":
+                reopened.acknowledge_decision_consumed(changed)
+            elif mode == "consumed":
+                changed.validate_consumed_response(
+                    receipt, expected_model=lease.model_id,
+                    expected_payload_sha256=lease.request_payload_sha256,
+                )
+            else:
+                changed.recover_result(receipt if mode == "supplied" else None)
+        finally:
+            await reopened.client.aclose()
+
+    with patch.object(changed.wal, "inspect", wraps=changed.wal.inspect) as inspect:
+        with pytest.raises(ValueError, match="durable WAL request binding"):
+            asyncio.run(recover())
+        inspect.assert_not_called()
+    assert changed.wal.path.read_bytes() == ledger_before
+    assert _snapshot(wal, requests, provider, reopened) == before
 
 
 def test_saved_response_cannot_be_replayed_for_a_changed_request(saved_responses):
