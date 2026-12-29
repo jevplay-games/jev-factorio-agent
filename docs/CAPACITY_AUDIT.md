@@ -50,10 +50,12 @@ including iowait, marks the total delta as a reset and the steal fraction as
 unknown. A growing sum cannot cancel out a component decrease: the ratio would
 combine counters from an unreliable interval. This state does not identify why
 a counter decreased. Independent evidence, such as valid cgroup counters,
-remains reportable. A zero-progress interval has no steal fraction. Older
-samples without component values have an unknown total delta and steal fraction
-because component continuity cannot be established. Steal is a fraction of
-accounting ticks, not a predicted application speedup.
+remains reportable. A zero-progress interval has no steal fraction. With older
+samples that lack component values, a directly observed fall in total ticks
+with a known shared boot remains a reset. A flat or rising total remains
+unknown because missing component history cannot establish continuity. The steal
+fraction stays unknown for these unqualified intervals and is never derived from them.
+Steal is a fraction of accounting ticks, not a predicted application speedup.
 PSI describes stalled-task time; it is neither utilization nor proof that this
 controller was blocked. Swap deltas are pages, with page size separately reported;
 major faults are not all necessarily swap activity. Memory availability and
