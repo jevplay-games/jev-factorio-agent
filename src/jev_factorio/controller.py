@@ -45,7 +45,8 @@ from .provenance import gameplay_context
 from .telemetry import (DISPATCH_STAGES, MAX_PHASE_EVENTS, DispatchCancelledBeforeEntry,
                         error_code, fingerprint, make_attempt, phase, trim_phases, utc_now,
                         validate_phase)
-from .wait_record_codec import Encoder as WaitRecordEncoder, encode_line as encode_wait_line
+from .wait_record_codec import (MAX_RECORD_BYTES, Encoder as WaitRecordEncoder,
+                                encode_line as encode_wait_line)
 
 
 MAX_ASYNC_CONTROLLER_WORKERS = 4
@@ -3403,6 +3404,8 @@ class HierarchicalLoop(AgentLoop):
                             else:
                                 encoded = json.dumps(logged, allow_nan=False) + "\n"
                                 encoded_bytes = encoded.encode("utf-8")
+                            if len(encoded_bytes) > MAX_RECORD_BYTES:
+                                raise ValueError("Gameplay log record exceeds its byte limit")
                         if stream.write(encoded) != len(encoded):
                             raise OSError("Short gameplay log write")
                     except BaseException:
