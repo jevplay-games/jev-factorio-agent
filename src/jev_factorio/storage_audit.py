@@ -22,6 +22,8 @@ from .operational_safety import _unique_json_object, atomic_json, storage_sample
 _STAT_BLOCK_BYTES = 512
 # Linux stat exposes st_size and st_blocks as at most signed 64-bit values.
 _MAX_FILE_STAT = (1 << 63) - 1
+# Linux stat exposes st_dev as at most an unsigned 64-bit value.
+_MAX_STAT_DEVICE = (1 << 64) - 1
 
 
 def _check_overlap(paths: list[Path]) -> None:
@@ -195,19 +197,24 @@ def _validate_totals(row: dict, name: str, peers: set[str]) -> None:
         raise ValueError("A scan with errors cannot be complete")
 
 
+def _is_finite_number(value: object) -> bool:
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 def _validate_sample(sample: dict) -> None:
     """Reject malformed evidence before comparing any roots."""
     if not isinstance(sample, dict) or type(sample.get("schema")) is not int or sample["schema"] != 1:
         raise ValueError("Unsupported or malformed snapshot schema")
-    at = sample.get("at")
-    try:
-        valid_time = type(at) in (int, float) and math.isfinite(at)
-    except OverflowError:
-        valid_time = False
     roots = sample.get("roots")
-    if (not valid_time or type(sample.get("complete")) is not bool
+    if (not _is_finite_number(sample.get("at")) or type(sample.get("complete")) is not bool
             or not isinstance(roots, dict) or not roots):
         raise ValueError("Malformed snapshot")
+    scan_seconds = sample.get("scan_seconds")
+    if not _is_finite_number(scan_seconds) or scan_seconds < 0:
+        raise ValueError("Invalid snapshot scan_seconds: expected a finite nonnegative number")
     seen_paths = set()
     supplied = []
     resolved = []
@@ -241,6 +248,8 @@ def _validate_sample(sample: dict) -> None:
             value = row.get(field)
             if type(value) is not int or value < 0:
                 raise ValueError(f"Invalid root {field}")
+        if row["device"] > _MAX_STAT_DEVICE:
+            raise ValueError("Invalid root device: exceeds the Linux stat range")
         if "shared_roots" in row:
             peers = row["shared_roots"]
             if (not isinstance(peers, list)
@@ -303,11 +312,7 @@ def growth(before: dict, after: dict) -> dict:
     _validate_sample(before)
     _validate_sample(after)
     elapsed = after["at"] - before["at"]
-    try:
-        valid_elapsed = math.isfinite(elapsed) and elapsed > 0
-    except OverflowError:
-        valid_elapsed = False
-    if not valid_elapsed or set(before["roots"]) != set(after["roots"]):
+    if not _is_finite_number(elapsed) or elapsed <= 0 or set(before["roots"]) != set(after["roots"]):
         raise ValueError("Snapshots must have matching roots and increasing timestamps")
 
     def unambiguous(report, name):

@@ -69,6 +69,38 @@ def test_real_partial_scan_is_incomparable(samples):
     assert any(not row["comparable"] for row in growth(before, partial)["roots"].values())
 
 
+@pytest.mark.parametrize("side", [0, 1])
+def test_out_of_range_device_on_unscanned_peer_rejected(tmp_path, side):
+    roots = {name: tmp_path / name for name in ("controller", "other")}
+    for path in roots.values():
+        path.mkdir()
+    source = roots["controller"] / "data"
+    source.write_bytes(b'a' * 8192)
+    before = snapshot(roots, maximum_entries=1 if side == 0 else 10)
+    source.write_bytes(b'b' * 16384)
+    after = snapshot(roots, maximum_entries=1 if side == 1 else 10)
+    after["at"] = before["at"] + 10
+
+    partial = (before, after)[side]["roots"]
+    peer = partial["other"]
+    assert partial["controller"]["complete"]
+    assert not peer["complete"] and peer["entries"] == 0
+    assert peer["device"] == partial["controller"]["device"]
+    assert growth(before, after)["roots"]["controller"]["bytes_per_second"] is None
+
+    peer["device"] = 1 << 64
+    with pytest.raises(ValueError, match="device"):
+        growth(before, after)
+
+
+def test_largest_stat_device_is_valid(samples):
+    _, before, after = samples
+    for sample in (before, after):
+        for row in sample["roots"].values():
+            row["device"] = (1 << 64) - 1
+    assert growth(before, after)["roots"]["controller"]["comparable"]
+
+
 @pytest.mark.parametrize("field,value", [
     ("schema", True), ("schema", 2), ("at", True), ("at", float('nan')),
     ("at", float('inf')), ("complete", 1), ("roots", []), ("roots", {}),
@@ -78,6 +110,33 @@ def test_invalid_snapshot_rejected(samples, field, value):
     after[field] = value
     with pytest.raises(ValueError):
         growth(before, after)
+
+
+@pytest.mark.parametrize("side", [0, 1])
+@pytest.mark.parametrize("duration", [
+    -1, True, "1.0", None, float("nan"), float("inf"), float("-inf"),
+    pytest.param(10 ** 400, id="overflowing-int"),
+])
+def test_invalid_scan_duration_rejected(samples, side, duration):
+    _, before, after = samples
+    (before, after)[side]["scan_seconds"] = duration
+    with pytest.raises(ValueError, match="scan_seconds"):
+        growth(before, after)
+
+
+@pytest.mark.parametrize("side", [0, 1])
+def test_missing_scan_duration_rejected(samples, side):
+    _, before, after = samples
+    del (before, after)[side]["scan_seconds"]
+    with pytest.raises(ValueError, match="scan_seconds"):
+        growth(before, after)
+
+
+def test_nonnegative_scan_durations_are_valid(samples):
+    _, before, after = samples
+    before["scan_seconds"] = 0
+    after["scan_seconds"] = 3600.5
+    assert growth(before, after)["elapsed_seconds"] == 10
 
 
 @pytest.mark.parametrize("field,value", [
