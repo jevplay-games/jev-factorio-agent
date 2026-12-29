@@ -77,3 +77,46 @@ def test_invalid_lab_quantity_discards_science_slice_and_keeps_burner():
     state.factory['entities']['utility:lab']['input']['green'] = float('nan')
     state.factory['entities']['burner'] = machine('boiler', unit_number=99, fuel={})
     assert horizon_demands(state, data, 'rocket_launch', 'coal', 3) == {'coal': 50}
+
+
+@pytest.mark.parametrize('field', ['lab', 'input'])
+def test_missing_lab_or_input_preserves_burner_demand(field):
+    state, data = science_state()
+    if field == 'lab':
+        state.factory['entities']['utility:lab'] = None
+    else:
+        state.factory['entities']['utility:lab']['input'] = None
+    state.factory['entities']['burner'] = machine('boiler', unit_number=99, fuel={})
+    assert horizon_demands(state, data, 'rocket_launch', 'coal', 3) == {'coal': 50}
+
+
+@pytest.mark.parametrize('count,second_amount', [(10**1000, 1), (10**200, 10**200)])
+def test_unrepresentable_count_or_product_discards_entire_slice(count, second_amount):
+    state, data = science_state()
+    data.technologies['study']['count'] = count
+    data.technologies['study']['ingredients'][1]['amount'] = second_amount
+    assert horizon_demands(state, data, 'rocket_launch', 'green', 2) == {'green': 2}
+
+
+def test_fractional_second_pack_stock_discards_entire_slice():
+    state, data = science_state()
+    state.factory['entities']['utility:lab']['input']['green'] = 99.5
+    assert horizon_demands(state, data, 'rocket_launch', 'green', 2) == {'green': 2}
+    state.factory['entities']['utility:lab']['input']['green'] = 99.0
+    demands = horizon_demands(state, data, 'rocket_launch', 'green', 2)
+    assert demands == {'green': 2, 'red': 40}
+    assert all(type(value) is int for value in demands.values())
+
+
+@pytest.mark.parametrize('row', [
+    {'name': 'green', 'amount': 1, 'type': 'fluid'},
+    {'name': 'green', 'amount': 1.5},
+    {'name': 'green', 'amount': 1, 'probability': .5},
+    {'name': 'green', 'amount': 1, 'amount_min': 1},
+    {'name': 'red', 'amount': 1},
+    {'name': 'red', 'amount': 3},
+])
+def test_invalid_second_pack_discards_entire_slice(row):
+    state, data = science_state()
+    data.technologies['study']['ingredients'][1] = row
+    assert horizon_demands(state, data, 'rocket_launch', 'green', 2) == {'green': 2}

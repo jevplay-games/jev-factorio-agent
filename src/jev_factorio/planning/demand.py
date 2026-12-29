@@ -194,7 +194,8 @@ def horizon_demands(snapshot, catalog, goal: str, item: str, amount: int) -> dic
                 and 0 <= progress <= 1):
             count = tech.get('count')
             ingredients = tech.get('ingredients')
-            if (type(count) is int and count > 0 and isinstance(ingredients, list)
+            if (type(count) is int and count > 0 and math.isfinite(count)
+                    and isinstance(ingredients, list)
                     and isinstance(factory.get('entities', {}), dict)):
                 bounded = ingredients[:8]
                 lab = factory.get('entities', {}).get('utility:lab', {})
@@ -202,20 +203,36 @@ def horizon_demands(snapshot, catalog, goal: str, item: str, amount: int) -> dic
                 pending = {}
                 valid = isinstance(stock, dict)
                 for ingredient in bounded:
-                    if not isinstance(ingredient, dict):
+                    if not valid or not isinstance(ingredient, dict):
                         valid = False
                         break
                     name, pack_amount = ingredient.get('name'), ingredient.get('amount')
-                    if (not isinstance(name, str) or not name or type(pack_amount) not in {int, float}
-                            or not math.isfinite(pack_amount) or pack_amount <= 0):
+                    if (not isinstance(name, str) or not name or name in pending
+                            or ingredient.get('type', 'item') != 'item'
+                            or type(pack_amount) is not int or pack_amount <= 0
+                            or not math.isfinite(pack_amount)
+                            or any(ingredient.get(key) is not None for key in (
+                                'amount_min', 'amount_max', 'shared_probability', 'percent_spoiled',
+                                'quality_min', 'quality_max', 'quality_change'))
+                            or any(ingredient.get(key) is not None and
+                                   (type(ingredient[key]) not in {int, float} or
+                                    ingredient[key] != expected)
+                                   for key, expected in (('probability', 1),
+                                       ('independent_probability', 1), ('extra_count_fraction', 0)))):
                         valid = False
                         break
                     have = stock.get(name, 0)
-                    if type(have) not in {int, float} or not math.isfinite(have) or have < 0:
+                    if (type(have) not in {int, float} or not math.isfinite(have)
+                            or have < 0 or have % 1 != 0):
                         valid = False
                         break
-                    remaining = math.ceil(count * (1 - progress) * pack_amount)
-                    pending[name] = min(40, max(0, remaining - have))
+                    units = count * (1 - progress)
+                    product = units * pack_amount
+                    if not math.isfinite(units) or not math.isfinite(product):
+                        valid = False
+                        break
+                    remaining = math.ceil(product)
+                    pending[name] = min(40, max(0, remaining - int(have)))
                 if valid:
                     for name, wanted in pending.items():
                         if wanted:
@@ -224,7 +241,10 @@ def horizon_demands(snapshot, catalog, goal: str, item: str, amount: int) -> dic
         pass  # Optional science lookahead cannot suppress the immediate task.
     if item == 'coal':
         due = {}
-        for role, machine in factory.get('entities', {}).items():
+        entities = factory.get('entities', {})
+        for role, machine in (entities.items() if isinstance(entities, dict) else ()):
+            if not isinstance(machine, dict):
+                continue
             name = machine.get('name', '')
             if (catalog.machines.get(name, {}).get('burner') or name in {
                     'boiler', 'burner-inserter', 'burner-mining-drill'}):
