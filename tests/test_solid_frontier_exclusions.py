@@ -1012,7 +1012,8 @@ def test_capital_continuation_keeps_original_gather_budget(tmp_path):
     assert 'solid_funding_ordinary_frontier_unproven' in funding_history_issues(initial, rows, final)
 
 
-def test_ordinary_gather_recompiled_after_rejected_capital_keeps_remainder(monkeypatch):
+@pytest.mark.parametrize('failures', [1, 2])
+def test_ordinary_gather_recompiled_after_rejected_capital_keeps_base_budget(monkeypatch, failures):
     from jev_factorio.planning import capital
     from jev_factorio.planning.ready_work import ReadyWorkPlanner
     from test_capital_investments import Backend, make_loop, offer, scenario
@@ -1027,13 +1028,53 @@ def test_ordinary_gather_recompiled_after_rejected_capital_keeps_remainder(monke
     loop.memory.event('gather_partial_progress', session_id=state.session_id, plan=original.to_dict(),
                       step_index=0, observed_inventory=1, tick=state.tick, started_tick=1,
                       attempt_id='partial')
-    loop.memory.failures[original.id] = 2
+    loop.memory.failures[original.id] = failures
     state.inventory['stone'] = 1
     remaining = ReadyWorkPlanner(catalog, state, loop.target)._need('stone', 4)
     monkeypatch.setattr(ReadyWorkPlanner, 'candidates', lambda self: [remaining])
 
     plans, _ = loop._work_candidates(state)
-    assert [plan.id for plan in plans] == [original.id + ':remainder-quantity:3']
+    assert [plan.id for plan in plans] == ([original.id] if failures == 1 else [])
+
+
+def test_recompiled_gather_replay_current_and_legacy(tmp_path, monkeypatch):
+    from jev_factorio.planning import capital
+    from jev_factorio.planning.ready_work import ReadyWorkPlanner
+    from test_capital_investments import offer, scenario
+    from test_factory import snapshot
+    from test_solid_funding_background_terminal import background_loop
+
+    catalog, world = scenario()
+    stale = offer(catalog, world)
+    loop, backend = background_loop(tmp_path, target='rocket_launch')
+    loop.catalog = catalog
+    backend.state.factory['research'] = ''
+    backend.state.nearby_resources['stone'] = 4
+    backend.state.factory['fair_resource_targets']['stone'] = snapshot().factory['fair_resource_targets']['stone']
+    base = ReadyWorkPlanner(catalog, backend.state, loop.target)._need('stone', 4)
+    loop.memory.event('gather_partial_progress', session_id=backend.state.session_id, plan=base.to_dict(),
+                      step_index=0, observed_inventory=1, tick=backend.state.tick, started_tick=1,
+                      attempt_id='partial')
+    loop.memory.failures.update({base.id: 1, stale.materials[capital.MARKER]['spec']['key']: 2})
+    backend.state.inventory['stone'] = 1
+    remaining = ReadyWorkPlanner(catalog, backend.state, loop.target)._need('stone', 4)
+    monkeypatch.setattr(ReadyWorkPlanner, 'candidates', lambda self: [remaining])
+    loop._compile_candidates = lambda state: ([stale], '')
+    initial = asdict(loop.memory)
+    record = loop.step()
+    final = asdict(loop.memory)
+    assert record['decision']['plan_id'] == base.id
+    d = record['planning_diagnostics']
+    assert d['capital_recompiled_gather_ids'] == [base.id]
+    assert not funding_history_issues(initial, [record], final)
+    definition = next(e['definition'] for e in record['history'] if e['kind'] == 'plan_committed')
+    assert not _ordinary_frontier_matches(record, definition, {base.id: 2}, {}, {}, None)
+    del d['capital_recompiled_gather_ids']
+    assert funding_history_issues(initial, [record], final)
+    d['schema'] = 1
+    assert not funding_history_issues(initial, [record], final)
+    record['state']['factory']['fair_resource_targets']['stone']['position']['x'] += 1
+    assert funding_history_issues(initial, [record], final)
 
 
 @pytest.mark.parametrize('mode', ['running', 'complete_on_dispatch', 'research_wait', 'research_probe'])

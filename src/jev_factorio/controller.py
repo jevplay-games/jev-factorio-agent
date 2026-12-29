@@ -4297,6 +4297,7 @@ class HierarchicalLoop(AgentLoop):
             # the same capital intent, deadline and cost filters as normal work.
             self._source_reevaluation_planning = blocked_reevaluation
             snapshot._capital_frontier_gather = None
+            snapshot._capital_recompiled_gather_ids = []
             try:
                 with phase("planning", self._diagnostic_trace):
                     plans, blocker = self._trace.call(
@@ -4324,6 +4325,9 @@ class HierarchicalLoop(AgentLoop):
             }
             if snapshot._capital_frontier_gather is not None:
                 self._planning_diagnostics["capital_frontier_gather"] = snapshot._capital_frontier_gather
+            recompiled = [p.id for p in generated if p.id in snapshot._capital_recompiled_gather_ids]
+            if recompiled:
+                self._planning_diagnostics["capital_recompiled_gather_ids"] = list(dict.fromkeys(recompiled))
             if self._trace.enabled:
                 self._trace.emit("candidate_set_filtered", {
                     **deepcopy(self._planning_diagnostics), "filter": "existing_plan_failure_budget"})

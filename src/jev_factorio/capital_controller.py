@@ -286,7 +286,7 @@ def frontier(loop, snapshot):
         planner = current_planner()
         planner._economic_acquiring = True
         try:
-            ordinary = [loop._gather_remainder_plan(p, snapshot) for p in planner.candidates()]
+            ordinary = list(planner.candidates())
             ordinary = [p for p in ordinary if feasible(p)]
             tracked = getattr(loop, '_tracked_plan', None)
             if tracked:
@@ -295,6 +295,8 @@ def frontier(loop, snapshot):
             for candidate in [*ordinary, *safe]:
                 retained.setdefault(candidate.id, candidate)
             safe = list(retained.values())
+            snapshot._capital_recompiled_gather_ids = [p.id for p in ordinary
+                if p.steps[0].action == 'factory_gather']
         finally:
             planner._economic_acquiring = False
     # Preserve native binding and urgent power/burner maintenance.

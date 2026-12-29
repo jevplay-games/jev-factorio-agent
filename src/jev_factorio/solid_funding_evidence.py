@@ -452,7 +452,8 @@ def _capital_gather_bound(snapshot, plan_id, marker, investment):
 
 
 def _gather_identity_matches(record, plan_id, selected, history, session_id, *,
-                             deferred=False, legacy_background=False, late_capital=False):
+                             deferred=False, legacy_background=False, late_capital=False,
+                             recompiled_capital=False):
     """Recover the base gather before accepting its failure-budget identity."""
     from .planning.decision_support import _position
     from .planning.factory import FactoryPlanner
@@ -497,8 +498,8 @@ def _gather_identity_matches(record, plan_id, selected, history, session_id, *,
                 or not _same(selected.steps[0].parameters, step.parameters)):
             return False
         gather = replace(selected, id=base_id)
-    if late_capital:
-        return (not deferred and plan_id == base_id and resource in snapshot.nearby_resources
+    if late_capital or recompiled_capital:
+        return ((not deferred or recompiled_capital) and plan_id == base_id and resource in snapshot.nearby_resources
                 and step.allowed(snapshot) and not step.satisfied(snapshot)
                 and (plan_id != selected.id or not selected.steps[0].costs))
     # Old background controllers bypassed remainder compilation.
@@ -588,6 +589,15 @@ def _ordinary_frontier_matches(record: dict, definition: dict, budgets: dict,
     floor_states = {}
 
     selected = Plan.from_dict(definition)
+    recompiled = diagnostics.get('capital_recompiled_gather_ids', [])
+    if (not isinstance(recompiled, list)
+            or any(not isinstance(value, str) or value not in generated
+                   or ':remainder-quantity:' in value or not value.startswith('factory:factory_gather:')
+                   for value in recompiled)
+            or len(set(recompiled)) != len(recompiled)
+            or recompiled and (selected.goal != 'rocket_launch'
+                               or record.get('factory_scheduling') != 'ready-work')):
+        return False
     capital_gather_id = None
     selected_marker = (selected.materials or {}).get('capital_investment')
     origin = diagnostics.get('capital_frontier_gather')
@@ -631,11 +641,20 @@ def _ordinary_frontier_matches(record: dict, definition: dict, budgets: dict,
 
     def budget_matches(plan_id, rejected=None):
         late_capital = plan_id == capital_gather_id
+        recompiled_capital = (plan_id in recompiled or diagnostics['schema'] == 1
+                              and selected.goal == 'rocket_launch'
+                              and record.get('factory_scheduling') == 'ready-work'
+                              and not (record.get('background_work') is True
+                                       and (record['state']['factory'].get('research')
+                                            or diagnostics.get('independent_research_gather_ids')))
+                              and plan_id.startswith('factory:factory_gather:')
+                              and ':remainder-quantity:' not in plan_id)
         if ((late_capital or ':remainder-quantity:' in plan_id or plan_id in partial_bases or plan_id in deferred)
                 and not _gather_identity_matches(record, plan_id, selected, history, session_id,
                                                  deferred=plan_id in deferred,
                                                  legacy_background=background_active,
-                                                 late_capital=late_capital)):
+                                                 late_capital=late_capital,
+                                                 recompiled_capital=recompiled_capital)):
             return False
         direct = _budget(budgets, plan_id)
         if direct is None:
