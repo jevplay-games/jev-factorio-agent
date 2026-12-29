@@ -110,9 +110,18 @@ trees without a unit number. Discovery remains limited to generated terrain.
 
 Older checkpoint steps without a site can still be loaded and pending attempts
 remain subject to normal reconciliation. An unbound step cannot initiate a new
-wood dispatch and must be replanned. Coal, ore and stone retain their existing
-gather contracts and coal journal lifecycle; their site binding remains separate
-work. This contract does not replace session, actor, reach or native checks.
+wood dispatch and must be replanned.
+
+### Native ore and stone gathering
+
+Iron ore, copper ore and stone use the same site identity and replacement rules
+as wood. The prototype must match the resource. Each step keeps its planned
+quantity (up to 50 from the planner), inventory target and failure ID. When
+available, fresh insertable headroom must cover the whole request. Depletion
+cannot redirect a bound gather to another node; partial progress goes through
+normal observation and reconciliation. Legacy steps remain readable for pending
+work and question replay but cannot dispatch without replanning. Session, actor,
+source and reach checks still apply. Coal and its journal lifecycle are unchanged.
 
 ### Native item transfers
 

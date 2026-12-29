@@ -190,7 +190,8 @@ def test_sole_current_iron_ore_prerequisite_has_bounded_level_one_benefit_cue():
                                        'item:iron-plate'))
     step = plan.steps[0]
     assert step.action == 'factory_gather'
-    assert step.parameters == {'resource': 'iron-ore', 'quantity': 6}
+    assert step.parameters == {'resource': 'iron-ore', 'quantity': 6,
+                               'site': state.factory['fair_resource_targets']['iron-ore']}
     support = scheduling_context(state, data, [plan], 'rocket_launch')
     row = support['candidate_evidence'][plan.id]
     assert row['raw_prerequisite']['planner_item_path'] == [
@@ -579,7 +580,8 @@ def _native_target_gather_plan(target=5, quantity=5, *, scope='immediate'):
     step = Step(
         action='factory_gather', effect='inventory', item='coal', threshold=target,
         timeout_ticks=18000,
-        parameters={'resource': 'coal', 'quantity': quantity},
+        parameters={'resource': 'coal', 'quantity': quantity,
+                    'site': deepcopy(state.factory['fair_resource_targets']['coal'])},
     )
     plan = Plan(
         id=f'factory:factory_gather:coal:{quantity}', goal='rocket_launch',
@@ -643,26 +645,37 @@ def test_native_direct_target_gather_is_only_conditional_inventory_closure():
         'low_benefit_confidence']
 
 
-def test_direct_wood_target_requires_the_same_tree_for_forecast_and_judgment():
+@pytest.mark.parametrize('resource', ['wood', 'iron-ore', 'copper-ore', 'stone'])
+def test_direct_target_requires_the_same_site_for_forecast_and_judgment(resource):
+    name = 'tree-01' if resource == 'wood' else resource
     state, data, template = _native_target_gather_plan(target=1, quantity=1)
-    state.nearby_resources['wood'] = 3
-    state.factory['fair_resource_targets']['wood'] = {
-        'name': 'tree-01', 'surface_index': 1, 'position': {'x': 3, 'y': 0},
+    state.nearby_resources[resource] = 3
+    state.factory['fair_resource_targets'][resource] = {
+        'name': name, 'surface_index': 1, 'position': {'x': 3, 'y': 0},
     }
-    state.factory['inventory_insertable']['wood'] = 10
-    state.factory['inventory_insertable_evidence']['items']['wood'] = 10
-    plan = FactoryPlanner(data, state, 'rocket_launch')._need('wood', 1)
-    template.materials['local_objective']['item'] = 'wood'
+    state.factory['inventory_insertable'][resource] = 10
+    state.factory['inventory_insertable_evidence']['items'][resource] = 10
+    plan = FactoryPlanner(data, state, 'rocket_launch')._need(resource, 1)
+    template.materials['local_objective']['item'] = resource
     plan = replace(plan, materials=template.materials)
     context = {'facts': state.for_jev(),
                **scheduling_context(state, data, [plan], 'rocket_launch')}
     proof = context['candidate_evidence'][plan.id]['local_target_completion_evidence']
-    assert proof['fair_target_name'] == 'tree-01'
+    assert proof['fair_target_name'] == name
     hint = 'only if a fresh native inventory observation confirms the target threshold'
     _, questions, _ = question_batch(context, [plan])
     assert hint in questions[plan.id + '/benefit']['instructions']
 
-    state.factory['fair_resource_targets']['wood']['position']['x'] += 1
+    if resource != 'wood':
+        # Saved two-stage questions must still reconstruct with the old step
+        # shape, but the same unbound step cannot initiate a new gather.
+        legacy_step = replace(plan.steps[0], parameters={'resource': resource, 'quantity': 1})
+        legacy = replace(plan, steps=(legacy_step,))
+        assert not legacy_step.allowed(state)
+        _, saved_questions, _ = question_batch(context, [legacy])
+        assert saved_questions == questions
+
+    state.factory['fair_resource_targets'][resource]['position']['x'] += 1
     row = candidate_evidence(state, data, [plan])[plan.id]
     assert row['local_target_completion_evidence'] is None
     assert row['gather_start_evidence']['fair_target_identity_observed'] is False
@@ -1004,7 +1017,8 @@ def test_new_owned_copper_furnace_requests_bounded_startup_coal_with_current_evi
     path = ('item:lab', 'item:copper-plate')
     plan = planner._fuel(role, path)
     assert plan.steps[0].action == 'factory_gather'
-    assert plan.steps[0].parameters == {'resource': 'coal', 'quantity': 5}
+    assert plan.steps[0].parameters == {'resource': 'coal', 'quantity': 5,
+                                        'site': state.factory['fair_resource_targets']['coal']}
     assert plan.steps[0].threshold == 5
     assert plan.materials['fuel_prerequisite']['source_unit'] == 2546
     row = candidate_evidence(state, data, [plan])[plan.id]

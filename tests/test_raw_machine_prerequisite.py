@@ -17,7 +17,8 @@ def case():
     data.recipes['iron-gear-wheel'] = recipe('iron-gear-wheel', {'iron-plate': 2})
     state.factory['entities']['recipe:copper-plate'] = machine(output={}, fuel={'coal': 4})
     plan = ReadyWorkPlanner(data, state, 'rocket_launch')._need('lab', 1)
-    assert plan.steps[0].parameters == {'resource': 'stone', 'quantity': 5}
+    assert plan.steps[0].parameters == {'resource': 'stone', 'quantity': 5,
+                                        'site': state.factory['fair_resource_targets']['stone']}
     return state, data, plan
 
 

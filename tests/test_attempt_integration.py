@@ -43,7 +43,8 @@ def test_supervisor_preserves_attempt_evidence_during_repair(tmp_path, change):
         def _compile_candidates(self, snapshot):
             return [Plan("repair-attempt-evidence", "stockpile_fuel", "Build valid attempt history", (
                 Step("factory_gather", "inventory", "iron-ore", 5,
-                     parameters={"resource": "iron-ore", "quantity": 5}),
+                     parameters={"resource": "iron-ore", "quantity": 5,
+                                 "site": snapshot.factory["fair_resource_targets"]["iron-ore"]}),
                 Step("factory_wait", "inventory", "iron-plate", 1000,
                      timeout_ticks=1800),
             ))], ""

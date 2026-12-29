@@ -33,7 +33,8 @@ def test_stocked_owned_furnace_offers_current_ore_instead_of_47_coal():
     state, data = owned_furnace(fuel=3)
     _, plan = next_iron_step(state, data)
     assert plan.steps[0].action == 'factory_gather'
-    assert plan.steps[0].parameters == {'resource': 'iron-ore', 'quantity': 10}
+    assert plan.steps[0].parameters == {'resource': 'iron-ore', 'quantity': 10,
+                                        'site': state.factory['fair_resource_targets']['iron-ore']}
     assert plan.steps[0].threshold == 10
     assert 'fuel_service' not in (plan.materials or {})
     # This advances only an ore prerequisite. It is no output or fuel guarantee.
@@ -45,7 +46,8 @@ def test_lab_dependency_keeps_exact_iron_ore_prerequisite_provenance():
     planner = ReadyWorkPlanner(data, state, 'rocket_launch')
     planner._set_focus('lab', 1)
     plan = planner._need('iron-plate', 10, ('item:lab', 'item:electronic-circuit'))
-    assert plan.steps[0].parameters == {'resource': 'iron-ore', 'quantity': 10}
+    assert plan.steps[0].parameters == {'resource': 'iron-ore', 'quantity': 10,
+                                        'site': state.factory['fair_resource_targets']['iron-ore']}
     assert plan.materials['local_objective']['item'] == 'lab'
     assert plan.materials['raw_prerequisite']['planner_item_path'] == [
         'lab', 'electronic-circuit', 'iron-plate', 'iron-ore']
@@ -55,7 +57,8 @@ def test_exhausted_owned_furnace_uses_due_group_not_50_coal_bulk_trip():
     state, data = owned_furnace(fuel=0)
     _, plan = next_iron_step(state, data)
     assert plan.steps[0].action == 'factory_gather'
-    assert plan.steps[0].parameters == {'resource': 'coal', 'quantity': 5}
+    assert plan.steps[0].parameters == {'resource': 'coal', 'quantity': 5,
+                                        'site': state.factory['fair_resource_targets']['coal']}
     service = plan.materials['fuel_service']
     assert service['combined_deficit'] == service['acquisition_target'] == 5
     assert service['reserve'] == 0

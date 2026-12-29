@@ -111,7 +111,8 @@ def test_generic_planner_and_ledger_do_not_spend_uncollected_trial_inventory():
     assert ledger.collectible.get('iron-plate', 0) == 0
     plan = FactoryPlanner(native_catalog(), state, 'rocket_launch')._need('iron-plate', 10)
     assert plan.steps[0].parameters.get('role') != 'out:chest'
-    assert allowed('factory_gather', {'resource': 'iron-ore', 'quantity': 10}, state)
+    assert allowed('factory_gather', {'resource': 'iron-ore', 'quantity': 10,
+                                      'site': state.factory['fair_resource_targets']['iron-ore']}, state)
 
 
 @pytest.mark.parametrize('change', [

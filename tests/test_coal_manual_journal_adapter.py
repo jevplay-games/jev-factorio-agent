@@ -11,38 +11,56 @@ from jev_factorio.backends.native_attachment import prepare_install_command
 from jev_factorio.factory_contract import validate_command
 
 
-def factory(attachment=None):
+SITE = {'name': 'coal', 'surface_index': 1, 'position': {'x': 1, 'y': 2}}
+GATHER = {'resource': 'coal', 'quantity': 3, 'site': SITE}
+JOURNALED = {**GATHER, 'receipt': 'manual-coal-1'}
+
+
+def attachment():
+    source = files('jev_factorio').joinpath('lua/coal_manual_journal_v1.lua').read_bytes()
+    return {'modules': {'coal_manual_journal_v1': True},
+            'native_installation': {'profile': False,
+                'assets': {'coal_manual_journal_v1': hashlib.sha256(source).hexdigest()}}}
+
+
+def factory(attachment=None, *, delta=3):
     calls = []
-    backend = SimpleNamespace(_resources={'coal': {'x': 1, 'y': 2}},
-                              _native_attachment=attachment, _tools={},
-                              _fair=SimpleNamespace(harvest=lambda *args: 3))
+    position = SimpleNamespace(**SITE['position'])
+
+    def harvest(resource, surface, target, quantity, *, receipt):
+        assert target == position
+        calls.append((resource, surface, quantity, receipt))
+        return quantity
+
+    backend = SimpleNamespace(_resources={'coal': position}, _native_attachment=attachment,
+                              _tools={}, _fair=SimpleNamespace(harvest_bound_resource=harvest))
     factory = NativeFactory.__new__(NativeFactory)
     factory.backend = backend
+
     def command(source):
         calls.append(source)
-        if 'coal_manual_journal_v1.finish' in source:
-            return json.dumps({'status': 'complete', 'coal_before': 0, 'coal_after': 3})
-        return ''
+        return json.dumps({'status': 'complete', 'receipt': JOURNALED['receipt'],
+                           'coal_before': 2, 'coal_after': 2 + delta})
+
     factory.command = command
     return factory, calls
 
 
-def test_ordinary_gather_keeps_original_command_and_installs_nothing():
+def test_ordinary_gather_binds_the_site_and_installs_nothing():
     adapter, calls = factory()
-    assert adapter.execute('factory_gather', {'resource': 'coal', 'quantity': 3}) == 'Harvested 3 coal'
-    assert calls == []
+    assert adapter.execute('factory_gather', GATHER) == 'Harvested 3 coal'
+    assert calls == [('coal', 1, 3, None)]
 
 
-def test_explicit_receipt_uses_prequalified_source_and_finishes_once():
-    source = files('jev_factorio').joinpath('lua/coal_manual_journal_v1.lua').read_bytes()
-    attachment = {'modules': {'coal_manual_journal_v1': True},
-                  'native_installation': {'profile': False,
-                      'assets': {'coal_manual_journal_v1': hashlib.sha256(source).hexdigest()}}}
-    adapter, calls = factory(attachment)
-    params = {'resource': 'coal', 'quantity': 3, 'receipt': 'manual-coal-1'}
-    validate_command('factory_gather', params)
-    assert adapter.execute('factory_gather', params) == 'Harvested 3 coal'
-    assert '.begin("manual-coal-1")' in calls[0]
+@pytest.mark.parametrize('delta', [2, 3, 4])
+def test_explicit_receipt_uses_prequalified_source_and_finishes_once(delta):
+    adapter, calls = factory(attachment(), delta=delta)
+    if delta == 3:
+        assert adapter.execute('factory_gather', JOURNALED) == 'Harvested 3 coal'
+    else:
+        with pytest.raises(RuntimeError, match='complete exactly'):
+            adapter.execute('factory_gather', JOURNALED)
+    assert calls[0] == ('coal', 1, 3, 'manual-coal-1')
     assert '.finish("manual-coal-1")' in calls[1]
     assert len(calls) == 2
 
@@ -50,9 +68,22 @@ def test_explicit_receipt_uses_prequalified_source_and_finishes_once():
 def test_absent_attachment_cannot_install_during_gather():
     adapter, calls = factory()
     with pytest.raises(RuntimeError, match='qualified native attachment'):
-        adapter.execute('factory_gather',
-                        {'resource': 'coal', 'quantity': 3, 'receipt': 'manual-coal-1'})
+        adapter.execute('factory_gather', JOURNALED)
     assert calls == []
+
+
+def test_source_change_or_cache_drift_refuses_before_admission():
+    changed = attachment()
+    changed['native_installation']['assets']['coal_manual_journal_v1'] = '0' * 64
+    adapter, calls = factory(changed)
+    with pytest.raises(RuntimeError):
+        adapter.execute('factory_gather', JOURNALED)
+    assert not calls
+    adapter, calls = factory(attachment())
+    adapter.backend._resources['coal'].x += 1
+    with pytest.raises(ValueError, match='coordinate'):
+        adapter.execute('factory_gather', JOURNALED)
+    assert not calls
 
 
 def test_journal_installer_has_exact_source_receipt_and_cannot_reinstall_on_attach():
@@ -68,8 +99,7 @@ def test_journal_installer_has_exact_source_receipt_and_cannot_reinstall_on_atta
 def test_attached_runtime_without_versioned_journal_rejects_before_gather():
     adapter, calls = factory({'modules': {'coal_manual_journal_v1': False}})
     with pytest.raises(RuntimeError, match='not installed'):
-        adapter.execute('factory_gather',
-                        {'resource': 'coal', 'quantity': 3, 'receipt': 'manual-coal-1'})
+        adapter.execute('factory_gather', JOURNALED)
     assert calls == []
 
 

@@ -9,10 +9,13 @@ from jev_factorio.telemetry import make_attempt
 from test_background_work import ReceiptBackend, controller
 
 
+ORE_SITE = {"name": "iron-ore", "surface_index": 1, "position": {"x": 0, "y": 0}}
+
+
 def gather(goal, quantity=20, identity="gather-iron"):
     return Plan(identity, goal, "Gather ore", (Step(
         "factory_gather", "inventory", "iron-ore", 20,
-        parameters={"resource": "iron-ore", "quantity": quantity}),))
+        parameters={"resource": "iron-ore", "quantity": quantity, "site": ORE_SITE}),))
 
 
 def resumed(backend, tmp_path):
@@ -66,7 +69,7 @@ def test_public_partial_gathers_survive_reload_with_paid_craft(tmp_path, monkeyp
     del loop.memory.failures[original.id + ":remainder-quantity:13"]
     record = loop.step()
     assert record["action"] == "factory_gather"
-    assert backend.calls[-1] == ("factory_gather", {"resource": "iron-ore", "quantity": 13})
+    assert backend.calls[-1] == ("factory_gather", {"resource": "iron-ore", "quantity": 13, "site": ORE_SITE})
     assert loop.memory.failures[original.id] == 2
     assert loop.memory.background_job == job
 

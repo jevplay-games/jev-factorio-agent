@@ -7,6 +7,19 @@ from jev_factorio.jev_client import MockJevClient
 from jev_factorio.judgments import question_batch, select_plan
 from jev_factorio.planning.decision_support import scheduling_context
 from test_mining_outposts import native_direct_parent_demand_plans
+from test_outpost_objective_binding import frontier
+
+
+def test_replanned_v39_copper_gather_keeps_observed_site():
+    snapshot, loop, state, parent, gather = frontier(legacy=False)
+    expected = {'resource': 'copper-ore', 'quantity': 50,
+                'site': state['facts']['factory']['fair_resource_targets']['copper-ore']}
+    assert gather.steps[0].parameters == expected
+    assert gather.steps[0].allowed(snapshot)
+    packet, _, offered = question_batch(state, [parent, gather], max_bytes=48000)
+    assert offered == [parent, gather]
+    assert packet['candidate_plans'][gather.id]['steps'][0]['parameters'] == expected
+    assert loop.backend.calls == []
 
 
 class DirectChoice(MockJevClient):
@@ -67,7 +80,8 @@ def test_direct_gather_selection_and_authorization(reverse, case):
         assert selected is direct and selected.to_dict() == before_direct
         step = selected.steps[0]
         assert step.action == 'factory_gather' and step.item == 'iron-ore'
-        assert step.parameters == {'resource': 'iron-ore', 'quantity': 41}
+        assert step.parameters == {'resource': 'iron-ore', 'quantity': 41,
+                                   'site': state.factory['fair_resource_targets']['iron-ore']}
         assert step.threshold == 41 and step.allowed(state) and not step.satisfied(state)
         assert selected.materials['local_objective'] == {
             'item': 'pipe', 'inventory_target': 41, 'ultimate_goal': 'rocket_launch'}

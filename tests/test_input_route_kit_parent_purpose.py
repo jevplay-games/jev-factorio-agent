@@ -48,7 +48,8 @@ def test_native047_one_ore_keeps_bounded_kit_and_science_parent_distinct():
     state, catalog, plan, _ = captured()
     step = plan.steps[0]
     assert step.action == 'factory_gather' and step.item == 'iron-ore'
-    assert step.threshold == 1 and step.parameters == {'resource': 'iron-ore', 'quantity': 1}
+    assert step.threshold == 1 and step.parameters == {'resource': 'iron-ore', 'quantity': 1,
+                                                       'site': state.factory['fair_resource_targets']['iron-ore']}
     batch = context(state, catalog, plan)
     assert batch['local_objective']['primary_target'] == {
         'item': 'burner-inserter', 'inventory_target': 1, 'ultimate_goal': 'rocket_launch'}

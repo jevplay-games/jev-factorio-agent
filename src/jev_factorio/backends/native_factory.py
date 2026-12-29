@@ -7,7 +7,7 @@ from importlib.resources import files
 from typing import Any
 from ..iteration_timing import native_io, decode_native, span, request_size
 
-from ..factory_contract import validate_command
+from ..factory_contract import SITE_BOUND_RESOURCES, validate_command
 from ..planning.catalog import Catalog
 from ..state import GameSnapshot
 from ..telemetry import (Trace, phase, validate_transfer_preflight_context,
@@ -162,7 +162,7 @@ class NativeFactory:
         # it only probes cursor selectability, never moving or mining. FairActions walks
         # to the selected entity and checks native reach before mining.
         discovery_radius = generated_radius * 32
-        for resource in ("wood", "coal", "iron-ore", "copper-ore", "stone"):
+        for resource in SITE_BOUND_RESOURCES:
             self.backend._resources.pop(resource, None)
             snapshot.nearby_resources.pop(resource, None)
             observed = self.backend._fair.call(
@@ -455,17 +455,14 @@ class NativeFactory:
             return f"Generated normal map terrain to radius {parameters['radius']} chunks"
         if action == "factory_gather":
             resource = parameters["resource"]
-            if resource == "wood" and "site" not in parameters:
-                raise ValueError("Legacy wood gather requires replanning")
-            position = self.backend._resources[resource]
-            if resource == "wood":
-                site = parameters.get("site")
+            site = parameters.get("site")
+            if resource in SITE_BOUND_RESOURCES and site is None:
+                raise ValueError(f"Legacy {resource} gather requires replanning")
+            position = self.backend._resources.get(resource)
+            if site is not None:
                 expected = site["position"]
-                if position.x != expected["x"] or position.y != expected["y"]:
-                    raise ValueError("Cached wood coordinate conflicts with authorized site")
-                harvested = self.backend._fair.harvest_bound_wood(
-                    site["name"], site["surface_index"], position, parameters["quantity"])
-                return f"Harvested {harvested} wood"
+                if position is None or position.x != expected["x"] or position.y != expected["y"]:
+                    raise ValueError(f"Cached {resource} coordinate conflicts with authorized site")
             receipt = parameters.get("receipt")
             if receipt is not None:
                 attachment = getattr(self.backend, '_native_attachment', None)
@@ -473,14 +470,27 @@ class NativeFactory:
                     raise RuntimeError('Journaled coal gather requires a qualified native attachment')
                 from .native_attachment import require_asset
                 require_asset(attachment, 'coal_manual_journal_v1')
-                self.command('storage.coal_manual_journal_v1.begin(' + json.dumps(receipt) + ')')
-            harvested = self.backend._fair.harvest(resource, position, parameters["quantity"])
+            fair = self.backend._fair
+            if site is None:
+                harvested = fair.harvest(resource, self.backend._resources[resource], parameters["quantity"])
+            elif resource == "wood":
+                harvested = fair.harvest_bound_wood(
+                    site["name"], site["surface_index"], position, parameters["quantity"])
+            else:
+                harvested = fair.harvest_bound_resource(
+                    resource, site["surface_index"], position, parameters["quantity"],
+                    receipt=receipt)
             if receipt is not None:
+                if type(harvested) is not int or harvested < parameters["quantity"]:
+                    raise RuntimeError("Incomplete native coal gather; journal remains pending")
                 result = decode_native(self.command(
                     'rcon.print(helpers.table_to_json(storage.coal_manual_journal_v1.finish('
                     + json.dumps(receipt) + ')))'))
                 if (not isinstance(result, dict) or result.get('status') != 'complete'
-                        or result.get('coal_after', 0) - result.get('coal_before', 0) != harvested):
+                        or result.get('receipt') != receipt
+                        or type(result.get('coal_before')) is not int
+                        or type(result.get('coal_after')) is not int
+                        or result['coal_after'] - result['coal_before'] != harvested):
                     raise RuntimeError('Native coal gather journal did not complete exactly')
             return f"Harvested {harvested} {resource}"
         if action == "factory_craft":
