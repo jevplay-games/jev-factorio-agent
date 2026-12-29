@@ -40,6 +40,22 @@ def test_ordinary_progress_does_not_request_a_fully_stocked_pack():
     assert horizon_demands(state, data, 'rocket_launch', 'green', 2) == {'green': 20}
 
 
+@pytest.mark.parametrize('count,amount,progress,stock', [
+    (10**18, 1, 0.6, 400000000000000000),
+    (2**52, 4, 0.5, 2**53),
+])
+def test_oversized_partial_progress_discards_slice_and_keeps_burner(count, amount, progress, stock):
+    state, data = science_state()
+    data.technologies['study']['count'] = count
+    data.technologies['study']['ingredients'] = [
+        {'name': 'other', 'amount': 1}, {'name': 'red', 'amount': amount},
+    ]
+    state.factory['research_progress'] = progress
+    state.factory['entities']['utility:lab']['input'] = {'red': stock}
+    state.factory['entities']['burner'] = machine('boiler', unit_number=99, fuel={})
+    assert horizon_demands(state, data, 'rocket_launch', 'coal', 3) == {'coal': 50}
+
+
 @pytest.mark.parametrize('count,stock,expected', [
     (2**54 + 3, 2**54 + 3, 0),
     (2**54 + 1, 2**54, 1),

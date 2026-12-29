@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from fractions import Fraction
 
 from .materials import quantities
 
@@ -234,10 +233,13 @@ def horizon_demands(snapshot, catalog, goal: str, item: str, amount: int) -> dic
                     if not math.isfinite(units) or not math.isfinite(product):
                         valid = False
                         break
-                    # Keep ordinary progress rounding unless the full bill
-                    # can lose whole packs to float rounding.
+                    # Partial progress is an approximate observation; on large
+                    # bills its rounding error can amount to whole packs.
                     if count * pack_amount > MAX_SAFE_INTEGER:
-                        product = count * pack_amount * (1 - Fraction(progress))
+                        if 0 < progress < 1:
+                            valid = False
+                            break
+                        product = count * pack_amount * (1 - int(progress))
                     remaining = math.ceil(product)
                     pending[name] = min(40, max(0, remaining - int(have)))
                 if valid:
