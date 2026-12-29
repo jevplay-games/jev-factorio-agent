@@ -137,6 +137,38 @@ def test_subclass_equality_cannot_hide_changed_identity_fields(saved_responses, 
         replace(lease, request_identity=identity).recover_result()
 
 
+@pytest.mark.parametrize("consumed", [False, True], ids=["replay", "consumed"])
+@pytest.mark.parametrize("field", [
+    "session_id", "actor_id", "observation_id", "decision_id", "request_id",
+    "request_sha256", "request_payload_sha256",
+])
+def test_string_subclass_cannot_hide_changed_binding(saved_responses, field, consumed):
+    class PermissiveString(str):
+        def __ne__(self, other):
+            return False
+
+    wal, requests, _, save = saved_responses
+    provider, lease, _ = asyncio.run(save("first", 1))
+    if field in {"request_sha256", "request_payload_sha256"}:
+        changed = replace(lease, **{field: PermissiveString("0" * 64)})
+    else:
+        identity = replace(lease.request_identity, **{field: PermissiveString(str(uuid4()))})
+        changed = replace(lease, request_identity=identity)
+
+    if consumed:
+        receipt = wal.consume_response(lease.identity, lease.wal_request, lease.inspect().result_sha256)
+    before = _snapshot(wal, requests, provider)
+    with pytest.raises(ValueError, match="durable WAL request binding"):
+        if consumed:
+            changed.validate_consumed_response(
+                receipt, expected_model=lease.model_id,
+                expected_payload_sha256=lease.request_payload_sha256,
+            )
+        else:
+            changed.recover_result()
+    assert _snapshot(wal, requests, provider) == before
+
+
 def test_saved_responses_cannot_be_swapped_between_same_model_leases(saved_responses):
     wal, requests, _, save = saved_responses
     first, first_lease, _ = asyncio.run(save("first", 1))

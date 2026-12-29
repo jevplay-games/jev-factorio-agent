@@ -28,6 +28,11 @@ from .provider_decision_wal import (
 )
 
 
+def _matches_binding(value: object, expected: str) -> bool:
+    # A str subclass can override comparisons and hide a changed binding.
+    return type(value) is str and value == expected
+
+
 def _copy_json(value: Any) -> Any:
     encoded = json.dumps(value, ensure_ascii=False, allow_nan=False,
                          sort_keys=True, separators=(",", ":"))
@@ -268,15 +273,15 @@ class ProviderDecisionLease:
 
         identity = self.request_identity
         payload_sha256 = wal_request.get("provider_payload_sha256")
-        if (saved.request_sha256 != self.request_sha256
+        if (not _matches_binding(self.request_sha256, saved.request_sha256)
                 or not isinstance(identity, RequestIdentity)
-                or saved.identity.session_id != identity.session_id
-                or saved.identity.actor_id != identity.actor_id
-                or saved.identity.observation_id != identity.observation_id
-                or saved.identity.decision_id != identity.decision_id
-                or saved.identity.request_id != identity.request_id
+                or not _matches_binding(identity.session_id, saved.identity.session_id)
+                or not _matches_binding(identity.actor_id, saved.identity.actor_id)
+                or not _matches_binding(identity.observation_id, saved.identity.observation_id)
+                or not _matches_binding(identity.decision_id, saved.identity.decision_id)
+                or not _matches_binding(identity.request_id, saved.identity.request_id)
                 or type(payload_sha256) is not str
-                or payload_sha256 != self.request_payload_sha256):
+                or not _matches_binding(self.request_payload_sha256, payload_sha256)):
             raise ValueError("Decision lease differs from the durable WAL request binding")
         result = _thaw(saved.result)
         return make_result(
