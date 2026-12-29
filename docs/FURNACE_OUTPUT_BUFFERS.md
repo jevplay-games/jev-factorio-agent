@@ -61,6 +61,8 @@ A separate `buffer_flow` verifier accepts a cell only after a finite native
 observation window has:
 
 - At least three positive chest-growth samples and at least three received items.
+- No more positive samples than the number of 30-tick intervals after the
+  initial baseline sample through the latched proof's last tick.
 - At least 120 normal game ticks between the first and last sample.
 - Continuous sampled conservation of furnace output plus inserter-held output
   plus chest output, allowing only the source's native completed-batch increment.
