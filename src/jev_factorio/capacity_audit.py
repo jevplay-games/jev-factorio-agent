@@ -407,6 +407,47 @@ def _delta(before, after, *, same_epoch=True) -> dict:
     return {'state': 'measured', 'value': after - before}
 
 
+def _quota_setting(value) -> dict:
+    """Keep only the exact visible cpu.max settings needed for comparison."""
+    if not isinstance(value, dict):
+        return {'state': 'unknown'}
+    state = value.get('state')
+    period, quota = value.get('period_us'), value.get('quota_us')
+    if (state == 'finite' and type(quota) is int and quota > 0
+            and type(period) is int and period > 0):
+        return {'state': 'finite', 'quota_us': quota, 'period_us': period}
+    if state == 'unlimited' and quota is None and type(period) is int and period > 0:
+        return {'state': 'unlimited', 'quota_us': None, 'period_us': period}
+    return {'state': 'unknown'}
+
+
+def _quota_interval(previous, current, *, boot_same, has_previous) -> dict:
+    """Compare bounded endpoint settings without implying interval stability."""
+    before = _quota_setting(previous.get('cpu_max')) if has_previous else {'state': 'unknown'}
+    after = _quota_setting(current.get('cpu_max'))
+    reason = None
+    if not has_previous:
+        reason = 'missing_prior'
+    elif boot_same is False:
+        reason = 'boot_changed'
+    elif boot_same is None:
+        reason = 'boot_unknown'
+    elif _same_epoch(previous.get('identity'), current.get('identity')) is False:
+        reason = 'level_replaced'
+    elif _same_epoch(previous.get('identity'), current.get('identity')) is None:
+        reason = 'level_identity_unknown'
+    elif before['state'] == 'unknown' or after['state'] == 'unknown':
+        reason = 'unknown_limit'
+    if reason is not None:
+        state = 'unavailable'
+    elif (before['state'], before.get('quota_us'), before.get('period_us')) == (
+            after['state'], after.get('quota_us'), after.get('period_us')):
+        state = 'observed_equal'
+    else:
+        state = 'changed'
+    return {'state': state, 'reason': reason, 'before': before, 'after': after}
+
+
 def _binding_report(sample: dict) -> dict:
     raw = sample.get('target_binding')
     raw = raw if isinstance(raw, dict) else {}
@@ -485,6 +526,7 @@ def compare_samples(before: dict, after: dict) -> dict:
         first_binding, last_binding, boot_same)
     old = {row['level']: row for row in before['levels']}
     for row in after['levels']:
+        has_previous = row['level'] in old
         previous = old.get(row['level'], {})
         identity_same = _same_epoch(row['identity'], previous.get('identity'))
         level_elapsed = row['sampled_ns'] - previous.get('sampled_ns', row['sampled_ns'])
@@ -496,7 +538,10 @@ def compare_samples(before: dict, after: dict) -> dict:
             same = True
         delta = {key: _delta(previous.get('cpu_stat', {}).get(key), row['cpu_stat'].get(key), same_epoch=same)
                  for key in sorted(CPU_COUNTERS)}
-        levels.append({'level': row['level'], 'cpu_max': row['cpu_max'], 'cpu_stat_delta': delta,
+        levels.append({'level': row['level'], 'cpu_max': row['cpu_max'],
+                       'cpu_max_interval': _quota_interval(
+                           previous, row, boot_same=boot_same, has_previous=has_previous),
+                       'cpu_stat_delta': delta,
                        'elapsed_ns': level_elapsed if level_elapsed > 0 else None,
                        'cpuset_cpu_count': len(row['cpus']) if row['cpus'] is not None else None,
                        'memory_max': row['memory_max'], 'memory_current_bytes': row['memory_current_bytes']})
