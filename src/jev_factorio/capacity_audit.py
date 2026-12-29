@@ -574,7 +574,11 @@ def compare_samples(before: dict, after: dict) -> dict:
                 cpu_delta['total_ticks'] = {'state': 'reset', 'value': None}
         else:
             # Samples predating component retention cannot establish continuity.
-            cpu_delta['total_ticks'] = {'state': 'unknown', 'value': None}
+            # Keep a directly observed aggregate decrease: it proves a reset
+            # even without component history. A nondecreasing aggregate still
+            # cannot prove that no component decreased and was masked by growth.
+            if cpu_delta['total_ticks']['state'] == 'measured':
+                cpu_delta['total_ticks'] = {'state': 'unknown', 'value': None}
     total, steal = cpu_delta['total_ticks']['value'], cpu_delta['steal_ticks']['value']
     steal_ratio = steal / total if total and steal is not None and steal <= total else None
     pressure_delta = {}

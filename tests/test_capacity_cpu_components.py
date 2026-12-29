@@ -1,5 +1,6 @@
 """Synthetic aggregate proc-stat intervals; reports must not expose CPU identities."""
 import json
+import pytest
 
 from jev_factorio.capacity_audit import read_sample, compare_samples
 
@@ -93,6 +94,51 @@ def test_missing_component_and_legacy_samples_are_explicitly_uncertain(tmp_path)
     assert report['proc_cpu_delta']['total_ticks'] == {'state': 'unknown', 'value': None}
     assert report['steal_fraction_of_accounting_ticks'] is None
     assert 'proc_cpu_ids' not in json.dumps(report)
+
+
+@pytest.mark.parametrize('legacy_side', ['first', 'second', 'both'])
+@pytest.mark.parametrize('last, expected_state', [
+    ([90, 10, 20, 90, 0, 0, 0, 6], 'reset'),
+    ([110, 10, 20, 110, 0, 0, 0, 6], 'unknown'),
+    ([100, 10, 20, 99, 0, 0, 0, 6], 'unknown'),
+])
+def test_legacy_component_history_does_not_hide_aggregate_decrease(
+        tmp_path, legacy_side, last, expected_state):
+    before, after, _ = interval(
+        tmp_path, [100, 10, 20, 100, 0, 0, 0, 5], last)
+    if legacy_side in ('first', 'both'):
+        before['proc_stat'].pop('_aggregate_components', None)
+    if legacy_side in ('second', 'both'):
+        after['proc_stat'].pop('_aggregate_components', None)
+
+    report = compare_samples(before, after)
+    assert report['proc_cpu_delta']['total_ticks'] == {
+        'state': expected_state, 'value': None}
+    assert report['proc_cpu_delta']['steal_ticks']['value'] == 1
+    assert report['steal_fraction_of_accounting_ticks'] is None
+    assert report['levels'][0]['cpu_stat_delta']['usage_usec'] == {
+        'state': 'measured', 'value': 0}
+
+
+@pytest.mark.parametrize('boot_evidence, expected_state', [
+    ('changed', 'epoch_changed'),
+    ('missing', 'unknown'),
+])
+def test_legacy_aggregate_reset_obeys_boot_epoch_evidence(
+        tmp_path, boot_evidence, expected_state):
+    before, after, _ = interval(
+        tmp_path, [100, 10, 20, 100, 0, 0, 0, 5],
+        [90, 10, 20, 90, 0, 0, 0, 4],
+        last_boot=456 if boot_evidence == 'changed' else 123)
+    before['proc_stat'].pop('_aggregate_components', None)
+    if boot_evidence == 'missing':
+        after['proc_stat'].pop('boot_epoch', None)
+
+    report = compare_samples(before, after)
+    assert report['proc_cpu_delta']['total_ticks'] == {
+        'state': expected_state, 'value': None}
+    assert report['proc_cpu_delta']['steal_ticks']['state'] == expected_state
+    assert report['steal_fraction_of_accounting_ticks'] is None
 
 
 def test_truncated_aggregate_sample_is_unknown_and_keeps_cgroup_evidence(tmp_path):
