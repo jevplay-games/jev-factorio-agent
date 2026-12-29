@@ -114,9 +114,33 @@ FURNACE = {'unit_number': 1, 'recipe': 'iron-plate', 'role': 'recipe:iron-plate'
            'name': 'stone-furnace', 'products_finished': 8, 'crafting': True}
 
 
+@pytest.mark.parametrize('at, episode', [
+    (800, {'status': 'blocked', 'blocked_since': 990}),
+    (800, {'status': [RAW_MARKER], 'blocked_since': 700}),
+    (800, {'status': 'uncertain', 'blocked_since': False}),
+    (800, {'status': 'crafting', 'blocked_since': -1}),
+    (800, {'status': 'researching'}),
+    (800, {'status': 'smelting', 'blocked_since': None}),
+    (800, {'status': 'progressing', 'blocked_since': 700}),
+    (1001, {'status': 'blocked', 'blocked_since': 1001}),
+])
+def test_bad_block_episode_warns_once_and_restarts_age(at, episode, poll, tmp_path, capsys):
+    previous = {'session_id': 'campaign', 'at': at, 'progress_tick': 80,
+                'last_progress_at': 700, **episode}
+    (tmp_path / 'status.json').write_text(json.dumps(previous))
+    probe = sample(checkpoint_status='blocked', reason='low choice confidence')
+    state = poll(probe)
+    assert state['status'] == 'blocked'
+    assert state['state_error'] and 'stored state' in state['banner']
+    assert state['blocked_since'] == NOW and state['blocked_age_seconds'] == 0
+    assert_visible_warning(state, tmp_path, capsys)
+
+    recovered = poll({**probe, 'at': NOW + 5}, now=NOW + 5)
+    assert not recovered['state_error'] and 'stored state' not in recovered['banner']
+    assert recovered['blocked_since'] == NOW and recovered['blocked_age_seconds'] == 5
+
+
 @pytest.mark.parametrize('retained, current', [
-    ({'status': [RAW_MARKER], 'blocked_since': 900},
-     {'checkpoint_status': 'blocked', 'reason': 'low choice confidence'}),
     ({'craft_progress': {**CRAFT, 'finished': -1, 'last_progress_tick': -1}},
      {'background_craft': CRAFT}),
     ({'research_progress': {'technology': 'automation', 'force_index': 1,
@@ -391,8 +415,12 @@ def test_delayed_restart_cannot_validate_impossible_completion(poll, tmp_path):
     ('native_smelting', 'smelting_progress', {
         'force_index': 1, 'observed_tick': 40, 'machines': [{**FURNACE, 'products_finished': 0}]}),
 ])
-@pytest.mark.parametrize('invalid', ['zero_counter', 'no_earlier_tick', 'after_poll'])
-def test_impossible_advancement_cannot_hide_policy_wait(field, key, baseline, invalid, poll, tmp_path):
+@pytest.mark.parametrize('invalid, at, advanced_at', [
+    ('zero_counter', 999, 998), ('no_earlier_tick', 999, 998),
+    ('after_poll', 999, 1000), ('after_poll', 999, 1001), ('after_poll', 990, 998),
+])
+def test_impossible_advancement_cannot_hide_policy_wait(
+        field, key, baseline, invalid, at, advanced_at, poll, tmp_path):
     if invalid != 'zero_counter':
         if field == 'background_craft':
             baseline = {**CRAFT, 'last_progress_tick': 10 if invalid == 'no_earlier_tick' else 30}
@@ -402,10 +430,9 @@ def test_impossible_advancement_cannot_hide_policy_wait(field, key, baseline, in
                 baseline['progress'] = 0.1
             else:
                 baseline['machines'] = [FURNACE]
-    at = 990 if invalid == 'after_poll' else 999
     previous = poll(sample(at=at, **{field: baseline}), now=at)
     retained = previous[key]
-    retained.get('machines', [retained])[0]['advanced_at'] = 998
+    retained.get('machines', [retained])[0]['advanced_at'] = advanced_at
     (tmp_path / 'status.json').write_text(json.dumps(previous))
     probe = sample(checkpoint_status='blocked', reason='low choice confidence',
                    **{field: {**baseline, 'observed_tick': 41}})

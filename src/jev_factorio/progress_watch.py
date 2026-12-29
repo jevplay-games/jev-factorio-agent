@@ -66,7 +66,7 @@ class _InvalidBaseline(ValueError):
 
 
 def _valid_advancement(stamp, value, tick, reference):
-    return stamp is None or (number(stamp) and 0 <= stamp <= reference + 2
+    return stamp is None or (number(stamp) and 0 <= stamp <= reference
                              and value > 0 and tick > 0)
 
 
@@ -349,7 +349,15 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
               'blocked_age_seconds': None, 'pending': False,
               'automatic_recovery_allowed': False, 'craft_progress': None,
               'research_progress': None, 'smelting_progress': None}
-    if prior and (not valid_prior_at or invalid_stamp
+    prior_status = prior.get('status')
+    since = prior.get('blocked_since')
+    if prior_status in ('blocked', 'uncertain', 'crafting', 'researching', 'smelting'):
+        valid_episode = valid_prior_at and number(since) and 0 <= since <= min(prior_at, now)
+    else:
+        valid_episode = since is None and (
+            'status' not in prior or prior_status in
+            ('unknown', 'progressing', 'no_progress', 'stopped', 'completed'))
+    if prior and (not valid_prior_at or invalid_stamp or not valid_episode
                   or ('rollback_at' in prior and not valid_rollback)
                   or (prior_tick is None and not empty_watermark)
                   or type(rejected) is not bool):
@@ -430,11 +438,7 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
     elif sample.get('owner_alive') is not True or sample.get('child_alive') is not True:
         result.update(status='stopped', reason='controller process unavailable')
     elif status in ('blocked', 'uncertain'):
-        since = prior.get('blocked_since')
-        prior_status = prior.get('status')
-        if (not isinstance(prior_status, str)
-                or prior_status not in ('blocked', 'uncertain', 'crafting', 'researching', 'smelting')
-                or not number(since) or not 0 <= since <= now):
+        if not valid_episode or since is None:
             since = now
         result.update(status=status, reason=(reason or status)[:180] if valid_reason
                       else 'invalid controller reason',
