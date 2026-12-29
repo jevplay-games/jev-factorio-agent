@@ -245,22 +245,21 @@ class ProviderDecisionLease:
                 != saved.result_sha256):
             raise ValueError("Supplied decision record differs from the current WAL response")
 
-        request_identity = RequestIdentity(
-            session_id=saved.identity.session_id,
-            actor_id=saved.identity.actor_id,
-            observation_id=saved.identity.observation_id,
-            decision_id=saved.identity.decision_id,
-            request_id=saved.identity.request_id,
-        )
+        identity = self.request_identity
         payload_sha256 = wal_request.get("provider_payload_sha256")
         if (saved.request_sha256 != self.request_sha256
-                or request_identity != self.request_identity
+                or not isinstance(identity, RequestIdentity)
+                or saved.identity.session_id != identity.session_id
+                or saved.identity.actor_id != identity.actor_id
+                or saved.identity.observation_id != identity.observation_id
+                or saved.identity.decision_id != identity.decision_id
+                or saved.identity.request_id != identity.request_id
                 or type(payload_sha256) is not str
                 or payload_sha256 != self.request_payload_sha256):
             raise ValueError("Decision lease differs from the durable WAL request binding")
         result = _thaw(saved.result)
         return make_result(
-            self.request_identity,
+            identity,
             result["answers"], result["usage"], result["requested_model"],
             result["resolved_model"], payload_sha256,
         )

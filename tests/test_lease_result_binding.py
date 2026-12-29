@@ -55,9 +55,9 @@ def saved_responses(tmp_path):
         )
         return ProviderCircuit(client, tmp_path / f"{actor}-health.json")
 
-    async def save(actor, tick):
+    async def save(actor, tick, identity=None):
         provider = circuit(actor)
-        identity = RequestIdentity(
+        identity = identity or RequestIdentity(
             session_id="session", actor_id=actor, observation_id="observation",
             decision_id=f"decision-{actor}", request_id=str(uuid4()),
         )
@@ -86,6 +86,56 @@ def _snapshot(wal, requests, *providers):
         deepcopy(requests),
         [(file_state(provider.path), deepcopy(provider.state)) for provider in providers],
     )
+
+
+def test_subclass_identity_survives_evaluation_and_replay(saved_responses):
+    class CallerIdentity(RequestIdentity):
+        pass
+
+    wal, requests, circuit, save = saved_responses
+    identity = CallerIdentity("session", "first", "observation", "decision-first")
+    provider, lease, result = asyncio.run(save("first", 1, identity))
+    assert result.identity is identity
+    assert requests == [{"tick": 1}]
+    before = _snapshot(wal, requests, provider)
+
+    async def replay():
+        reopened = circuit("first")
+        try:
+            return await reopened.evaluate_async(
+                {"tick": 1}, QUESTIONS, identity=identity, decision_lease=lease,
+            )
+        finally:
+            await reopened.client.aclose()
+
+    replayed = asyncio.run(replay())
+    assert replayed.identity is identity
+    assert replayed == result
+    assert _snapshot(wal, requests, provider) == before
+
+    consumed = wal.consume_response(lease.identity, lease.wal_request, lease.inspect().result_sha256)
+    checked = []
+    lease.validate_consumed_response(consumed, checked.append)
+    assert checked[0].identity is identity
+
+
+@pytest.mark.parametrize("field", [
+    "session_id", "actor_id", "observation_id", "decision_id", "request_id",
+])
+def test_subclass_equality_cannot_hide_changed_identity_fields(saved_responses, field):
+    class PermissiveIdentity(RequestIdentity):
+        def __eq__(self, other):
+            return isinstance(other, RequestIdentity)
+
+    _, _, _, save = saved_responses
+    _, lease, _ = asyncio.run(save("first", 1))
+    changed = replace(lease.request_identity, **{field: str(uuid4())})
+    identity = PermissiveIdentity(
+        changed.session_id, changed.actor_id, changed.observation_id,
+        changed.decision_id, changed.request_id,
+    )
+    with pytest.raises(ValueError, match="durable WAL request binding"):
+        replace(lease, request_identity=identity).recover_result()
 
 
 def test_saved_responses_cannot_be_swapped_between_same_model_leases(saved_responses):
