@@ -48,6 +48,38 @@ def test_wrong_network_reaches_composed_verification_and_retains_evidence(tmp_pa
     evidence(restored(tmp_path / 'controller.json', before), before)
 
 
+@pytest.mark.parametrize('entity, field', [
+    pytest.param('utility:engine', 'unit_number', id='source-unit'),
+    pytest.param('recipe:copper-cable', 'unit_number', id='target-unit'),
+    pytest.param('utility:lab', 'unit_number', id='donor-target-unit'),
+    pytest.param(None, 'actor_unit', id='actor-unit'),
+    pytest.param(None, 'surface_index', id='surface'),
+    pytest.param(None, 'force_index', id='force'),
+])
+def test_changed_observed_connector_identity_retains_checkpoint(tmp_path, entity, field):
+    loop, before, snapshot = composed(tmp_path)
+    if entity is None:
+        observation = snapshot.factory['acceptance_runtime']
+    else:
+        observation = snapshot.factory['entities'][entity]
+    observation[field] += 1000
+
+    # The same topology and retained pages still attest payment in isolation.
+    step = Plan.from_dict(before.active_plan).steps[0]
+    assert step.satisfied(snapshot)
+    path = tmp_path / 'controller.json'
+    # The composed fixture fails immediately on any gameplay or provider call.
+    with pytest.raises(ValueError, match='(?i)connector'):
+        loop.step()
+
+    after = restored(path, before)
+    assert after.status == 'uncertain'
+    assert after.attempt['observation_error']['stage'] == 'observe'
+    expected = deepcopy(before)
+    expected.attempt['observation_error'] = after.attempt['observation_error']
+    evidence(after, expected)
+
+
 def test_changed_donor_page_rejected_before_credit(tmp_path):
     loop, before, _ = composed(tmp_path)
     donor = next(row for row in loop.backend._factory.routes.values() if row['target'] == 'utility:lab')
