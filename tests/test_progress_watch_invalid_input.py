@@ -774,3 +774,66 @@ def test_bad_poll_time_resets_numeric_advancement(
     assert recovered['status'] == 'progressing' and not recovered['state_error']
     record = recovered[key]
     assert record.get('machines', [record])[0]['advanced_at'] == NOW + 1
+
+
+@pytest.mark.parametrize('bad_tick', [2**53, HUGE])
+def test_oversized_probe_tick_preserves_watermark_and_recovers(bad_tick, poll):
+    poll(sample())
+    state = poll(sample(progress_tick=bad_tick, last_progress_at=NOW))
+    assert state['attention'] and state['reason'] == 'invalid progress evidence'
+    assert state['progress_tick'] == 80 and state['last_progress_at'] == 700
+    recovered = poll(sample(progress_tick=81, last_progress_at=NOW))
+    assert recovered['status'] == 'progressing' and recovered['progress_tick'] == 81
+
+
+@pytest.mark.parametrize('bad_tick', [2**53, HUGE])
+def test_oversized_stored_tick_is_discarded_and_recovers(bad_tick, poll, tmp_path):
+    (tmp_path / 'status.json').write_text(json.dumps({
+        'session_id': 'campaign', 'at': 999, 'progress_tick': bad_tick,
+        'last_progress_at': 999,
+    }))
+    state = poll(b'null')
+    assert state['state_error'] and state['attention']
+    assert state['progress_tick'] is None and state['last_progress_at'] is None
+    recovered = poll(sample(progress_tick=81, last_progress_at=NOW))
+    assert recovered['status'] == 'progressing' and recovered['progress_tick'] == 81
+
+
+def test_maximum_native_progress_tick_is_valid(poll):
+    state = poll(sample(progress_tick=2**53 - 1, last_progress_at=NOW))
+    assert state['status'] == 'progressing' and state['progress_tick'] == 2**53 - 1
+    assert not poll(sample(progress_tick=2**53 - 1, last_progress_at=NOW))['state_error']
+
+
+def test_impossible_stored_craft_requires_clean_baseline(poll, tmp_path):
+    impossible = {**CRAFT, 'finished': 0, 'last_progress_tick': 30}
+    previous = poll(sample())
+    previous['craft_progress'] = {**impossible, 'advanced_at': None}
+    (tmp_path / 'status.json').write_text(json.dumps(previous))
+    advancing = {**impossible, 'finished': 1, 'last_progress_tick': 35, 'observed_tick': 41}
+    blocked = sample(checkpoint_status='blocked', reason='low choice confidence',
+                     background_craft=advancing)
+    state = poll(blocked)
+    assert state['status'] == 'blocked' and state['attention'] and state['state_error']
+    assert state['craft_progress']['advanced_at'] is None
+    repeated = poll(blocked)
+    assert repeated['status'] == 'blocked' and repeated['attention']
+    assert repeated['craft_progress']['advanced_at'] is None
+    next_craft = {**advancing, 'finished': 2, 'last_progress_tick': 36, 'observed_tick': 42}
+    recovered = poll({**blocked, 'background_craft': next_craft})
+    assert recovered['status'] == 'crafting' and not recovered['attention']
+
+
+def test_impossible_probe_craft_requires_clean_baseline(poll):
+    clean = {**CRAFT, 'finished': 0, 'last_progress_tick': 10}
+    blocked = sample(checkpoint_status='blocked', reason='low choice confidence',
+                     background_craft=clean)
+    impossible = {**clean, 'last_progress_tick': 30}
+    state = poll({**blocked, 'background_craft': impossible})
+    assert state['status'] == 'blocked' and state['attention'] and state['probe_error']
+    advancing = {**clean, 'finished': 1, 'last_progress_tick': 35, 'observed_tick': 41}
+    baseline = poll({**blocked, 'background_craft': advancing})
+    assert baseline['status'] == 'blocked' and baseline['craft_progress']['advanced_at'] is None
+    next_craft = {**advancing, 'finished': 2, 'last_progress_tick': 36, 'observed_tick': 42}
+    recovered = poll({**blocked, 'background_craft': next_craft})
+    assert recovered['status'] == 'crafting' and not recovered['attention']

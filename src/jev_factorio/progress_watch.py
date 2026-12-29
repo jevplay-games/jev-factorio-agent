@@ -30,6 +30,10 @@ def counter(value):
     return type(value) is int and value >= 0
 
 
+def progress_tick(value):
+    return counter(value) and value <= 2**53 - 1
+
+
 def background_sample(checkpoint):
     """Project the controller's receipt-bound craft observation for its probe.
 
@@ -82,6 +86,8 @@ def craft_progress(sample, previous, now, *, prior_at=None):
     if (not isinstance(receipt, str) or not 1 <= len(receipt) <= 128
             or any(not counter(sample.get(k)) for k in keys)
             or not 0 <= sample['finished'] < sample['requested'] <= 200
+            or (sample['finished'] == 0
+                and sample['last_progress_tick'] != sample['started_tick'])
             or not sample['started_tick'] <= sample['last_progress_tick']
             <= sample['observed_tick'] < sample['deadline_tick']):
         raise ValueError('invalid tracked craft evidence')
@@ -91,6 +97,8 @@ def craft_progress(sample, previous, now, *, prior_at=None):
         fixed = ('requested', 'started_tick', 'deadline_tick')
         counters = ('finished', 'last_progress_tick', 'observed_tick')
         if (any(not counter(previous.get(k)) for k in keys)
+                or (previous['finished'] == 0
+                    and previous['last_progress_tick'] != previous['started_tick'])
                 or any(previous[k] != sample[k] for k in fixed)
                 or any(sample[k] < previous[k] for k in counters)
                 or not previous['started_tick'] <= previous['last_progress_tick']
@@ -320,7 +328,7 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
     # A poll before any verified work writes two explicit nulls.
     empty_watermark = ('progress_tick' in prior and 'last_progress_at' in prior
                        and prior_tick is None and prior_stamp is None)
-    prior_tick = prior_tick if counter(prior_tick) else None
+    prior_tick = prior_tick if progress_tick(prior_tick) else None
     clock_reason = 'monitor clock regressed'
     # The first rollback can leave a previously observed completion in the
     # future. Keep it across further rollback polls, but do not credit it yet.
@@ -330,7 +338,7 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
     reference_at = prior_at if valid_prior_at else None
     if valid_rollback and (reference_at is None or rollback > reference_at):
         reference_at = rollback
-    valid_prior_stamp = (reference_at is not None and number(prior_stamp)
+    valid_prior_stamp = (prior_tick is not None and reference_at is not None and number(prior_stamp)
                          and 0 <= prior_stamp <= reference_at + 2)
     # Explicit null allows a first timestamp. A missing field may have lost one.
     invalid_stamp = ('last_progress_at' not in prior or
@@ -376,7 +384,7 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
         result['reason'] = 'stale or invalid controller heartbeat'
         return result
     tick, stamp = sample.get('progress_tick'), sample.get('last_progress_at')
-    if (not counter(tick) or 'last_progress_at' not in sample
+    if (not progress_tick(tick) or 'last_progress_at' not in sample
             or (stamp is not None and (not number(stamp) or not 0 <= stamp <= now + 2))):
         result['reason'] = 'invalid progress evidence'
         return result
