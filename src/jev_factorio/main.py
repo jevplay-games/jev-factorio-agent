@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import os
+import sys
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -1315,8 +1316,23 @@ def cli() -> None:
             if getattr(loop, "_safety", None) is not None:
                 loop._safety.outputs = (*loop._safety.outputs, Path(args.dashboard_events).parent)
         if args.backend == "fle" and (args.log_file or args.dashboard_events):
-            from .research_catalog import export_sidecar
-            export_sidecar(getattr(loop, "backend", None), Path(args.dashboard_events or args.log_file).parent)
+            from .research_catalog import FILENAME, export_sidecar
+            directory = Path(args.dashboard_events or args.log_file).parent
+            catalog_path = directory / FILENAME
+            try:
+                conflict = any(
+                    other and (
+                        str(catalog_path.resolve()).casefold() == str(Path(other).resolve()).casefold()
+                        or (catalog_path.exists() and Path(other).exists() and catalog_path.samefile(other))
+                    ) for other in (args.checkpoint, args.log_file, args.dashboard_events)
+                )
+            except (OSError, RuntimeError):
+                conflict = True  # An uncheckable display path is not safe to publish.
+            if conflict:
+                print("Research catalog not exported (output path conflict or unavailable); "
+                      "dashboard keeps its fallback", file=sys.stderr, flush=True)
+            else:
+                export_sidecar(getattr(loop, "backend", None), directory)
         if setup_timing:
             setup_timing.mark('outputs_ready')
         if setup_timing:
