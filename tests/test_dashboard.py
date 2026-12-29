@@ -1,6 +1,7 @@
 """Offline reader, observer transport and local HTTP security tests."""
 import http.client
 import json
+import re
 import math
 import os
 import threading
@@ -321,7 +322,8 @@ def request(server, path, headers=None, method="GET"):
     return status, result, response_headers
 
 
-@pytest.mark.parametrize("path", ["/", "/app.js", "/explain.js", "/styles.css", "/factory-steel.png", "/api/snapshot"])
+@pytest.mark.parametrize("path", ["/", "/app.js", "/explain.js", "/styles.css", "/mission.css", "/icon.svg",
+                                  "/inter-var.woff2", "/vt323.woff2", "/factory-steel.png", "/api/snapshot"])
 def test_http_assets_and_security_headers(server, path):
     status, raw, headers = request(server, path)
     assert status == 200 and raw
@@ -331,6 +333,10 @@ def test_http_assets_and_security_headers(server, path):
     if path == "/factory-steel.png":
         assert headers["Content-Type"] == "image/png"
         assert raw.startswith(b"\x89PNG\r\n\x1a\n")
+    if path.endswith(".woff2"):
+        assert headers["Content-Type"] == "font/woff2" and raw.startswith(b"wOF2")
+    if path == "/icon.svg":
+        assert headers["Content-Type"] == "image/svg+xml"
 
 
 @pytest.mark.parametrize("path", ["/.env", "/../main.py", "/%2e%2e/main.py", "/api/execute", "/api/repair"])
@@ -385,8 +391,11 @@ def test_sse_initial_snapshot_and_reconnect(server):
 
 
 def test_no_runtime_dependencies_or_remote_frontend_assets():
-    for name in ("index.html", "styles.css", "app.js", "explain.js", "factory-steel.png"):
+    for name in ("index.html", "styles.css", "app.js", "explain.js", "factory-steel.png", "icon.svg",
+                 "inter-var.woff2", "vt323.woff2", "OFL-Inter.txt", "OFL-VT323.txt"):
         assert (ASSETS / name).is_file()
+    for name in ("index.html", "styles.css", "mission.css"):
+        assert not re.search(r"""(?:src|url|@import)\s*[=(]?\s*["']?(?:https?:)?//""", (ASSETS / name).read_text())
     js = (ASSETS / "app.js").read_text()
     assert ".innerHTML" not in js and "eval(" not in js
     assert "getDisplayMedia" in js and "getUserMedia" in js

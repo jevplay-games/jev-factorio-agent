@@ -38,4 +38,14 @@ jobs:
         if: steps.playwright-cache.outputs.cache-hit == 'true'
         run: python -m playwright install-deps chromium
       - name: Reader, real controller equivalence, and live browser tests
-        run: python -m pytest tests/test_dashboard.py tests/test_dashboard_integration.py tests/test_dashboard_browser.py tests/test_dashboard_evidence_pr25.py tests/test_dashboard_evidence_pr25_browser.py -q
+        run: python -m pytest tests/test_dashboard.py tests/test_dashboard_integration.py tests/test_dashboard_browser.py tests/test_dashboard_evidence_pr25.py tests/test_dashboard_evidence_pr25_browser.py tests/test_dashboard_previews_browser.py -q
+        env:
+          DASHBOARD_PREVIEW_DIR: /tmp/dashboard-previews
+      - name: Publish synthetic layout previews
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dashboard-previews-${{ github.sha }}
+          path: /tmp/dashboard-previews/
+          retention-days: 7
+          if-no-files-found: warn
