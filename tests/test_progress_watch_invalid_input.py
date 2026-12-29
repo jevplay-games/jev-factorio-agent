@@ -576,3 +576,49 @@ def test_bad_stored_identity_warns_once_and_discards_history(identity, poll, tmp
     assert_visible_warning(state, tmp_path, capsys)
     recovered = poll(recent)
     assert not recovered['attention'] and not recovered['state_error']
+
+
+@pytest.mark.parametrize('stored,reported', [
+    ({'at': 800}, NOW),
+    ({'last_progress_at': 999}, 700),
+    ({'at': None, 'last_progress_at': 999}, 700),
+    ({'at': RAW_MARKER, 'last_progress_at': 999}, 700),
+    ({'at': -1, 'last_progress_at': 999}, 700),
+    ({'rollback_at': 800, 'last_progress_at': 999}, 700),
+    ({'rollback_at': -1, 'last_progress_at': 1}, 700),
+])
+def test_incomplete_saved_times_cannot_refresh_tick(stored, reported, poll, tmp_path, capsys):
+    (tmp_path / 'status.json').write_text(json.dumps({
+        'session_id': 'campaign', 'progress_tick': 80, **stored,
+    }))
+    first = poll(sample(last_progress_at=reported))
+    assert first['state_error'] and 'stored state' in first['banner']
+    assert_visible_warning(first, tmp_path, capsys)
+    repeated = poll(sample(at=1001, last_progress_at=1001), now=1001)
+    assert not repeated['state_error']
+    for state in (first, repeated):
+        assert state['status'] == 'no_progress' and state['attention']
+        assert state['progress_tick'] == 80 and state['last_progress_at'] is None
+        assert state['rejected_progress_time'] is True
+    recovered = poll(sample(at=1002, progress_tick=81, last_progress_at=1002), now=1002)
+    assert recovered['status'] == 'progressing' and not recovered['attention']
+    assert 'rejected_progress_time' not in recovered
+
+
+def test_explicit_null_allows_first_completion_time(poll, tmp_path):
+    (tmp_path / 'status.json').write_text(json.dumps({
+        'session_id': 'campaign', 'at': 800, 'progress_tick': 80, 'last_progress_at': None,
+    }))
+    state = poll(sample(last_progress_at=NOW))
+    assert state['status'] == 'progressing' and not state['attention']
+    assert state['last_progress_at'] == NOW and not state['state_error']
+
+
+def test_rollback_reference_can_validate_saved_completion_without_poll_time(poll, tmp_path):
+    (tmp_path / 'status.json').write_text(json.dumps({
+        'session_id': 'campaign', 'rollback_at': 800, 'progress_tick': 80,
+        'last_progress_at': 799,
+    }))
+    state = poll(sample(last_progress_at=NOW))
+    assert state['status'] == 'no_progress' and state['last_progress_at'] == 799
+    assert 'rejected_progress_time' not in state

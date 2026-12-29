@@ -309,14 +309,6 @@ def completed_progress_sample(checkpoint, owner, *, owner_qualified=False):
             'last_progress_at': owner.get('last_useful_action_at')}
 
 
-def _completion_reference(previous, now):
-    """A saved completion must have been observable when its poll was written."""
-    at = previous.get('at')
-    reference = at if number(at) and at >= 0 else now
-    rollback = previous.get('rollback_at')
-    return max(reference, rollback) if number(rollback) else reference
-
-
 def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
              stall_seconds=120):
     """Do not turn process liveness, tick movement or a restart into progress."""
@@ -329,13 +321,20 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
     clock_reason = 'monitor clock regressed'
     # The first rollback can leave a previously observed completion in the
     # future. Keep it across further rollback polls, but do not credit it yet.
-    reference_at = _completion_reference(prior, now)
-    valid_prior_stamp = number(prior_stamp) and 0 <= prior_stamp <= reference_at + 2
+    # A delayed restart cannot establish when a saved completion was observable.
+    rollback = prior.get('rollback_at')
+    valid_rollback = number(rollback) and rollback >= 0
+    reference_at = prior_at if valid_prior_at else None
+    if valid_rollback and (reference_at is None or rollback > reference_at):
+        reference_at = rollback
+    valid_prior_stamp = (reference_at is not None and number(prior_stamp)
+                         and 0 <= prior_stamp <= reference_at + 2)
+    # Explicit null allows a first timestamp. A missing field may have lost one.
+    invalid_stamp = ('last_progress_at' not in prior or
+                     (prior_stamp is not None and not valid_prior_stamp))
+    rejected = prior.get('rejected_progress_time', False)
     rejected_stamp = (prior_tick is not None and
-                      (prior.get('rejected_progress_time') is True or
-                       ('rejected_progress_time' in prior and
-                        type(prior['rejected_progress_time']) is not bool) or
-                       prior_stamp is not None and not valid_prior_stamp))
+                      (invalid_stamp or rejected is not False))
     valid_prior_stamp = valid_prior_stamp and not rejected_stamp
     future_prior_stamp = valid_prior_stamp and prior_stamp > now + 2
     result = {'schema': 1, 'at': now, 'session_id': session_id,
@@ -347,6 +346,11 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
               'blocked_age_seconds': None, 'pending': False,
               'automatic_recovery_allowed': False, 'craft_progress': None,
               'research_progress': None, 'smelting_progress': None}
+    if prior and (not valid_prior_at or invalid_stamp
+                  or ('rollback_at' in prior and not valid_rollback)
+                  or (prior.get('progress_tick') is not None and prior_tick is None)
+                  or type(rejected) is not bool):
+        result['state_error'] = 'Jev warning: invalid stored state'
     if future_prior_stamp:
         result['rollback_at'] = reference_at
     if rejected_stamp:
@@ -672,22 +676,6 @@ def run_once(probe, display, state_dir, session_id, *, timeout=10,
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         sample = None; error = type(exc).__name__
     now = time.time()
-    if previous.get('session_id') == session_id:
-        prior_at = previous.get('at')
-        rollback = previous.get('rollback_at')
-        reference = _completion_reference(previous, now)
-        stamp = previous.get('last_progress_at')
-        if (('at' in previous and prior_at is not None and
-             (not number(prior_at) or prior_at < 0))
-                or ('rollback_at' in previous and
-                    (not number(rollback) or rollback < 0))
-                or (previous.get('progress_tick') is not None and
-                    not counter(previous['progress_tick']))
-                or (stamp is not None and
-                    (not number(stamp) or not 0 <= stamp <= reference + 2))
-                or ('rejected_progress_time' in previous and
-                    type(previous['rejected_progress_time']) is not bool)):
-            state_error = 'Jev warning: invalid stored state'
     state = classify(sample, previous, now, session_id,
                      heartbeat_seconds=heartbeat_seconds, stall_seconds=stall_seconds)
     state['probe_error'] = error
