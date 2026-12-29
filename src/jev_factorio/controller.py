@@ -4921,11 +4921,12 @@ class HierarchicalLoop(AgentLoop):
                         raise ValueError("Typed transfer proof lacks its exact durable phase witness")
                     self._validate_transfer_preflight_binding(
                         proof, attempt, plan, step, index, fresh.session_id)
-                    return self._settle_transfer_preflight_rejection(fresh, plan, proof)
                 except (TypeError, ValueError, KeyError, AttributeError):
                     # A malformed or mismatched proof is not authority to clear
                     # a paid action. Continue through the ordinary ambiguous path.
                     pass
+                else:
+                    return self._settle_transfer_preflight_rejection(fresh, plan, proof)
             if step.action == "factory_connect" and type(error) is ConnectionPreflightRejected:
                 # Only this explicit backend contract proves the connection
                 # mutator was never entered. Generic errors, lost replies and
