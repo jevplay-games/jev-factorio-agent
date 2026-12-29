@@ -1,6 +1,7 @@
 """Checkpoint snapshots reject nested mapping keys JSON would coerce."""
 
 import os
+from collections import OrderedDict
 
 import pytest
 
@@ -88,3 +89,42 @@ def test_invalid_nested_map_key_cannot_reuse_cached_json_bytes(tmp_path, locatio
     assert memory._checkpoint_metrics['status'] == 'unchanged'
     assert memory._checkpoint_metrics['capture_calls'] == 0
     assert path.read_bytes() == durable
+
+
+class HistoryList(list):
+    pass
+
+
+class HistoryTuple(tuple):
+    pass
+
+
+@pytest.mark.parametrize('details', [
+    pytest.param(lambda key, value: OrderedDict([(key, value)]), id='ordered-dict'),
+    pytest.param(lambda key, value: HistoryList([{key: value}]), id='list-subclass'),
+    pytest.param(lambda key, value: HistoryTuple([{key: value}]), id='tuple-subclass'),
+])
+@pytest.mark.parametrize('cached, value', [
+    pytest.param(False, 'new', id='initial'),
+    pytest.param(True, 'old', id='equivalent'),
+    pytest.param(True, 'new', id='changed'),
+])
+def test_invalid_map_key_in_container_subclass(tmp_path, details, cached, value):
+    path = tmp_path / 'state.json'
+    memory = CampaignMemory('session', 'rocket_launch')
+    memory.history = [{'kind': 'checkpoint_test', 'details': details('7', 'old')}]
+    if cached:
+        memory.save(path)
+        original = path.read_bytes()
+
+    memory.history[0]['details'] = details(7, value)
+    with pytest.raises(TypeError, match='mapping keys must be strings'):
+        memory.save(path)
+
+    assert memory._checkpoint_cache is None
+    assert memory._checkpoint_metrics['status'] == 'failed'
+    assert memory._checkpoint_metrics['serialization_calls'] == 0
+    if cached:
+        assert path.read_bytes() == original
+    else:
+        assert not path.exists()

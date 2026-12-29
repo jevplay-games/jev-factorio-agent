@@ -248,13 +248,12 @@ def checkpoint_data(memory) -> dict:
 
 def _validate_checkpoint_map_keys(value) -> None:
     """Reject mapping keys that JSON would silently coerce to strings."""
-    kind = type(value)
-    if kind is dict:
+    if isinstance(value, dict):
         for key, item in value.items():
             if type(key) is not str:
                 raise TypeError('Checkpoint mapping keys must be strings')
             _validate_checkpoint_map_keys(item)
-    elif kind in {list, tuple}:
+    elif isinstance(value, (list, tuple)):
         for item in value:
             _validate_checkpoint_map_keys(item)
 
