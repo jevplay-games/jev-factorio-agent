@@ -86,36 +86,54 @@ def test_redaction_still_rejects_colliding_redacted_keys():
             {'nested': {'fixture-secret': 1, rl.REDACTED: 2}})
 
 
-def test_validation_visits_each_value_once(monkeypatch):
-    original = rl._json_value
+def test_input_validation_precedes_redacted_key_collisions():
+    redactor = rl.Redactor({'API_KEY': 'fixture-secret'})
+    payload = {
+        'collision': {'fixture-secret': 1, rl.REDACTED: 2},
+        'token': [{'hidden': float('inf')}],
+    }
+    with pytest.raises(ValueError, match='only finite JSON values and string keys'):
+        redactor.clean(payload)
+
+
+@pytest.fixture
+def visited_values(monkeypatch):
+    validate = rl._json_value
+    # Also count the baseline copy helper when running against the two-pass code.
+    copy_name = '_clean_value' if hasattr(rl.Redactor, '_clean_value') else '_clean_validated'
+    copy = getattr(rl.Redactor, copy_name)
     visited = []
 
-    def counted(value):
+    def counted_validation(value):
         visited.append(value)
-        return original(value)
+        return validate(value)
 
-    monkeypatch.setattr(rl, '_json_value', counted)
+    def counted_copy(redactor, value):
+        visited.append(value)
+        return copy(redactor, value)
+
+    monkeypatch.setattr(rl, '_json_value', counted_validation)
+    monkeypatch.setattr(rl.Redactor, copy_name, counted_copy)
+    return visited
+
+
+def test_clean_visits_each_value_once(visited_values):
     for depth in (8, 32, 128):
         value = 'leaf'
         for _ in range(depth):
             value = {'child': [value]}
-        visited.clear()
+        visited_values.clear()
         rl.Redactor({}).clean(value)
-        assert len(visited) == 2 * depth + 1
+        assert len(visited_values) == 2 * depth + 1
 
 
-def test_validation_walks_values_without_visiting_mapping_keys(monkeypatch):
-    original = rl._json_value
-    visited = []
-
-    def counted(value):
-        visited.append(value)
-        return original(value)
-
-    monkeypatch.setattr(rl, '_json_value', counted)
-    payload = {'outer-key': [{'inner-key': 'leaf-value'}]}
-    assert rl.Redactor({}).clean(payload) == payload
-    assert visited == [payload, payload['outer-key'], payload['outer-key'][0], 'leaf-value']
+def test_clean_walks_values_including_discarded_branches(visited_values):
+    visible = [{'inner-key': 'leaf-value'}]
+    hidden = {'nested-key': ['hidden-value']}
+    payload = {'outer-key': visible, 'token': hidden}
+    assert rl.Redactor({}).clean(payload) == {'outer-key': visible, 'token': rl.REDACTED}
+    assert visited_values == [payload, visible, visible[0], 'leaf-value',
+                              hidden, hidden['nested-key'], 'hidden-value']
 
 
 def test_safe_payload_matches_two_pass_reference_for_nested_and_sensitive_data():
