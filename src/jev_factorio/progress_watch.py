@@ -401,7 +401,7 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
             ('native_research', 'research_progress', research_progress),
             ('native_smelting', 'smelting_progress', smelting_progress)):
         current = sample.get(field)
-        retained = prior.get(key) if continuous_sample else None
+        retained = prior.get(key)
         try:
             # Validate the entire stored record, including its advancement time,
             # independently of the current observation and its identity.
@@ -410,7 +410,8 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
                     project(retained, retained, now, prior_at=prior_at)
                 except ValueError as error:
                     raise _InvalidBaseline('invalid retained native progress evidence') from error
-            result[key] = project(current, retained, now, prior_at=prior_at)
+            result[key] = project(current, retained if continuous_sample else None,
+                                  now, prior_at=prior_at)
         except _InvalidBaseline as error:
             result['state_error'] = 'Jev warning: invalid stored state'
             baseline_error = str(error)
@@ -500,6 +501,8 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
         result.update(progress_tick=tick, last_progress_at=stamp,
                       progress_age_seconds=max(0, now - stamp) if stamp is not None else None)
     if not valid_probe:
+        result['probe_error'] = 'invalid probe fields'
+        result['attention'] = True
         result.update(craft_progress=None, research_progress=None, smelting_progress=None)
     else:
         result.update(resets)
@@ -685,10 +688,13 @@ def run_once(probe, display, state_dir, session_id, *, timeout=10,
     now = time.time()
     state = classify(sample, previous, now, session_id,
                      heartbeat_seconds=heartbeat_seconds, stall_seconds=stall_seconds)
-    state['probe_error'] = error
+    state['probe_error'] = error or state.get('probe_error')
     state_error = state_error or state.get('state_error')
     state['state_error'] = state_error
     state['banner'] = banner(state)
+    if state['probe_error'] == 'invalid probe fields':
+        state['banner'] = ' | '.join(filter(None, ('Jev warning: invalid probe fields',
+                                                  state['banner'])))[:240]
     if state_error:
         state['attention'] = True
         state['banner'] = ' | '.join(filter(None, (state_error, state['banner'])))[:240]

@@ -227,7 +227,9 @@ def test_terminal_state_keeps_precedence(phase, checkpoint_status, expected, pol
                         child_alive=False, reason=[RAW_MARKER],
                         native_smelting={'machines': [RAW_MARKER]}))
     assert state['status'] == expected
-    assert state['attention'] is False
+    assert state['attention'] is True
+    assert state['probe_error'] == 'invalid probe fields'
+    assert 'invalid probe fields' in state['banner']
     assert state['automatic_recovery_allowed'] is False
     assert RAW_MARKER not in json.dumps(state)
 
@@ -389,7 +391,7 @@ def test_invalid_owner_phase_cannot_replace_watermark(status, expected, poll):
                         reason='low choice confidence', progress_tick=999, last_progress_at=NOW,
                         background_craft={**CRAFT, 'finished': 9, 'last_progress_tick': 31}))
     assert state['status'] == expected
-    assert state['attention'] is (status != 'completed')
+    assert state['attention'] is True
     assert state['progress_tick'] == 80
     assert state['craft_progress'] is None
     assert RAW_MARKER not in json.dumps(state)
@@ -470,7 +472,7 @@ def test_invalid_pending_keeps_watermark_and_terminal_precedence(pending, status
     state = poll(sample(pending=pending, checkpoint_status=status, reason='low choice confidence',
                         progress_tick=999, last_progress_at=NOW))
     assert state['status'] == expected
-    assert state['attention'] is (status != 'completed')
+    assert state['attention'] is True
     assert state['progress_tick'] == 80 and state['last_progress_at'] == 700
     assert poll(sample(progress_tick=81, last_progress_at=NOW))['status'] == 'progressing'
 
@@ -584,7 +586,7 @@ def test_bad_reason_preserves_watermark_and_terminal_status(changes, expected, p
     poll(sample())
     state = poll(sample(progress_tick=999, last_progress_at=NOW, **changes))
     assert state['status'] == expected
-    assert state['attention'] is (expected == 'unknown')
+    assert state['attention'] is True
     assert state['progress_tick'] == 80 and state['last_progress_at'] == 700
     assert poll(sample(progress_tick=81, last_progress_at=NOW))['status'] == 'progressing'
 
@@ -692,3 +694,53 @@ def test_missing_probe_time_cannot_replace_watermark(poll, tmp_path, capsys):
     recovered = poll(sample(progress_tick=81, last_progress_at=NOW))
     assert recovered['status'] == 'progressing' and not recovered['attention']
     assert recovered['progress_tick'] == 81 and recovered['last_progress_at'] == NOW
+
+
+@pytest.mark.parametrize('key,field,current,corrupt', [
+    ('craft_progress', 'background_craft', CRAFT, {'finished': -1}),
+    ('research_progress', 'native_research',
+     {'technology': 'automation', 'force_index': 1, 'progress': 0.1, 'observed_tick': 40},
+     {'progress': -1}),
+    ('smelting_progress', 'native_smelting',
+     {'force_index': 1, 'observed_tick': 40, 'machines': [FURNACE]}, {'machines': None}),
+])
+@pytest.mark.parametrize('gap', [120, 200])
+@pytest.mark.parametrize('present', [True, False])
+def test_stale_corrupt_native_baseline_warns_and_resets(
+        key, field, current, corrupt, gap, present, poll, tmp_path, capsys):
+    previous = poll(sample(at=NOW - gap, **{field: current}), now=NOW - gap)
+    previous[key].update(corrupt)
+    (tmp_path / 'status.json').write_text(json.dumps(previous))
+    capsys.readouterr()
+    probe = sample(**{field: current if present else None})
+    state = poll(probe)
+    assert state['state_error'] and 'stored state' in state['banner']
+    assert_visible_warning(state, tmp_path, capsys)
+    if present:
+        assert state[key].get('machines', [state[key]])[0]['advanced_at'] is None
+    else:
+        assert state[key] is None
+    assert not poll(probe)['state_error']
+
+
+@pytest.mark.parametrize('terminal,expected', [
+    ({'checkpoint_status': 'completed'}, 'completed'),
+    ({'owner_phase': 'stopped_by_service_owner'}, 'stopped'),
+])
+@pytest.mark.parametrize('bad', [
+    {'reason': [RAW_MARKER]}, {'native_smelting': {'machines': [RAW_MARKER]}},
+    {'pending': [RAW_MARKER]}, {'owner_alive': [RAW_MARKER]},
+])
+def test_terminal_invalid_fields_warn_visibly_and_recover(terminal, expected, bad, poll, tmp_path, capsys):
+    poll(sample())
+    capsys.readouterr()
+    state = poll(sample(progress_tick=81, last_progress_at=NOW, **terminal, **bad))
+    assert state['status'] == expected
+    assert state['progress_tick'] == 80 and state['last_progress_at'] == 700
+    assert state['probe_error'] == 'invalid probe fields'
+    assert 'invalid probe fields' in state['banner'] and len(state['banner']) <= 240
+    assert_visible_warning(state, tmp_path, capsys)
+    recovered = poll(sample(progress_tick=81, last_progress_at=NOW, **terminal))
+    assert recovered['status'] == expected
+    assert recovered['progress_tick'] == 81 and not recovered['probe_error']
+    assert not recovered['attention']
