@@ -11,7 +11,7 @@ def payload():
             'actor_unit': 17, 'surface_index': 1, 'force_index': 2,
             'inventory': 'character_main', 'quality': 'normal',
             'method': 'get_insertable_count', 'complete': True,
-            'items': {item: 100 for item in ITEMS}}
+            'items': {item: 100 for item in ('wood', 'iron-ore', 'copper-ore', 'stone')}}
 
 
 def primary():
@@ -26,7 +26,8 @@ def raw(value):
 def test_decode_retains_zero_and_requires_matching_primary():
     p = payload(); p['items']['wood'] = 0
     result = decode(raw(p), payload(), primary())
-    assert result['items']['wood'] == 0 and set(result['items']) == ITEMS
+    assert result['items']['wood'] == 0 and result['items']['coal'] == 100
+    assert set(result['items']) == {'coal', 'wood', 'iron-ore', 'copper-ore', 'stone'}
     assert primary()['items'] == {'coal': 100}
     assert decode(raw(p), payload(), None) is None
     assert decode('JEV_SNAPSHOT|{}', payload(), primary()) is None
@@ -38,7 +39,7 @@ def test_decode_retains_zero_and_requires_matching_primary():
     ('schema', True), ('tick', 9), ('tick', True), ('session_id', 'other'),
     ('actor_unit', 18), ('actor_unit', True), ('surface_index', 2), ('force_index', 1),
     ('inventory', 'chest'), ('quality', 'rare'), ('method', 'estimate'),
-    ('complete', 1), ('items', {'coal': 100}),
+    ('complete', 1), ('items', {'wood': 100}),
 ])
 def test_decode_rejects_wrong_identity_or_incomplete_shape(key, value):
     p = payload(); p[key] = value
@@ -56,7 +57,8 @@ def test_ambiguous_foreign_or_conflicting_readings_reject():
     for response in (raw(p) + '\n' + raw(p), MARKER + ' ' * 4097,
                      raw({**p, 'unbounded': True}),
                      raw({**p, 'items': {**p['items'], 'coal': 99}}),
-                     raw({**p, 'items': {**p['items'], 'unknown-item': 1}})):
+                     raw({**p, 'items': {**p['items'], 'unknown-item': 1}}),
+                     raw({**p, 'items': {'wood': 100}})):
         with pytest.raises(ValueError): decode(response, p, primary())
 
 
@@ -76,11 +78,11 @@ rcon={print=function(value) printed=value end}
     return lua
 
 
-def test_lua_reads_exactly_five_items_after_primary_without_action_or_callback_installation():
+def test_lua_reads_exactly_four_sidecar_items_without_action_or_callback_installation():
     lua = lua_query()
     lua.execute(observation_command('calls=calls+1'))
     assert lua.globals().calls == 1
-    assert list(lua.globals().queries.values()) == ['coal', 'wood', 'iron-ore', 'copper-ore', 'stone']
+    assert list(lua.globals().queries.values()) == ['wood', 'iron-ore', 'copper-ore', 'stone']
     row = lua.globals().captured
     assert row.complete is True and row.tick == 10 and row.actor_unit == 17
     assert dict(row['items']) == {item: 100 for item in ITEMS}
@@ -122,6 +124,36 @@ def test_atomic_publication_preserves_primary_when_sidecar_invalid(monkeypatch, 
     state = backend.observe()
     assert len(calls) == 1
     assert calls[0].count('observation_snapshot_v2(') == 1
-    assert state.factory['inventory_insertable'] == (p['items'] if valid else {'coal': 100})
+    assert state.factory['inventory_insertable'] == ({**p['items'], 'coal': 100} if valid else {'coal': 100})
     assert state.factory['inventory_insertable_evidence']['tick'] == state.tick
     assert state._atomic_inventory_verified == (state.session_id, state.tick)
+
+
+@pytest.mark.parametrize('bad_primary', [
+    None,
+    {'schema': 1, 'tick': 10, 'inventory': 'character_main', 'quality': 'normal',
+     'method': 'get_insertable_count', 'items': {}},
+    {'schema': 1, 'tick': 10, 'inventory': 'character_main', 'quality': 'normal',
+     'method': 'get_insertable_count', 'items': {'coal': True}},
+])
+def test_invalid_primary_coal_never_extends_primary_evidence(bad_primary):
+    p = payload()
+    assert decode(raw(p), payload(), bad_primary) is None
+
+
+def test_missing_sidecar_keeps_primary_only():
+    assert decode('JEV_SNAPSHOT|{}', payload(), primary()) is None
+
+
+def test_stale_and_wrong_sidecar_identity_or_items_reject():
+    p = payload()
+    for bad in (
+        {**p, 'session_id': 'foreign'},
+        {**p, 'actor_unit': 18},
+        {**p, 'surface_index': 2},
+        {**p, 'force_index': 3},
+        {**p, 'items': {'wood': 100, 'iron-ore': 100, 'copper-ore': 100}},
+        {**p, 'items': {**p['items'], 'coal': 100}},
+    ):
+        with pytest.raises(ValueError):
+            decode(raw(bad), payload(), primary())
