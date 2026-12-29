@@ -45,7 +45,8 @@ from .provenance import gameplay_context
 from .telemetry import (DISPATCH_STAGES, MAX_PHASE_EVENTS, DispatchCancelledBeforeEntry,
                         error_code, fingerprint, make_attempt, phase, trim_phases, utc_now,
                         validate_phase)
-from .wait_record_codec import Encoder as WaitRecordEncoder, encode_line as encode_wait_line
+from .wait_record_codec import (MAX_RECORD_BYTES, Encoder as WaitRecordEncoder,
+                                encode_line as encode_wait_line)
 
 
 MAX_ASYNC_CONTROLLER_WORKERS = 4
@@ -3403,6 +3404,8 @@ class HierarchicalLoop(AgentLoop):
                             else:
                                 encoded = json.dumps(logged, allow_nan=False) + "\n"
                                 encoded_bytes = encoded.encode("utf-8")
+                            if len(encoded_bytes) > MAX_RECORD_BYTES:
+                                raise ValueError("Gameplay log record exceeds its byte limit")
                         if stream.write(encoded) != len(encoded):
                             raise OSError("Short gameplay log write")
                     except BaseException:
@@ -4918,11 +4921,12 @@ class HierarchicalLoop(AgentLoop):
                         raise ValueError("Typed transfer proof lacks its exact durable phase witness")
                     self._validate_transfer_preflight_binding(
                         proof, attempt, plan, step, index, fresh.session_id)
-                    return self._settle_transfer_preflight_rejection(fresh, plan, proof)
                 except (TypeError, ValueError, KeyError, AttributeError):
                     # A malformed or mismatched proof is not authority to clear
                     # a paid action. Continue through the ordinary ambiguous path.
                     pass
+                else:
+                    return self._settle_transfer_preflight_rejection(fresh, plan, proof)
             if step.action == "factory_connect" and type(error) is ConnectionPreflightRejected:
                 # Only this explicit backend contract proves the connection
                 # mutator was never entered. Generic errors, lost replies and

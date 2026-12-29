@@ -371,6 +371,21 @@ def test_preflight_failures_consume_existing_plan_budget_without_reset(monkeypat
     assert backend.lua.globals().storage.campaign.receipts[backend.receipt_key] is None
 
 
+def test_preflight_settlement_propagates_oversized_record_error(monkeypatch, tmp_path):
+    backend = composed_fle_backend(action="factory_insert", capacity=0)
+    install_plan(monkeypatch, backend, reserve_transfer=True)
+    loop = controller(tmp_path, backend, max_pending_polls=1)
+    monkeypatch.setattr("jev_factorio.controller.MAX_RECORD_BYTES", 1)
+
+    with pytest.raises(ValueError, match="Gameplay log record exceeds its byte limit"):
+        loop.step()
+
+    assert loop.memory.pending is None
+    assert loop.memory.attempt_outcomes[-1]["outcome"] == "transfer_preflight_rejected"
+    assert loop.log_file.read_bytes() == b""
+    assert backend.lua.globals().mutator_calls == 0
+
+
 def test_saved_preflight_survives_process_cut_and_reconciles_once(monkeypatch, tmp_path):
     backend = composed_fle_backend(action="factory_insert", capacity=0)
     install_plan(monkeypatch, backend, reserve_transfer=True)
