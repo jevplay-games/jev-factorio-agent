@@ -1,5 +1,8 @@
 """Thread lifetime reuse must not make timing evidence look complete."""
+from concurrent.futures import ThreadPoolExecutor
 import json
+from types import SimpleNamespace
+
 import pytest
 
 import jev_factorio.iteration_timing as timing
@@ -96,3 +99,43 @@ def test_same_thread_lifetime_keeps_partition_and_gap_complete(monkeypatch):
     previous = timing.previous_timing(loop)
     assert previous['partition_complete']
     assert previous['gap']['complete']
+
+
+def in_fresh_worker(operation):
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        return executor.submit(operation).result()
+
+
+@pytest.fixture
+def cached_thread(monkeypatch):
+    # Simulate a cached DummyThread without changing the executor's threading API.
+    dummy = object()
+    monkeypatch.setattr(timing, 'threading', SimpleNamespace(
+        get_ident=lambda: 41, current_thread=lambda: dummy))
+
+
+def test_cached_thread_cannot_continue_ledger(cached_thread):
+    c = Clock()
+    value = in_fresh_worker(lambda: ledger(c))
+    c.advance(5, 2, 1)
+    assert in_fresh_worker(value.read) is None
+    assert not value.valid
+
+
+def test_cached_thread_cannot_complete_gap(cached_thread, monkeypatch):
+    loop, c = make_loop(monkeypatch)
+    in_fresh_worker(loop.step)
+    c.advance(5, 2, 1)
+    assert in_fresh_worker(loop.step) == 'step-result'
+    gap = timing.previous_timing(loop)['gap']
+    assert not gap['complete']
+    assert gap['total_ns'] is None
+
+
+def test_cached_thread_cannot_measure_sleep(cached_thread, monkeypatch):
+    loop, c = make_loop(monkeypatch)
+    in_fresh_worker(loop.step)
+    c.advance(5, 2, 1)
+    result = in_fresh_worker(lambda: timing.loop_sleep(loop, 0.1, lambda: 'slept'))
+    assert result == 'slept'
+    assert not loop._timing_pending['sleep_valid']
