@@ -247,6 +247,20 @@ def maintenance_lock(checkpoint: Path):
                 msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
 
 
+def _valid_timestamp(value: object) -> bool:
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _valid_maintenance_window(requested_at, deadline) -> bool:
+    return (_valid_timestamp(requested_at) and _valid_timestamp(deadline)
+            and 0 < deadline - requested_at <= 3600)
+
+
 def request_maintenance(checkpoint: Path, *, timeout: float = 120, clock=time.time) -> dict:
     with maintenance_lock(checkpoint):
         return _request_maintenance(checkpoint, timeout=timeout, clock=clock)
@@ -262,8 +276,13 @@ def _request_maintenance(checkpoint: Path, *, timeout: float, clock) -> dict:
     if path.exists():
         raise SafetyStateError("A maintenance request is already active; release it explicitly")
     requested_at = clock()
+    if not _valid_timestamp(requested_at):
+        raise SafetyStateError("Maintenance request clock is invalid")
+    deadline = requested_at + timeout
+    if not _valid_maintenance_window(requested_at, deadline):
+        raise SafetyStateError("Maintenance request deadline is invalid")
     request = {"schema": 1, "request_id": str(uuid4()), "session_id": memory["session_id"],
-               "requested_at": requested_at, "deadline": requested_at + timeout}
+               "requested_at": requested_at, "deadline": deadline}
     # Creation is serialized with release and the guarded stop.
     atomic_json(path, request)
     return request
@@ -277,10 +296,7 @@ def maintenance_request(checkpoint: Path, session_id: str) -> dict | None:
             or not isinstance(request.get("request_id"), str)
             or len(request["request_id"]) != 36
             or any(c not in "0123456789abcdef-" for c in request["request_id"])
-            or type(request.get("deadline")) not in (int, float)
-            or type(request.get("requested_at")) not in (int, float)
-            or not math.isfinite(request["deadline"])
-            or not 0 < request["deadline"] - request["requested_at"] <= 3600):
+            or not _valid_maintenance_window(request.get("requested_at"), request.get("deadline"))):
         raise SafetyStateError("Maintenance request identity or deadline is invalid")
     return request
 
@@ -292,14 +308,18 @@ def verify_quiescence(checkpoint: Path, request_id: str, *, clock=time.time,
         raise SafetyStateError("Checkpoint is absent")
     request = maintenance_request(checkpoint, memory.get("session_id"))
     status = read_json(safety_dir(checkpoint) / "health.json") or {}
+    acknowledged_at = status.get("at")
     if (request is None or request["request_id"] != request_id
             or status.get("request_id") != request_id or status.get("phase") != "quiescent"
             or status.get("session_id") != memory.get("session_id")
-            or type(status.get("at")) not in (int, float)
-            or not 0 <= clock() - status["at"] <= maximum_age
             or status.get("checkpoint_sha256") != hashlib.sha256(checkpoint.read_bytes()).hexdigest()
             or memory.get("pending") or memory.get("background_job")
             or memory.get("background_attempt")):
+        raise SafetyStateError("No fresh matching quiescence acknowledgement")
+    verified_at = clock()
+    if (not _valid_timestamp(acknowledged_at) or not _valid_timestamp(verified_at)
+            or not request["requested_at"] <= acknowledged_at <= verified_at <= request["deadline"]
+            or not 0 <= verified_at - acknowledged_at <= maximum_age):
         raise SafetyStateError("No fresh matching quiescence acknowledgement")
     return status
 
@@ -334,7 +354,10 @@ class RuntimeSafety:
             and native.get("status") in {"idle", "completed", "failed"}
             and snapshot.factory.get("crafting_queue") == 0
             and snapshot.factory.get("player_bound") is True)
-        if self.clock() > request["deadline"]:
+        now = self.clock()
+        if not _valid_timestamp(now):
+            raise SafetyStateError("Maintenance clock is invalid")
+        if now > request["deadline"]:
             return "quiescence_timeout"  # Remain admission-closed; never force a stop.
         return "quiescent" if not outstanding and native_idle else "quiescing"
 
@@ -361,6 +384,8 @@ class RuntimeSafety:
     def publish(self, memory, snapshot, *, process_id: str, provenance: dict,
                 provider: dict | None = None, verified: bool = False) -> dict:
         now = self.clock()
+        if not _valid_timestamp(now):
+            raise SafetyStateError("Health publication clock is invalid")
         phase = self.maintenance(memory, snapshot) or self.phase
         if provider and provider.get("phase") != "healthy" and phase == "healthy":
             phase = "provider_blocked"

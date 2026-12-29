@@ -357,6 +357,8 @@ def observe_atomic(native: Any, snapshot: GameSnapshot) -> GameSnapshot:
             or any(type(v) is not int or not 0 <= v <= 5 for v in counts.values())
             or sum(counts.values()) != 5):
         raise ValueError('Invalid atomic discovery diagnostics')
+    if len(targets) < counts['hits']:
+        raise ValueError('Atomic cache hits exceed returned raw targets')
     # Validation has completed. Only now publish this observation and advisory
     # caches; malformed payloads cannot overwrite a previously coherent view.
     if capacity is not None:

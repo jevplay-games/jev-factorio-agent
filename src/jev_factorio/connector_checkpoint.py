@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-from copy import deepcopy
 
 from .iteration_timing import decode_native
 from .planning.connection_identity import connection_key
@@ -36,6 +35,24 @@ def _identity(row):
     return {key: row[key] for key in ('source', 'target', 'source_unit', 'target_unit',
                                       'kind', 'fluid', 'actor_unit', 'surface_index',
                                       'force_index', 'session_id')}
+
+
+def _check_observed_identity(factory, identity, session):
+    runtime = factory.get('acceptance_runtime')
+    if (not isinstance(runtime, dict) or runtime.get('session_id') != session
+            or identity['session_id'] != session
+            or any(type(runtime.get(key)) is not int or runtime[key] != identity[key]
+                   for key in ('actor_unit', 'surface_index', 'force_index'))):
+        raise ValueError("Connector runtime identity changed")
+
+    entities = factory.get('entities')
+    if not isinstance(entities, dict):
+        raise ValueError("Connector endpoint identity changed")
+    for endpoint in ('source', 'target'):
+        entity = entities.get(identity[endpoint])
+        unit = entity.get('unit_number') if isinstance(entity, dict) else None
+        if type(unit) is not int or unit != identity[f'{endpoint}_unit']:
+            raise ValueError("Connector endpoint identity changed")
 
 
 def _page(native, receipt, offset, limit):
@@ -159,7 +176,7 @@ def validate_binding(binding, session):
 
 
 def reconcile(memory, snapshot, native, *, resume):
-    """A new route is admissible only as the exact checkpointed pending action."""
+    """Bind current ownership to the observation and exact pending action."""
     data = snapshot.factory.get('connector_ownership')
     if data is None:
         if memory.connector_ownership is not None:
@@ -172,12 +189,13 @@ def reconcile(memory, snapshot, native, *, resume):
     routes = {} if data['routes'] == [] else data['routes']
     if not isinstance(routes, dict):
         raise ValueError("Invalid native connector routes")
-    if memory.connector_ownership is None:
-        if resume or routes or data.get('active') is not None:
+    active = data.get('active')
+    binding = memory.connector_ownership
+    if binding is None:
+        if resume or routes or active is not None:
             raise ValueError("Old checkpoint cannot adopt connector ledger")
-        memory.connector_ownership = {'protocol': 1, 'session_id': snapshot.session_id, 'routes': {}}
-    saved = validate_binding(memory.connector_ownership, snapshot.session_id)['routes']
-    next_saved = deepcopy(saved)
+        binding = {'protocol': 1, 'session_id': snapshot.session_id, 'routes': {}}
+    saved = validate_binding(binding, snapshot.session_id)['routes']
     if not set(saved) <= set(routes):
         raise ValueError("Native connector route disappeared")
     new = set(routes) - set(saved)
@@ -195,35 +213,44 @@ def reconcile(memory, snapshot, native, *, resume):
             raise ValueError("Pending connector identity differs")
     if native is None and routes:
         raise ValueError("Native connector detail reader unavailable")
+    if active is not None:
+        _receipt(active)
+        if active not in routes:
+            raise ValueError("Invalid active connector route")
     for receipt, summary in routes.items():
         _receipt(receipt)
         if not isinstance(summary, dict):
             raise ValueError("Invalid native connector summary")
-        prior = saved.get(receipt)
-        if summary.get('state') == 'fault':
+        state = summary.get('state')
+        if state == 'fault':
             raise ValueError("Native connector ownership fault")
+        if (state == 'building') != (receipt == active):
+            raise ValueError("Invalid active connector route")
+        identity = _identity(summary)
+        _check_observed_identity(snapshot.factory, identity, snapshot.session_id)
+        prior = saved.get(receipt)
+        if prior is not None:
+            if any(prior[key] != value for key, value in identity.items()):
+                raise ValueError("Connector endpoint identity changed")
+            if prior['state'] == 'complete' and state == 'building':
+                raise ValueError("Connector route regressed")
+
+    next_saved = {}
+    for receipt, summary in routes.items():
+        prior = saved.get(receipt)
         # Summary counts cannot attest each cell's payment attribution. Always
         # compare the bounded native detail pages against the checkpoint.
         current = capture(native, receipt, summary)
         if prior is not None:
-            if any(current[key] != prior[key] for key in
-                   ('source', 'target', 'source_unit', 'target_unit', 'kind', 'fluid',
-                    'actor_unit', 'surface_index', 'force_index', 'session_id')):
-                raise ValueError("Connector endpoint identity changed")
             for old, cell in zip(prior['cells'], current['cells']):
                 if old['position'] != cell['position'] or (old['unit_number'] is not None and old != cell):
                     raise ValueError("Paid connector unit changed")
             if len(prior['cells']) != len(current['cells']) or current['paid'] < prior['paid']:
                 raise ValueError("Connector route regressed")
         next_saved[receipt] = current
-    active = data.get('active')
-    if active is not None:
-        _receipt(active)
-        if active not in routes or routes[active].get('state') == 'complete':
-            raise ValueError("Invalid active connector route")
-    validate_binding({'protocol': 1, 'session_id': snapshot.session_id,
-                      'routes': next_saved}, snapshot.session_id)
-    memory.connector_ownership['routes'] = next_saved
+    validate_binding({**binding, 'routes': next_saved}, snapshot.session_id)
+    binding['routes'] = next_saved
+    memory.connector_ownership = binding
     if active is not None:
         # No new paid action may proceed while any route is unresolved.
         memory.status, memory.reason = 'uncertain', 'Connector route needs exact reconciliation'

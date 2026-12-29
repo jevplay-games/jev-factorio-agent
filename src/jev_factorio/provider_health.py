@@ -385,17 +385,10 @@ class ProviderCircuit:
                 if not self._flight_matches(lease, flight) or record.result is None:
                     raise SafetyStateError(
                         "Consumed provider result has no matching health reservation")
-                from dataclasses import replace
-
-                response_record = replace(record, state="response_received")
-                result = lease.recover_result(response_record)
-                if (result.identity != lease.request_identity
-                        or result.requested_model != lease.model_id
-                        or result.request_payload_sha256 != lease.request_payload_sha256):
-                    raise SafetyStateError(
-                        "Consumed provider result differs from its exact health reservation")
-                self._finish_decision_success(
-                    lease, response_record, flight, lease.request_identity)
+                lease.validate_consumed_response(
+                    record, expected_model=lease.model_id,
+                    expected_payload_sha256=lease.request_payload_sha256)
+                self._commit_decision_success(lease, record, flight)
                 record = lease.inspect()
                 if record.state != "consumed":
                     raise SafetyStateError("Consumed provider WAL receipt changed during recovery")
@@ -1003,6 +996,11 @@ class ProviderCircuit:
         self._save_decision_state(reservation)
 
     def _finish_decision_success(self, lease, record, flight, identity):
+        lease.recover_result(record)
+        self._commit_decision_success(lease, record, flight)
+        return lease.recover_result(record)
+
+    def _commit_decision_success(self, lease, record, flight):
         if not self._flight_matches(lease, flight):
             raise SafetyStateError("Provider decision result no longer owns the health reservation")
         if self._decision_auth_digest() != flight["authorization_sha256"]:
@@ -1019,7 +1017,6 @@ class ProviderCircuit:
             self.state["in_flight"] = None
         self.state["decision_outcome"] = self._outcome_for(lease, record)
         self._save_decision_state(reservation)
-        return lease.recover_result(record)
 
     async def _evaluate_async_with_lease_locked(self, state, questions, *, identity,
                                                  deadline, lease):

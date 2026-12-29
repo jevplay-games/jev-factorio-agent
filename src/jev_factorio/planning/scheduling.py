@@ -97,19 +97,38 @@ def research_schedule(snapshot, catalog, *, early: bool = False) -> list[dict]:
         raise
     except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as exc:
         raise SupplyValidationError() from exc
+    ingredients = tech.get('ingredients', [])
+    if not isinstance(ingredients, (list, tuple)):
+        return []
+    try:
+        count = positive(tech.get('count'))
+    except OverflowError:
+        return []
+    if count is None or count % 1 != 0:
+        return []
     energy = positive(tech.get('energy_ticks'))
     speed = positive(lab.get('research_speed'), 1)
     rows = []
-    for ingredient in tech.get('ingredients', [])[:8]:
-        item, each = ingredient['name'], positive(ingredient.get('amount'))
-        if each is None:
+    for ingredient in ingredients[:8]:
+        if not isinstance(ingredient, dict) or ingredient.get('type', 'item') != 'item':
+            continue
+        item = ingredient.get('name')
+        if not isinstance(item, str) or not item:
+            continue
+        try:
+            each = positive(ingredient.get('amount'))
+            if each is None or each % 1 != 0:
+                continue
+            remaining = math.ceil(count * (1 - progress) * each)
+        except OverflowError:
             continue
         available = lab.get('input', {}).get(item, 0)
-        remaining = max(0, math.ceil(tech['count'] * (1 - progress) * each))
 
         target = min(20, remaining)
         initial_amount = max(0, math.ceil(target - available))
         coverage = available / each * energy / speed if energy else None
+        if coverage is not None and not math.isfinite(coverage):
+            coverage = None
         lead_time_supply = getattr(snapshot, '_lead_time_supply', False)
         measured = measured_lead(snapshot, item) if lead_time_supply else None
         lead = _refill_lead(snapshot, catalog, item, initial_amount, measured, ledger)
@@ -118,8 +137,8 @@ def research_schedule(snapshot, catalog, *, early: bool = False) -> list[dict]:
                 # Cover the next measured/estimated refill opportunity, not a rocket-sized BOM.
                 stack = catalog.stack_sizes.get(item, 200)
                 stack = stack if type(stack) is int and stack > 0 else 200
-                target = min(200, stack, remaining,
-                             max(target, math.ceil((lead + SAFETY_TICKS) * speed / energy * each)))
+                reserve = (lead + SAFETY_TICKS) * speed / energy * each
+                target = math.ceil(min(200, stack, remaining, max(target, reserve)))
         amount = max(0, math.ceil(target - available))
         due = bool(amount and (early or available <= min(5, remaining)
                    or (coverage is not None and lead is not None and coverage <= lead + SAFETY_TICKS)))
@@ -190,6 +209,11 @@ def future_research_eligibility(snapshot, catalog):
     rows = research_schedule(snapshot, catalog)
     if not rows:
         return {'eligible': False, 'reason': 'no_current_research', 'supplies': []}
+    tech = catalog.technologies[snapshot.factory.get('research', '')]
+    # The bounded schedule emits at most one row per entry and skips unusable entries.
+    # Each row must cover a distinct requirement backed by its own lab stock.
+    if len(rows) != len(tech['ingredients']) or len({row['item'] for row in rows}) != len(rows):
+        return {'eligible': False, 'reason': 'incomplete_current_research_bill', 'supplies': rows}
     if all(row['available'] >= row['remaining'] for row in rows):
         return {'eligible': True, 'reason': 'current_research_fully_fed', 'supplies': rows,
                 'collection_only': False}
@@ -246,7 +270,7 @@ def current_research_supply(planner):
 
 
 def future_research_demands(snapshot, catalog) -> list[tuple[str, int]]:
-    """Prepare one next science batch only when current research is fully fed."""
+    """Prepare one next science batch under the current-research preview gate."""
     eligibility = future_research_eligibility(snapshot, catalog)
     if not eligibility['eligible']:
         return []

@@ -35,12 +35,30 @@ IO_KEYS = {'command_calls', 'batch_calls', 'failed_calls', 'request_bytes', 'res
 _CURRENT: ContextVar['Ledger | None'] = ContextVar('jev_iteration_timing', default=None)
 
 
+_thread_state = threading.local()
+
+
+class _ThreadLifetime:
+    def __init__(self):
+        # Low-level workers can reuse both an ID and a cached DummyThread.
+        if not hasattr(_thread_state, 'token'):
+            _thread_state.token = object()
+        self.token = _thread_state.token
+        self.thread = threading.current_thread()
+
+    def matches(self, thread_id: int) -> bool:
+        return (thread_id == threading.get_ident()
+                and self.thread is threading.current_thread()
+                and self.token is getattr(_thread_state, 'token', None))
+
+
 class Ledger:
     def __init__(self, *, clock=None, cpu_clock=None, thread_clock=None):
         self.clocks = (clock or time.perf_counter_ns, cpu_clock or time.process_time_ns,
                        thread_clock or getattr(time, 'thread_time_ns', lambda: 0))
         self.thread_available = thread_clock is not None or callable(getattr(time, 'thread_time_ns', None))
         self.thread_id = threading.get_ident()
+        self._thread_lifetime = _ThreadLifetime()
         self.rows: dict[str, dict] = {}
         self.io = dict.fromkeys(IO_KEYS, 0)
         self.stack: list[dict] = []
@@ -50,7 +68,7 @@ class Ledger:
 
     def read(self):
         try:
-            if threading.get_ident() != self.thread_id:
+            if not self._thread_lifetime.matches(self.thread_id):
                 raise ValueError("Timing crossed Python threads")
             value = tuple(clock() for clock in self.clocks)
             if any(type(v) is not int or v < 0 for v in value):
@@ -152,7 +170,8 @@ def _gap(pending: dict, current_start) -> dict:
     end = pending['end']
     boundary = pending['sleep_boundary']
     complete = (pending['sleep_valid'] and end is not None and boundary is not None
-                and current_start is not None and pending['thread_id'] == threading.get_ident()
+                and current_start is not None
+                and pending['_thread_lifetime'].matches(pending['thread_id'])
                 and all(now >= previous for now, previous in zip(current_start, boundary)))
     totals = dict(zip(CLOCKS, (b - a for a, b in zip(end, current_start)))) if complete else None
     sleep = pending['sleep_ns']
@@ -193,7 +212,8 @@ def profiled_iteration(method):
         finally:
             _CURRENT.reset(token)
             self._timing_pending = {'summary': ledger.snapshot(index, status), 'end': ledger.end,
-                'clocks': ledger.clocks, 'thread_id': ledger.thread_id, 'sleep_ns': dict.fromkeys(CLOCKS, 0),
+                'clocks': ledger.clocks, 'thread_id': ledger.thread_id,
+                '_thread_lifetime': ledger._thread_lifetime, 'sleep_ns': dict.fromkeys(CLOCKS, 0),
                 'sleep_boundary': ledger.end, 'sleep_valid': True, 'sleep_calls': 0,
                 'sleep_failed': 0, 'requested_sleep_ns': 0}
     return wrapped
@@ -226,7 +246,7 @@ def loop_sleep(loop, delay: float, operation: Callable[[], object]):
         return operation()
     def read():
         try:
-            if pending['thread_id'] != threading.get_ident():
+            if not pending['_thread_lifetime'].matches(pending['thread_id']):
                 raise ValueError('Timing crossed Python threads')
             value = tuple(clock() for clock in pending['clocks'])
             if any(type(v) is not int or v < 0 for v in value): raise ValueError('invalid clock')

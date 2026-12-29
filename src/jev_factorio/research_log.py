@@ -184,6 +184,10 @@ def _json_value(value: object) -> None:
     raise ValueError("Evidence must contain only finite JSON values and string keys")
 
 
+class _RedactedKeyCollision(Exception):
+    """Signal a collision before input validation has finished."""
+
+
 class Redactor:
     """Defense in depth for payloads; provenance itself uses an allowlist.
 
@@ -208,24 +212,44 @@ class Redactor:
 
     @measured("research_redact_validate")
     def clean(self, value: object) -> object:
+        try:
+            return self._clean_value(value)
+        except _RedactedKeyCollision:
+            pass
+        # A malformed input took precedence over any collision in the two-pass
+        # walk. Check the whole input before reporting a collision.
         _json_value(value)
-        return self._clean_validated(value)
+        raise ValueError("Redaction produced duplicate evidence keys")
 
-    def _clean_validated(self, value: object) -> object:
-        """Detach and redact an already validated tree without rescanning subtrees."""
-        if type(value) is str:
+    def _clean_value(self, value: object) -> object:
+        """Validate input while detaching and redacting its retained values."""
+        value_type = type(value)
+        if value_type is str:
+            _validate_json_string(value)
             return self.text(value)
-        if type(value) is list:
-            return [self._clean_validated(item) for item in value]
-        if type(value) is dict:
+        if value is None or value_type in (bool, int):
+            return value
+        if value_type is float and math.isfinite(value):
+            return value
+        if value_type is list:
+            items = []
+            for item in value:
+                items.append(self._clean_value(item))
+            return items
+        if value_type is dict and all(type(key) is str for key in value):
             result = {}
             for key, item in value.items():
+                _validate_json_string(key)
                 safe_key = self.text(key)
                 if safe_key in result:
-                    raise ValueError("Redaction produced duplicate evidence keys")
-                result[safe_key] = REDACTED if _SENSITIVE.search(key) else self._clean_validated(item)
+                    raise _RedactedKeyCollision
+                if _SENSITIVE.search(key):
+                    _json_value(item)
+                    result[safe_key] = REDACTED
+                else:
+                    result[safe_key] = self._clean_value(item)
             return result
-        return value
+        raise ValueError("Evidence must contain only finite JSON values and string keys")
 
 
 @measured("trace_normalize_redact")
