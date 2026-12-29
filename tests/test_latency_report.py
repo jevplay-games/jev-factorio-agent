@@ -1,10 +1,14 @@
 import json
 from copy import deepcopy
+from pathlib import Path
 
 import pytest
 
 from jev_factorio.latency_report import analyze, distribution
 from jev_factorio.observation import ObservationProfile
+
+
+LEGACY_EXAMPLE = Path(__file__).resolve().parents[1] / 'examples/legacy_latency.fixture.jsonl'
 
 
 def write(path, rows):
@@ -38,6 +42,52 @@ def test_sanitized_report_reconciles_and_preserves_legacy_unknown(tmp_path):
     assert not report['native_acceptance_proven']
     assert 'private-' not in json.dumps(report) and 'sensitive' not in json.dumps(report)
     assert report['source_commit']=='a'*40
+
+
+def test_documented_legacy_report_keeps_missing_clocks_unknown(tmp_path):
+    legacy_row = json.loads(LEGACY_EXAMPLE.read_text().splitlines()[0])
+    report = analyze(write(tmp_path / 'legacy.jsonl', [legacy_row]))
+    d, c = report['distributions'], report['counts']
+
+    assert report['legacy_profiles_without_cpu_partition'] == 1
+    assert report['profiles_without_native_profiler_stages'] == 1
+    assert report['reconciled_partitions'] == 0
+    assert report['iteration_timing']['records_without_prior_timing'] == 1
+    assert 'intentional_sleep_separation' in report['unavailable']
+    assert 'record_utc_to_next_observe_utc_gap' not in d  # No next observation in this input.
+    assert d['observe_utc_to_record_utc'] == distribution([1_000_000_000])
+    # A present legacy wall residual is not a CPU or exclusive cost.
+    assert {key: value for key, value in d.items() if key.startswith('observation_')} == {
+        'observation_wall': distribution([10]),
+        'observation_calls:other:inclusive_aggregate': distribution([0]),
+        'observation_subcalls:entities:inclusive_aggregate': distribution([6]),
+    }
+    for label in ('observation_calls:other', 'observation_subcalls:entities'):
+        for metric in ('exclusive_aggregate', 'process_cpu_aggregate', 'exclusive_process_cpu_aggregate'):
+            assert c[f'{label}:{metric}:unavailable'] == 1
+
+
+def test_documented_report_reconciles_only_exclusive_attributed_costs():
+    report = analyze(LEGACY_EXAMPLE)
+    d = report['distributions']
+
+    assert report['records'] == 2
+    assert report['observation_profiles'] == 2
+    assert report['legacy_profiles_without_cpu_partition'] == 1
+    assert report['reconciled_partitions'] == 1
+    assert d['observation_wall'] == distribution([10, 100])
+    assert d['observation_process_cpu'] == distribution([70])
+    for clock, expected in [('wall', [20, 30, 0, 50]), ('cpu', [10, 20, 0, 40])]:
+        prefix = f'observation_exclusive_{clock}:'
+        parts = [d[prefix + name] for name in ('rpc', 'helpers', 'decode', 'unattributed')]
+        assert parts == [distribution([value]) for value in expected]
+        assert sum(part['total_ns'] for part in parts) == {'wall': 100, 'cpu': 70}[clock]
+    helper = 'observation_subcalls:entities:'
+    assert d[helper + 'inclusive_aggregate'] == distribution([6, 50])
+    assert d[helper + 'exclusive_aggregate'] == distribution([30])
+    assert d['observation_calls:other:inclusive_aggregate'] == distribution([0, 20])
+    assert 'not additive' in report['scopes']['observation_labels']
+    assert report['native_acceptance_proven'] is False
 
 
 def test_native_profiler_stages_are_nested_and_missing_is_not_zero(tmp_path):
@@ -78,13 +128,13 @@ def test_native_profiler_malformed_or_disputed_evidence_fails_closed(tmp_path,na
         analyze(write(tmp_path/'log',[row]))
 
 
-def test_gap_is_record_to_next_observation_not_watchdog_delay(tmp_path):
-    first=record();second=deepcopy(first)
-    second['recorded_at_utc']='2026-09-26T00:00:05+00:00'
-    second['phases'][0]['at_utc']='2026-09-26T00:00:03+00:00'
-    result=analyze(write(tmp_path/'log',[first,second]))
-    assert result['distributions']['record_utc_to_next_observe_utc_gap']['median_ns']==2_000_000_000
+def test_gap_is_record_to_next_observation_not_watchdog_delay():
+    result = analyze(LEGACY_EXAMPLE)
+    d = result['distributions']
+    assert d['record_utc_to_next_observe_utc_gap'] == distribution([2_000_000_000])
     assert 'UTC' in result['scopes']['gap']
+    assert 'intentional_sleep_separation' in result['unavailable']
+    assert not any(key.startswith('iteration_gap:') for key in d)
 
 
 @pytest.mark.parametrize('damage', ['partition','negative','label','mixed','truncated','budget','nan'])

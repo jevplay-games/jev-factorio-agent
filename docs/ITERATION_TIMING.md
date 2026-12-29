@@ -179,9 +179,59 @@ does not claim identical legacy files. Tests distinguish busy Python computation
 from a sleeping fixture using broad CPU-versus-wall attribution assertions, not
 fragile tiny elapsed-time speed gates.
 
+### Reading the September 26 historical diagnosis (#96)
+
+The September 26, 2026 diagnosis describes measurements under live contention,
+not a benchmark of current main. The deployed revision `0b5242b7` and the
+inspected revision `d390aa75` both define the legacy observation fields in
+`src/jev_factorio/observation.py`. A sanitized export of that sample is not
+available in the repository. Its counts, percentiles and elapsed totals cannot
+be reproduced here; do not construct input rows from the issue's aggregates.
+
+- **Observation start to recorded result** contains observation, candidate
+  planning and dispatch. A transfer/craft-request RPC stage covers only that
+  part of dispatch, not movement or mining. The per-record checkpoint costs are
+  inclusive and can occur inside observation or dispatch. These rows overlap;
+  neither their totals nor their medians or p95s form an elapsed-time budget.
+- **Legacy `local_unattributed_ns`** was observation wall time minus directly
+  wrapped RPC and instrumented envelope decoding, clamped at zero. Opaque FLE
+  helpers could retain their original client, so their inclusive costs could
+  sit inside that residual, including any unwrapped RPCs and internal parsing.
+  The residual is not local CPU, network delay, or a separate cost to add to
+  the helpers. Missing CPU, native time and retry/backoff remain unknown.
+- **Recorded result to next observation** is a UTC gap, not the configured
+  sleep or watchdog cadence. The legacy record timestamp does not mark the end
+  of emission. `CausalTrace.call` stopped its operation timer before result
+  capture and emission, and [Stage 4](STAGE4_PERFORMANCE.md#overhead-reporting)
+  collected checkpoint metrics before constructing the record. Neither the UTC
+  gap nor an outer observation duration minus backend time isolates logging or
+  separates intentional sleep from other work.
+
+To see how the current offline report handles those limits, run:
+
+```sh
+PYTHONPATH=src python3 -m jev_factorio.latency_report examples/legacy_latency.fixture.jsonl
+```
+
+This two-record example uses synthetic durations and UTC timestamps, not data
+from the historical run. It has two observation-wall samples but only one
+observation process-CPU sample and one reconciled partition. The legacy producer
+shape contains a measured-zero RPC, `2` ns of decode, and an `8` ns
+`local_unattributed_ns` residual. The report keeps the `6` ns helper sample
+inclusive and does not turn the residual into CPU or exclusive time.
+In the attributed record, the helper's inclusive `50` ns contains `20` ns of
+RPC. Its exclusive cost is `30` ns, so RPC `20` + helper `30` + decode `0` +
+unattributed `50` gives the measured `100` ns wall total. The separate
+process-CPU partition sums to `70` ns. Adding inclusive helper time to its
+corresponding partition would double-count time. The timestamps show a
+`2`-second record-to-next-observation UTC gap, but intentional sleep remains
+unknown. The example does not infer native timing.
+
 ## Acceptance boundary
 
-No mock, fake client, Lua fixture, local filesystem benchmark or report proves
+The historical example and report regression tests cover offline compatibility
+only; the later native acceptance run is separate. No mock, fake client, Lua
+fixture, local filesystem benchmark or report proves
 native speedup, safe shared-client concurrency, deployed capacity, sustained
 science/research, or paid coal/downstream flow. #96 still needs the installed
 helper/retry/native availability audit and exact-source native comparison. #92
