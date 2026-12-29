@@ -22,6 +22,36 @@ def _input_built(parts: dict) -> bool:
             and parts.keys() == {'inserter', 'drill', *(f'belt:{i}' for i in range(1, belts + 1))})
 
 
+def _check_layout_unit(layout: str, kind: str, source_unit: int) -> None:
+    # Joint and older layouts all start with the kind and furnace unit.
+    if layout.split(':', 2)[:2] != [kind, str(source_unit)]:
+        raise CompletionRefused(f"Retained {kind} layout belongs to another furnace")
+
+
+def _bounds_overlap(first, second) -> bool:
+    (left, top), (right, bottom) = first
+    (other_left, other_top), (other_right, other_bottom) = second
+    return left < other_right and other_left < right and top < other_bottom and other_top < bottom
+
+
+def _check_solid_footprints(endpoints, occupied) -> None:
+    checked = []
+    for endpoint in endpoints:
+        unit = endpoint['unit_number']
+        bounds = endpoint['bounds']
+        footprint = (solid_routes.point(bounds['left_top']), solid_routes.point(bounds['right_bottom']))
+        for other_unit, other_footprint in checked:
+            if unit != other_unit and _bounds_overlap(footprint, other_footprint):
+                raise CompletionRefused("Distinct solid route endpoints overlap")
+        # The retained world is already bound. A chest may be both a paid
+        # component and an endpoint, with its identity and position checked above.
+        for (_, x, y), occupant in occupied.items():
+            tile = ((x - .5, y - .5), (x + .5, y + .5))
+            if occupant != unit and _bounds_overlap(footprint, tile):
+                raise CompletionRefused("Paid construction overlaps a solid route endpoint")
+        checked.append((unit, footprint))
+
+
 def _check_route_identities(memory: CampaignMemory) -> None:
     """Allow shared references only when they identify the same entity."""
     units: dict[str, int] = {}
@@ -44,9 +74,9 @@ def _check_route_identities(memory: CampaignMemory) -> None:
             bind(part['role'], part['unit_number'], part_names[key])
 
     # Input and output receipts omit the step list, including successor mirrors.
-    for field, part_names in (('input_commitments', input_routes.PARTS),
-                              ('output_commitments', output_buffers.PARTS)):
-        for source, route in getattr(memory, field, {}).items():
+    for kind, part_names in (('input', input_routes.PARTS), ('output', output_buffers.PARTS)):
+        for source, route in getattr(memory, kind + '_commitments', {}).items():
+            _check_layout_unit(route['layout'], kind, route['source_unit'])
             bind(source, route['source_unit'], 'stone-furnace')
             bind_parts(route['parts'], part_names)
     for source, project in getattr(memory, 'successor_projects', {}).items():
@@ -92,6 +122,7 @@ def _check_route_identities(memory: CampaignMemory) -> None:
         worlds.add((epoch['surface_index'], epoch['force_index']))
     if len(worlds) > 1:
         raise CompletionRefused("Retained routes disagree on surface or force")
+    _check_solid_footprints(endpoints, occupied)
 
     if routes:
         actor = next(iter(routes.values()))['actor_unit']
@@ -174,6 +205,8 @@ def _check_construction(memory: CampaignMemory) -> None:
                 or not _input_built(receipt['input'])
                 or receipt['output'].keys() != output_buffers.PARTS.keys()):
             raise CompletionRefused("Successor project remains unresolved")
+        for kind in ('input', 'output'):
+            _check_layout_unit(receipt[kind + '_layout'], kind, project['source_unit'])
         if source in inputs and inputs[source] != {
             'source_unit': project['source_unit'], 'layout': receipt['input_layout'],
             'parts': receipt['input'],

@@ -616,6 +616,40 @@ def test_successor_project_holds_and_qualified_receipts(tmp_path, status):
     unchanged(path, raw, value, allowed=status == 'qualified')
 
 
+@pytest.mark.parametrize('input_layout, output_layout, allowed', [
+    ('input:17:joint', 'output:17:joint', True),
+    ('input:999:joint', 'output:17:joint', False),
+    ('input:17:joint', 'output:999:joint', False),
+    ('input:17:1', 'output:17', True),
+    ('input:17:1', 'output:17:1:0:4', True),
+    ('input:999:1', 'output:17:1:0:4', False),
+    ('input:17:1', 'output:999:1:0:4', False),
+])
+def test_successor_layouts_match_furnace(tmp_path, input_layout, output_layout, allowed):
+    from test_acceptance_regression_gates import successor_boundary, GROWTH
+
+    value, _ = successor_boundary()
+    receipt = value['successor_receipts'][GROWTH]
+    receipt.update(input_layout=input_layout, output_layout=output_layout)
+    # All copies of the input layout agree even when they claim another unit.
+    for section in ('use', 'qualification'):
+        receipt[section]['input_layout'] = input_layout
+    check_retained_owners(tmp_path, value, allowed=allowed)
+
+
+@pytest.mark.parametrize('family', ['input', 'output'])
+@pytest.mark.parametrize('unit', [17, 999])
+def test_ordinary_layout_matches_furnace(tmp_path, family, unit):
+    from test_cross_family_paid_identity import _input_memory, _output_owner
+
+    memory = _input_memory()
+    memory.output_commitments = _output_owner(source='recipe:iron-plate', source_unit=17)
+    route = next(iter(getattr(memory, family + '_commitments').values()))
+    kind, _, suffix = route['layout'].split(':', 2)
+    route['layout'] = f'{kind}:{unit}:{suffix}'
+    check_retained_owners(tmp_path, asdict(memory), allowed=unit == 17)
+
+
 @pytest.mark.parametrize('copper_first', [True, False])
 @pytest.mark.parametrize('second_start, first_completed, allowed', [
     (0, 300, False),
@@ -953,13 +987,63 @@ def test_solid_endpoint_matches_paid_outpost_position(tmp_path, aligned):
     source = next(iter(value['solid_commitments'].values()))['source']
     chest = outpost['parts']['chest']
     chest['unit_number'] = source['unit_number']
-    source.update(role=chest['role'], name='wooden-chest', inventory='chest', recipe='')
+    source.update(role=chest['role'], name='wooden-chest', inventory='chest', recipe='',
+                  position={'x': 1.5, 'y': .5},
+                  bounds={'left_top': {'x': 1, 'y': 0}, 'right_bottom': {'x': 2, 'y': 1}})
     value['solid_intents'][0]['source'] = chest['role']
     if aligned:
         for step in outpost['steps']:
-            step['position']['x'] -= 149
+            step['position']['x'] -= 148
             step['position']['y'] += 2
     check_retained_owners(tmp_path, value, allowed=aligned)
+
+
+@pytest.mark.parametrize('dx, dy, left, allowed', [
+    (-149, 2, -.9, False),  # Chest at the source assembler.
+    (-142, 2, -.9, False),  # Chest at the target assembler.
+    (-151, 0, -.9, False),  # Drill footprint crosses the source with its center outside.
+    (-152, 0, -.9, True),
+    (-152, 0, -1, True),  # Drill touches the edge.
+    (-152, 0, -1.25, False),  # Drill tile overlaps even though its center is outside.
+])
+def test_paid_outpost_avoids_solid_endpoints(tmp_path, dx, dy, left, allowed):
+    from test_cross_family_paid_identity import _outpost_memory, _solid_memory
+
+    value = asdict(_outpost_memory())
+    solid = asdict(_solid_memory())
+    value.update({key: row for key, row in solid.items() if key.startswith('solid_')})
+    source = next(iter(value['solid_commitments'].values()))['source']
+    source['bounds']['left_top']['x'] = left
+    for step in value['outpost_commitments']['iron-ore']['steps']:
+        step['position']['x'] += dx
+        step['position']['y'] += dy
+    check_retained_owners(tmp_path, value, allowed=allowed)
+
+
+@pytest.mark.parametrize('dy, allowed', [(2, False), (3, True)])
+def test_distinct_solid_endpoint_bounds_do_not_overlap(tmp_path, dy, allowed):
+    from test_cross_family_paid_identity import _solid_memory
+
+    memory = _solid_memory()
+    first = next(iter(memory.solid_commitments.values()))
+    second = deepcopy(first)
+    for side in ('source', 'target'):
+        endpoint = second[side]
+        endpoint['role'] += ':second'
+        endpoint['unit_number'] += 10
+        endpoint['position']['y'] += dy
+        for corner in endpoint['bounds'].values():
+            corner['y'] += dy
+    for step in second['steps']:
+        step['position']['y'] += dy
+    for part in second['parts'].values():
+        part.update(role=part['role'] + ':second', unit_number=part['unit_number'] + 10,
+                    receipt=part['receipt'] + ':second')
+    second.update(route='second-corridor', layout='solid-layout:2')
+    memory.solid_commitments[second['route']] = second
+    memory.solid_intents.append(dict(memory.solid_intents[0], source=second['source']['role'],
+                                     target=second['target']['role']))
+    check_retained_owners(tmp_path, asdict(memory), allowed=allowed)
 
 
 @pytest.mark.parametrize('actor', [11, 12, 100, 13])

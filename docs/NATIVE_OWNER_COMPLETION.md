@@ -32,11 +32,13 @@ be released or reconciled. Funding can clear after the first paid component.
 
 The preflight checks solid routes, coal sources, mining outposts, input routes
 and output buffers for missing parts. Each retained role must identify one
-distinct unit across furnaces, paid parts and route endpoints. Solid endpoints
-that reference paid parts must also agree on entity type. For example, a
-corridor can draw from a paid wooden chest. Fuel corridors may serve steel
-furnaces. A fuel target that also serves as an input or output producer,
-successor or predecessor must be a stone furnace.
+distinct unit across furnaces, paid parts and route endpoints. Solid endpoint
+footprints must be clear of other endpoints and paid construction. A corridor
+can draw from a paid wooden chest when the endpoint agrees on role, unit,
+entity type and position. Fuel corridors may serve steel furnaces. A fuel
+target that also serves as an input or output producer, successor or predecessor
+must be a stone furnace. Input and output layouts must identify the furnace
+recorded in the commitment or successor project.
 
 Each connector must have distinct endpoints and be complete with no pending
 cell. The preflight checks every receipt with `route_paid_coverage`. Each
