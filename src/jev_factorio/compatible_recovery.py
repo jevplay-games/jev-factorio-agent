@@ -46,6 +46,8 @@ def scope(memory, *, include_background_step: bool = True,
         value.pop("two_stage_decision", None)
     if value.get("planner_fault_recovery") is None:
         value.pop("planner_fault_recovery", None)
+    if value.get("transfer_failure_attribution") is None:
+        value.pop("transfer_failure_attribution", None)
     if not include_step_in_state:
         value.pop("background_step", None)
     # Exact checkpoint bytes and the full decoded-state digest bind every

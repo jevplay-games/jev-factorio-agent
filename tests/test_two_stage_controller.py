@@ -190,10 +190,12 @@ def test_absent_two_stage_record_preserves_historical_scope_digest():
     old = asdict(memory)
     old.pop('two_stage_decision')
     old.pop('planner_fault_recovery')
+    assert old.pop('transfer_failure_attribution') is None
     assert scope(memory)['state_sha256'] == digest_json(old)
     memory.two_stage_decision = {'present': 'must remain bound'}
     current = asdict(memory)
     current.pop('planner_fault_recovery')
+    assert current.pop('transfer_failure_attribution') is None
     assert scope(memory)['state_sha256'] == digest_json(current)
 
 

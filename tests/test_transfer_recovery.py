@@ -200,6 +200,26 @@ def test_build_and_check_recovery_requires_canonical_sealed_chain(tmp_path):
     assert run_dir.joinpath("integrity.json").is_file()
 
 
+def test_pre_attribution_recovery_reference_survives_reload(tmp_path):
+    memory, _, current, proof, _ = _recovery_case(tmp_path)
+    # Recreate the pre-upgrade binding independently of the current builder.
+    legacy = asdict(memory)
+    for key in ("transfer_recovery", "last_tick", "status", "reason", "transfer_failure_attribution"):
+        del legacy[key]
+    proof["checkpoint_sha256"] = hashlib.sha256(
+        json.dumps(legacy, sort_keys=True, allow_nan=False).encode()
+    ).hexdigest()
+    checkpoint = tmp_path / "checkpoint.json"
+    memory.save(checkpoint)
+    assert "transfer_failure_attribution" not in json.loads(checkpoint.read_bytes())
+
+    reloaded = CampaignMemory.load(checkpoint, SESSION, "iron_smelting")
+    result = check_recovery(reloaded, current)
+    assert result is not None and result["attempt_id"] == memory.attempt["id"]
+    reloaded.transfer_failure_attribution = [{"failure_number": 1}]
+    assert check_recovery(reloaded, current) is None
+
+
 @pytest.mark.parametrize("corruption", ["pending", "current", "sealed_event"])
 def test_recovery_fails_closed_on_checkpoint_world_or_log_corruption(tmp_path, corruption):
     memory, run_dir, current, _, _ = _recovery_case(tmp_path)

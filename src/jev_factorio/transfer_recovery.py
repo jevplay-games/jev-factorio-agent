@@ -27,6 +27,9 @@ def _hash(raw):
 
 def _binding(memory):
     data = asdict(memory)
+    # Pre-attribution references had no such field; bind any retained evidence.
+    if data.get("transfer_failure_attribution") is None:
+        data.pop("transfer_failure_attribution", None)
     # Observation advances last_tick before verification. Status/reason may be
     # changed by the supervisor; every other retained field must be identical.
     for key in ("transfer_recovery", "last_tick", "status", "reason"):

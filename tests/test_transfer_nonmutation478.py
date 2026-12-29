@@ -36,14 +36,15 @@ def _to_lua(lua, value):
 
 def composed_fle_backend(*, action="factory_insert", capacity=0, accepted=20,
                          reply="normal", source=20, reachable=True,
-                         refund_success=True, observed=False, factory_source=None):
+                         refund_success=True, observed=False, factory_source=None,
+                         item="automation-science-pack", role="utility:lab", unit=19,
+                         receipt="transfer:0", tick=11):
     """Run the real transfer Lua under the real FLE and NativeFactory adapters."""
     lua54 = pytest.importorskip("lupa.lua54")
     lua = lua54.LuaRuntime(unpack_returned_tuples=True)
     extracting = action == "factory_extract"
-    item, role, receipt = "automation-science-pack", "utility:lab", "transfer:0"
     lua.execute(f"""
-        game = {{tick=11}}
+        game = {{tick={tick}}}
         defines = {{inventory={{character_main=1, chest=2, furnace_source=3,
                                 fuel=4, lab_input=5, assembling_machine_input=6}}}}
         is_extract = {str(extracting).lower()}
@@ -104,13 +105,13 @@ def composed_fle_backend(*, action="factory_insert", capacity=0, accepted=20,
             get_inventory=function() return actor_inventory end}}
         player = {{index=1, character=agent, surface=surface,
             can_reach_entity=function() return reach_result end}}
-        machine = {{valid=true, name="lab", type="lab", unit_number=19,
+        machine = {{valid=true, name="lab", type="lab", unit_number={unit},
             surface=surface, force=force, position={{x=0,y=0}},
             get_inventory=function() return machine_inventory end,
             get_output_inventory=function() return machine_inventory end}}
         storage = {{jev_session_id="receipt-session", jev_player_index=1,
             agent_characters={{agent}}, fair={{actor=function() return player end}},
-            campaign={{entities={{["utility:lab"]=machine}}, receipts={{}}, receipt_order={{}}}}}}
+            campaign={{entities={{[{json.dumps(role)}]=machine}}, receipts={{}}, receipt_order={{}}}}}}
         last_print = nil
         rcon = {{print=function(value) last_print=value end}}
         local function quote(value)
@@ -156,7 +157,7 @@ def composed_fle_backend(*, action="factory_insert", capacity=0, accepted=20,
                 "schema": 1, "session_id": "receipt-session", "actor_unit": 7,
                 "player_index": 1, "surface_index": 1, "force_index": 1,
             },
-            "entities": {role: {"name": "lab", "unit_number": 19, "input": {},
+            "entities": {role: {"name": "lab", "unit_number": unit, "input": {},
                                 "output": machine_output}},
             "receipts": {},
         },

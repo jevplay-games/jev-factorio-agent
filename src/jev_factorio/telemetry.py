@@ -326,7 +326,7 @@ def validate_attempt(attempt: dict, *, finished: bool = False) -> None:
     if finished:
         fields |= {"outcome", "finished_tick", "finished_at_utc", "latency_seconds"}
     if (not isinstance(attempt, dict)
-            or set(attempt) not in (fields, fields | {'cleared_capital_unpaid'})
+            or set(attempt) - {'cleared_capital_unpaid', 'transfer_source'} != fields
             or ('cleared_capital_unpaid' in attempt
                 and type(attempt['cleared_capital_unpaid']) is not bool)):
         raise ValueError("Invalid attempt fields")
@@ -371,6 +371,9 @@ def validate_attempt(attempt: dict, *, finished: bool = False) -> None:
                     or request["receipt"] != attempt["receipt"]
                     or request["machine_unit_number"] != attempt["expected_unit_number"]):
                 raise ValueError("Transfer preflight proof does not match its attempt")
+    if "transfer_source" in attempt:
+        from .transfer_attribution import validate_transfer_source
+        validate_transfer_source(attempt)
     if attempt["observation_error"] is not None:
         event = attempt["observation_error"]
         validate_phase(event)
