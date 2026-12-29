@@ -132,7 +132,8 @@ def validate_spec(spec, catalog=None, researched=None):
 
 
 def validate_state(state, last_tick):
-    if not isinstance(state, dict) or set(state) != STATE_FIELDS:
+    if (not isinstance(state, dict) or set(state) not in (STATE_FIELDS, STATE_FIELDS | {'unpaid'})
+            or 'unpaid' in state and type(state['unpaid']) is not bool):
         raise ValueError('Invalid capital investment checkpoint')
     validate_spec(state['spec'])
     if (state['stage'] not in STAGES

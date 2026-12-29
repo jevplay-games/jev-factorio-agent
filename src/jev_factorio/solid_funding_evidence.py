@@ -374,6 +374,11 @@ def _bill_deferral_matches(record, selected):
         stock = SupplyLedger.capture(snapshot, SimpleNamespace(recipes={})).forecast_stock()
     except (ValueError, TypeError, KeyError, AttributeError, ArithmeticError):
         return False
+    # The recorded target counts recipe ingredients. The same item can also
+    # appear as a top-level demand, and each batch can cover both uses.
+    units_before_last_batch = target + demands.get(step.item, 0) - (produced - produced // batches)
+    if stock.get(step.item, 0) + 1e-9 >= units_before_last_batch:
+        return False
     return (isinstance(start, dict)
             and any(stock.get(item, 0) < amount for item, amount in demands.items())
             and shared.get('basis') == 'current_catalog_shared_material_bill_and_native_recipe'
@@ -421,13 +426,39 @@ def _independent_research_gather(record, selected, snapshot, base_id):
             and selected.description.startswith(f'Prefetch research supply: {amount} {item}. '))
 
 
+def _capital_gather_bound(snapshot, plan_id, marker, investment):
+    from .planning import capital
+
+    if not isinstance(marker, dict) or set(marker) != {'spec', 'stage', 'observed_tick'}:
+        return False
+    spec, stage = marker['spec'], marker['stage']
+    try:
+        capital.validate_spec(spec)
+        if investment is not None:
+            capital.validate_state(investment, snapshot.tick)
+            if (not _same(spec, investment['spec']) or snapshot.tick >= investment['deadline_tick']):
+                return False
+    except (ValueError, TypeError, KeyError):
+        return False
+    entity = snapshot.factory.get('entities', {}).get(spec['role'])
+    if investment is None or investment['unit_number'] is None:
+        if entity is not None or stage != 'kit':
+            return False
+    elif (not isinstance(entity, dict) or entity.get('name') != spec['machine']
+          or not _same(entity.get('unit_number'), investment['unit_number']) or stage != 'supply'):
+        return False
+    return (plan_id.startswith(f"{spec['key']}:{stage}:factory:factory_gather:")
+            and _tick(marker['observed_tick']) and marker['observed_tick'] <= snapshot.tick)
+
+
 def _gather_identity_matches(record, plan_id, selected, history, session_id, *,
-                             deferred=False, background_active=False):
+                             deferred=False, legacy_background=False, late_capital=False):
     """Recover the base gather before accepting its failure-budget identity."""
     from .planning.decision_support import _position
     from .planning.factory import FactoryPlanner
     from .planning.gather_remainder import gather_remainder_plan
     from .skills import Plan
+    from .factory_contract import canonical_resource_site
 
     snapshot = GameSnapshot(**record['state'])
     prefix, marker, tail = plan_id.rpartition('factory:factory_gather:')
@@ -445,10 +476,14 @@ def _gather_identity_matches(record, plan_id, selected, history, session_id, *,
     identity = planner._fair_resource_identity(resource, target)
     if identity is None:
         return False
-    step = Step('factory_gather', 'inventory', resource, target,
-                parameters={'resource': resource, 'quantity': target - carried})
+    site = snapshot.factory['fair_resource_targets'][resource]
+    parameters = {'resource': resource, 'quantity': target - carried}
+    if resource == 'wood':
+        parameters['site'] = canonical_resource_site(site, resource)
+        if parameters['site'] is None:
+            return False
+    step = Step('factory_gather', 'inventory', resource, target, parameters=parameters)
     if deferred:
-        site = snapshot.factory['fair_resource_targets'][resource]
         if (not selected.steps or resource == selected.steps[0].item
                 or not step.allowed(snapshot) or step.satisfied(snapshot)
                 or _position(snapshot.player_position) is None or _position(site['position']) is None):
@@ -462,8 +497,13 @@ def _gather_identity_matches(record, plan_id, selected, history, session_id, *,
                 or not _same(selected.steps[0].parameters, step.parameters)):
             return False
         gather = replace(selected, id=base_id)
-    # Independent candidates use the observed site and the base failure budget.
-    if background_active or _independent_research_gather(record, selected, snapshot, base_id):
+    if late_capital:
+        return (not deferred and plan_id == base_id and resource in snapshot.nearby_resources
+                and step.allowed(snapshot) and not step.satisfied(snapshot)
+                and (plan_id != selected.id or not selected.steps[0].costs))
+    # Old background controllers bypassed remainder compilation.
+    if record['planning_diagnostics']['schema'] == 1 and (
+            legacy_background or _independent_research_gather(record, selected, snapshot, base_id)):
         return plan_id == base_id
     return gather_remainder_plan(gather, snapshot, history, session_id).id == plan_id
 
@@ -512,11 +552,12 @@ def _partial_gather_reconciled(receipt, record, fresh, plan, index, pending, att
 
 def _ordinary_frontier_matches(record: dict, definition: dict, budgets: dict,
                                initial_attribution: dict, final_attribution: dict,
-                               funding, *, committed=False, selection_memory=None) -> bool:
+                               funding, *, committed=False, selection_memory=None,
+                               capital_at_selection=None) -> bool:
     from .planning import connection_identity, fuel_failure_budget
     from .skills import Plan
     diagnostics = record.get('planning_diagnostics')
-    if (not isinstance(diagnostics, dict) or diagnostics.get('schema') != 1
+    if (not isinstance(diagnostics, dict) or diagnostics.get('schema') not in (1, 2)
             or type(diagnostics.get('schema')) is not int
             or diagnostics.get('boundary') != 'post_capability_frontier'
             or not _same(diagnostics.get('observed_tick'), record['state']['tick'])):
@@ -538,8 +579,8 @@ def _ordinary_frontier_matches(record: dict, definition: dict, budgets: dict,
                    for value in research_ids)
             or len(set(research_ids)) != len(research_ids)):
         return False
-    if research_ids and set(research_ids) != {
-            value for value in generated if 'factory:factory_gather:' in value}:
+    if research_ids and (diagnostics['schema'] != 1 or set(research_ids) != {
+            value for value in generated if 'factory:factory_gather:' in value}):
         return False
 
     # A changed receipt has no recorded effective tick. Every connection
@@ -547,6 +588,28 @@ def _ordinary_frontier_matches(record: dict, definition: dict, budgets: dict,
     floor_states = {}
 
     selected = Plan.from_dict(definition)
+    capital_gather_id = None
+    selected_marker = (selected.materials or {}).get('capital_investment')
+    origin = diagnostics.get('capital_frontier_gather')
+    if origin is None and diagnostics['schema'] == 1 and capital_at_selection is not None and (
+            generated == [selected.id] and selected_marker and ':remainder-quantity:' not in selected.id
+            and selected.steps[0].action == 'factory_gather'):
+        # The old frontier returned a retained gather as its only candidate.
+        origin = {'id': selected.id, 'investment': selected_marker}
+    if origin is not None:
+        snapshot = GameSnapshot(**record['state'])
+        if (selected.goal != 'rocket_launch' or record.get('factory_scheduling') != 'ready-work'
+                or snapshot.factory.get('crafting_queue', 0) or funding is not None
+                or not isinstance(origin, dict) or set(origin) != {'id', 'investment'}
+                or origin['id'] not in generated or origin['id'] in deferred
+                or not _capital_gather_bound(snapshot, origin['id'], origin['investment'], capital_at_selection)
+                or not _same(origin['investment']['observed_tick'], snapshot.tick)
+                or origin['id'] == selected.id and not _same(origin['investment'], selected_marker)
+                or capital_at_selection is not None and generated != [origin['id']]
+                or capital_at_selection is None and _budget(budgets, origin['investment']['spec']['key']) not in (0, 1)
+                or _budget(budgets, origin['id']) not in (0, 1)):
+            return False
+        capital_gather_id = origin['id']
     if selection_memory is None:
         history = record.get('history', [])
         # Standalone frontier checks only have the captured record suffix.
@@ -567,10 +630,12 @@ def _ordinary_frontier_matches(record: dict, definition: dict, budgets: dict,
     partial_bases = {fuel_failure_budget.REMAINDER.sub('', value) for value in partial_ids}
 
     def budget_matches(plan_id, rejected=None):
-        if ((':remainder-quantity:' in plan_id or plan_id in partial_bases or plan_id in deferred)
+        late_capital = plan_id == capital_gather_id
+        if ((late_capital or ':remainder-quantity:' in plan_id or plan_id in partial_bases or plan_id in deferred)
                 and not _gather_identity_matches(record, plan_id, selected, history, session_id,
                                                  deferred=plan_id in deferred,
-                                                 background_active=background_active)):
+                                                 legacy_background=background_active,
+                                                 late_capital=late_capital)):
             return False
         direct = _budget(budgets, plan_id)
         if direct is None:
@@ -1132,7 +1197,12 @@ def _dispatch_admitted(step: Step, record: dict, owner: str, reservations: dict,
         if not successors.investment_step_allowed(projects, plan, step, snapshot):
             return False
     job = CraftJob.from_dict(job_data) if job_data is not None else None
-    if (job is not None and not job.permits(step) or not step.allowed(snapshot) or record.get('capital_investment') is not None
+    investment = record.get('capital_investment')
+    if investment is not None and (plan is None or step.action != 'factory_gather' or step.costs
+            or not _capital_gather_bound(snapshot, plan.id, (plan.materials or {}).get('capital_investment'), investment)
+            or not _gather_identity_matches(record, plan.id, plan, [], snapshot.session_id, late_capital=True)):
+        return False
+    if (job is not None and not job.permits(step) or not step.allowed(snapshot)
             or step.action == 'factory_place' and
                str((step.parameters or {}).get('role', '')).startswith('capacity:')):
         return False
@@ -1293,7 +1363,7 @@ def _coal_bill_release(state, snapshot, budgets, reserved, job, inputs):
     # Replay even a failed expansion (e.g. a cycle). A missing proof or a
     # decoding error is never itself evidence that the catalog was unavailable.
     catalog = Catalog(**data, machines={})
-    if not _same(coal_funding.bill_catalog_inputs(state['kit'], catalog), data):
+    if not _same(coal_funding.bill_catalog_inputs(state['kit'], catalog, snapshot.researched or []), data):
         raise ValueError('Unrelated coal catalog entries')
     reason = coal_funding.bill_release_reason(state, snapshot, catalog, reserved=reserved,
                                              job=job, failures=budgets)
@@ -1908,6 +1978,7 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
                         initial.get('connection_failure_attribution', {}),
                         final.get('connection_failure_attribution', {}), funding_at_selection,
                         selection_memory=selection_memory,
+                        capital_at_selection=capital_at_selection,
                         committed=bool(capital_at_selection or coal_locked or reservations or dispatch_job or recovery
                                        or _has_route_commitments(initial))):
                     issues.add('solid_funding_ordinary_frontier_unproven')

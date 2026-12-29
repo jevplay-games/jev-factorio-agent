@@ -7,6 +7,7 @@ Only current owned stock and enabled deterministic hand recipes can fund it.
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Iterable
 from copy import deepcopy
 from dataclasses import asdict, replace
 import math
@@ -32,6 +33,23 @@ MAX_BILL_RECIPES = 512
 STATE_FIELDS = {'schema', 'key', 'bundle', 'kit', 'held', 'catalog_sha256',
                 'started_tick', 'deadline_tick', 'actions'}
 MARKER_FIELDS = {'schema', 'key', 'bundle_sha256', 'catalog_sha256', 'observed_tick'}
+
+
+def _same_evidence(left: object, right: object) -> bool:
+    """Compare JSON evidence without Python's cross-type numeric equality.
+
+    Plan.to_dict retains tuples, while a JSON checkpoint reload uses lists.
+    Both represent JSON arrays; all scalar types remain distinct.
+    """
+    if type(left) in (list, tuple) and type(right) in (list, tuple):
+        return len(left) == len(right) and all(_same_evidence(a, b) for a, b in zip(left, right))
+    if type(left) is dict and type(right) is dict:
+        return (all(type(key) is str for key in left)
+                and all(type(key) is str for key in right)
+                and left.keys() == right.keys()
+                and all(_same_evidence(value, right[key]) for key, value in left.items()))
+    return (type(left) is type(right) and type(left) in (str, int, float, bool, type(None))
+            and left == right)
 
 
 def project_key(targets: list) -> str:
@@ -245,41 +263,60 @@ def bill_observation(snapshot: GameSnapshot) -> dict:
             'factory': {k: state['factory'][k] for k in factory if k in state['factory']}}
 
 
-def bill_catalog_inputs(kit: dict, catalog: Catalog) -> dict:
-    """Retain all producer choices and unlocks reachable from this kit.
+def bill_catalog_inputs(kit: dict, catalog: Catalog, researched: Iterable[str] = ()) -> dict:
+    """Retain kit dependencies and catalog-wide failures at this observation.
 
     Following only selected batches would lose ambiguous or cyclic recipes
     precisely when material expansion fails.
     """
-    producers, ingredients = {}, {}
-    recipes = {}
-    for name, recipe in catalog.recipes.items():
-        try:
-            ingredients[name] = [item['name'] for item in recipe['ingredients']]
-            for product in recipe['products']:
-                producers.setdefault(product['name'], set()).add(name)
-        except (KeyError, TypeError):
-            # The native catalog indexes every recipe before expansion. Keep
-            # the broken row itself if it cannot be indexed by product.
-            recipes[name] = recipe
-    pending = set(kit)
-    while pending:
-        for name in producers.get(pending.pop(), ()):
-            if name not in recipes:
-                recipes[name] = catalog.recipes[name]
-                pending.update(ingredients[name])
-    if len(recipes) > MAX_BILL_RECIPES:
-        raise ValueError('Coal bill recipe evidence exceeds bound')
-    technologies = {}
+    technologies, unlocks, unlocked_by = {}, {}, {}
+    researched_now = frozenset(researched)
     for name, tech in catalog.technologies.items():
         try:
-            effects = [effect for effect in tech['effects']
-                       if effect.get('type') == 'unlock-recipe' and effect.get('recipe') in recipes]
+            unlocks[name] = catalog._technology_unlocks(tech)
         except (KeyError, TypeError, AttributeError):
             technologies[name] = {'effects': tech['effects']} if isinstance(tech, dict) and 'effects' in tech else {}
         else:
-            if effects:
-                technologies[name] = {'effects': effects}
+            for recipe in unlocks[name]:
+                unlocked_by.setdefault(recipe, []).append(name)
+
+    producers, ingredients, material_ids = {}, {}, {}
+    recipes = {}
+    for name, recipe in catalog.recipes.items():
+        try:
+            catalog._indexed_products(recipe)
+            material = catalog._material_recipe(recipe, unlocked_by, researched_now)
+            if material is not None:
+                material_ids.setdefault(material.id, []).append(name)
+            ingredients[name] = [item['name'] for item in recipe['ingredients']]
+            for product in recipe['products']:
+                producers.setdefault(product['name'], set()).add(name)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            # Material expansion checks the whole catalog before walking the kit.
+            recipes[name] = recipe
+    for names in material_ids.values():
+        if len(names) > 1:
+            recipes.update((name, catalog.recipes[name]) for name in names)
+
+    visited = set()
+    pending = set(kit)
+    while pending:
+        for name in producers.get(pending.pop(), ()):
+            if name not in visited:
+                visited.add(name)
+                recipes[name] = catalog.recipes[name]
+                pending.update(item for item in ingredients[name] if isinstance(item, str))
+    if len(recipes) > MAX_BILL_RECIPES:
+        raise ValueError('Coal bill recipe evidence exceeds bound')
+    recipe_names = set(recipes)
+    recipe_names.update(recipe['name'] for recipe in recipes.values()
+                        if isinstance(recipe, dict) and isinstance(recipe.get('name'), str))
+    for name, unlocked in unlocks.items():
+        relevant = unlocked & recipe_names
+        if relevant:
+            technologies[name] = {'effects': [effect for effect in catalog.technologies[name]['effects']
+                if effect.get('type') == 'unlock-recipe' and isinstance(effect.get('recipe'), str)
+                and effect['recipe'] in relevant]}
     return deepcopy({'version': catalog.version, 'hand_categories': catalog.hand_categories,
                      'recipes': recipes, 'technologies': technologies})
 
@@ -323,7 +360,7 @@ def candidate(snapshot: GameSnapshot, catalog: Catalog, *, reserved=None, job=No
 
 
 def held_stock(snapshot: GameSnapshot, catalog: Catalog, kit: dict, reserved=None, job=None) -> dict:
-    ledger = SupplyLedger.capture(snapshot, catalog, reserved=reserved, job=job)
+    ledger = SupplyLedger.capture_inventory(snapshot, reserved=reserved, job=job)
     return {item: int(min(amount, ledger.carried.get(item, 0))) for item, amount in kit.items()
             if min(amount, ledger.carried.get(item, 0)) > 0}
 
@@ -356,7 +393,7 @@ def fresh_permission(plan: Plan, step: Step, snapshot: GameSnapshot, catalog: Ca
         marker = (plan.materials or {}).get(MARKER)
         if (not isinstance(marker, dict) or set(marker) != MARKER_FIELDS
                 or not solid.integer(marker['observed_tick'], 0, snapshot.tick)
-                or len(plan.steps) != 1 or step != plan.steps[0]):
+                or len(plan.steps) != 1 or not _same_evidence(asdict(step), asdict(plan.steps[0]))):
             return False
         if state:
             validate_active(state, plan, snapshot.tick, options.get("goal", "rocket_launch"))
@@ -366,10 +403,11 @@ def fresh_permission(plan: Plan, step: Step, snapshot: GameSnapshot, catalog: Ca
             check_state['actions'] -= 1
         current, _ = candidate(snapshot, catalog, **{**options, 'state': check_state})
         if (current is None or current.id != plan.id or current.goal != plan.goal
-                or (plan.materials or {}).get("coal_kit_cost") != current.materials["coal_kit_cost"]):
+                or not _same_evidence((plan.materials or {}).get("coal_kit_cost"),
+                                      current.materials["coal_kit_cost"])):
             return False
         expected = {**current.materials[MARKER], 'observed_tick': marker['observed_tick']}
-        if marker != expected:
+        if not _same_evidence(marker, expected):
             return False
         a, b = asdict(step), asdict(current.steps[0])
         if step.action == 'factory_extract':
@@ -379,7 +417,7 @@ def fresh_permission(plan: Plan, step: Step, snapshot: GameSnapshot, catalog: Ca
                 return False
             a['parameters'].pop('receipt')
             b['parameters'].pop('receipt')
-        return a == b
+        return _same_evidence(a, b)
     except (ValueError, KeyError, TypeError, AttributeError, IndexError):
         return False
 
@@ -389,7 +427,8 @@ def ranking_marker(plan: Plan, snapshot: GameSnapshot) -> bool:
     marker = (plan.materials or {}).get(MARKER)
     approved = getattr(snapshot, '_coal_kit_annotations', {})
     return (isinstance(marker, dict) and isinstance(approved, dict)
-            and plan.to_dict() == approved.get(plan.id)
-            and marker.get('schema') == 1 and marker.get('observed_tick') == snapshot.tick
+            and _same_evidence(plan.to_dict(), approved.get(plan.id))
+            and solid.integer(marker.get('schema'), 1, 1)
+            and solid.integer(marker.get('observed_tick'), snapshot.tick, snapshot.tick)
             and plan.id == marker.get('key') and len(plan.steps) == 1
             and plan.steps[0].action in {'factory_extract', 'factory_craft'})

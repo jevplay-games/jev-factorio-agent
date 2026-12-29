@@ -12,6 +12,7 @@ import concurrent.futures
 import hashlib
 import json
 import math
+import os
 import re
 import threading
 import time
@@ -36,12 +37,14 @@ from .blocked_persistence import DEFAULT_IDLE_OBSERVATIONS, IDLE_DELAY_SECONDS, 
 from .judgments import DEFAULT_MAX_REQUEST_BYTES, Decision, select_plan
 from .loop import AgentLoop
 from .memory import CampaignMemory, retain_latest_craft
+from .planning.capacity_evidence import CapacityHistory, observation_tick, valid_tick
 from .planning.goals import GOALS, completed, goal_order
 from .skills import Plan, compile_plans
 from .state import GameSnapshot
 from .provenance import gameplay_context
-from .telemetry import (DISPATCH_STAGES, DispatchCancelledBeforeEntry, error_code, fingerprint,
-                        make_attempt, phase, utc_now, validate_phase)
+from .telemetry import (DISPATCH_STAGES, MAX_PHASE_EVENTS, DispatchCancelledBeforeEntry,
+                        error_code, fingerprint, make_attempt, phase, trim_phases, utc_now,
+                        validate_phase)
 from .wait_record_codec import Encoder as WaitRecordEncoder, encode_line as encode_wait_line
 
 
@@ -478,6 +481,7 @@ class HierarchicalLoop(AgentLoop):
         self._persistent_idle_exhausted = False
         self._compact_next_record = False
         self._wait_record_encoder = WaitRecordEncoder("gameplay")
+        self._wait_log_position = None
         self._persistent_recovery_status = None
         self._persistent_runtime_wait_level = 0
         if resume_controller and (self.checkpoint is None or not self.checkpoint.is_file()):
@@ -544,6 +548,7 @@ class HierarchicalLoop(AgentLoop):
         self._process_id = uuid4().hex
         self._attempt_clock: tuple[str, float] | None = None
         self._phases: list[dict] = []
+        self._phases_truncated = False
         self._persistence_failed = False
         from .operational_safety import RuntimeSafety
         self._safety = RuntimeSafety(self.checkpoint, outputs=(
@@ -585,7 +590,6 @@ class HierarchicalLoop(AgentLoop):
         self._provider_health_circuit = (
             self._provider_health_circuits[0] if self._provider_health_circuits else None)
         from .performance import PerformanceCounters
-        from .planning.capacity_evidence import CapacityHistory
         self._performance = PerformanceCounters()
         self._capacity_history = CapacityHistory()
         from .planning.fuel_history import FuelHistory
@@ -3018,7 +3022,9 @@ class HierarchicalLoop(AgentLoop):
             return  # Preserve the original recording error and prepared checkpoint.
         validate_phase(event)
         self._phases.append(deepcopy(event))
-        self._phases = self._phases[-64:]
+        if self._phases_truncated or len(self._phases) > MAX_PHASE_EVENTS:
+            self._phases_truncated = True
+            trim_phases(self._phases)
         if self.memory is not None and self.memory.attempt is not None:
             if event["stage"] in DISPATCH_STAGES:
                 self.memory.attempt["dispatch_phases"][event["stage"]] = deepcopy(event)
@@ -3176,7 +3182,14 @@ class HierarchicalLoop(AgentLoop):
         self._reevaluate_blocked_once = False
 
     def _observe_snapshot(self) -> GameSnapshot:
-        snapshot = self._trace.observe(self.backend, self._trace.observation_phase)
+        try:
+            snapshot = self._trace.observe(self.backend, self._trace.observation_phase)
+        except BaseException:
+            self._capacity_history.reset()
+            raise
+        if not valid_tick(observation_tick(snapshot)):
+            self._capacity_history.observe(snapshot, self.catalog)
+            raise ValueError("Invalid observation tick")
         if 'solid_routes' in snapshot.factory and not getattr(self, '_solid_routes_enabled', False):
             raise ValueError('Existing solid-route runtime requires its explicit controller capability')
         if 'successors' in snapshot.factory and not getattr(self, '_successors_enabled', False):
@@ -3187,8 +3200,6 @@ class HierarchicalLoop(AgentLoop):
             raise ValueError("Hierarchical control requires identified backend/session telemetry")
         if self.policy != "deterministic" and getattr(self.jev, "is_mock", False) and snapshot.world_kind != "mock":
             raise ValueError("A mock model cannot control or benchmark a live backend")
-        if type(snapshot.tick) is not int or snapshot.tick < 0:
-            raise ValueError("Invalid observation tick")
         # Validate serialized facts rather than allowing NaN into conditions.
         json.dumps(snapshot.for_jev(), allow_nan=False)
         if self.memory is None:
@@ -3337,7 +3348,8 @@ class HierarchicalLoop(AgentLoop):
                           if decision and decision.model_called else None),
                 "pending": deepcopy(self.memory.pending), "history": deepcopy(self.memory.history[-8:]),
                 "process_id": self._process_id, "recorded_at_utc": utc_now(),
-                "phases": deepcopy(self._phases), "attempt": deepcopy(self.memory.attempt),
+                "phases": deepcopy(self._phases), "phases_truncated": self._phases_truncated,
+                "attempt": deepcopy(self.memory.attempt),
                 "performance": self._performance.snapshot(),
                 "capacity_evidence": deepcopy(getattr(after or before, "_capacity_evidence", {})),
                 "attempt_outcomes": deepcopy(self.memory.attempt_outcomes[-8:]),
@@ -3372,21 +3384,42 @@ class HierarchicalLoop(AgentLoop):
         if previous is not None:
             record["previous_iteration_timing"] = previous
         if self.log_file:
-            with span("legacy_encode"):
-                logged = _json_safe(record)
-                prepared = self._wait_record_encoder.prepare(
-                    logged, wait=compact, anchor_candidate=True)
-                if prepared.is_delta:
-                    encoded_bytes = encode_wait_line(prepared)
-                    encoded = encoded_bytes.decode("utf-8")
-                else:
-                    encoded = json.dumps(logged, allow_nan=False) + "\n"
-                    encoded_bytes = encoded.encode("utf-8")
-            with span("legacy_write"):
-                self.log_file.parent.mkdir(parents=True, exist_ok=True)
-                with self.log_file.open("a", encoding="utf-8", newline="\n") as stream:
-                    stream.write(encoded)
-                self._wait_record_encoder.commit(prepared, len(encoded_bytes))
+            try:
+                with span("legacy_write"):
+                    self.log_file.parent.mkdir(parents=True, exist_ok=True)
+                    stream = self.log_file.open("a", encoding="utf-8", newline="\n")
+                    try:
+                        stat = os.fstat(stream.fileno())
+                        position = (stat.st_dev, stat.st_ino, stat.st_size)
+                        if position != self._wait_log_position:
+                            self._wait_record_encoder.reset()
+                        with span("legacy_encode"):
+                            logged = _json_safe(record)
+                            prepared = self._wait_record_encoder.prepare(
+                                logged, wait=compact, anchor_candidate=True)
+                            if prepared.is_delta:
+                                encoded_bytes = encode_wait_line(prepared)
+                                encoded = encoded_bytes.decode("utf-8")
+                            else:
+                                encoded = json.dumps(logged, allow_nan=False) + "\n"
+                                encoded_bytes = encoded.encode("utf-8")
+                        if stream.write(encoded) != len(encoded):
+                            raise OSError("Short gameplay log write")
+                    except BaseException:
+                        # Closing can also fail; retain the original logging error.
+                        try:
+                            stream.close()
+                        except BaseException:
+                            pass
+                        raise
+                    stream.close()
+                    self._wait_record_encoder.commit(prepared, len(encoded_bytes))
+                    self._wait_log_position = (stat.st_dev, stat.st_ino,
+                                               stat.st_size + len(encoded_bytes))
+            except BaseException:
+                self._wait_record_encoder.reset()
+                self._wait_log_position = None
+                raise
         with span("record_console"):
             print(f"[t={before.tick}] {self.memory.status}: {action} -> {outcome}", flush=True)
         return record
@@ -3813,6 +3846,13 @@ class HierarchicalLoop(AgentLoop):
         expected_source_quantity = proof["source"]["quantity"]
         return (type(source_quantity) is int and source_quantity == expected_source_quantity)
 
+    def _restore_capital_unpaid_after_rejection(self, plan: Plan) -> None:
+        from .planning import capital
+        investment = self.memory.capital_investment
+        if ((self.memory.attempt or {}).get('cleared_capital_unpaid') is True
+                and investment and capital.matches(plan, investment)):
+            investment['unpaid'] = True
+
     def _settle_transfer_preflight_rejection(self, snapshot: GameSnapshot, plan: Plan,
                                              proof: dict) -> dict:
         attempt = self.memory.attempt
@@ -3830,6 +3870,7 @@ class HierarchicalLoop(AgentLoop):
         )
         finished_snapshot = deepcopy(snapshot)
         finished_snapshot.tick = proof["tick"]
+        self._restore_capital_unpaid_after_rejection(plan)
         self._finish_attempt(finished_snapshot, "transfer_preflight_rejected")
         self.memory.status = "running"
         self._fail_plan(reason)
@@ -3959,6 +4000,7 @@ class HierarchicalLoop(AgentLoop):
                 return self._record(snapshot, "observe", self.memory.reason)
             reason = "Proved no durable transfer effect; reject this plan and replan without replay"
             self.memory.event("rejected_transfer_reconciled", **evidence, tick=snapshot.tick)
+            self._restore_capital_unpaid_after_rejection(plan)
             self._finish_attempt(snapshot, "rejected_transfer_reconciled")
             self.memory.transfer_recovery = None
             self.memory.status = "running"
@@ -3994,6 +4036,7 @@ class HierarchicalLoop(AgentLoop):
                     "all reserved source material retained; fail this plan and replan "
                     "without replaying the ambiguous dispatch"
                 )
+                self._restore_capital_unpaid_after_rejection(plan)
                 outcome = event_kind = "zero_effect_transfer_reconciled"
             else:
                 reason = (
@@ -4015,12 +4058,24 @@ class HierarchicalLoop(AgentLoop):
             return self._record(snapshot, "reconcile", reason)
         if (not (self._safety and self._safety.maintenance(self.memory, snapshot))
                 and self._prepared_transfer_never_entered_rpc(plan, step, snapshot)):
+            # The approach started, but the first expenditure is still ahead.
+            from .capital_controller import fresh_unpaid_allowed, abandon as abandon_capital
+            admission = fresh_unpaid_allowed(self, plan, step, snapshot, before_transfer_rpc=True)
+            if admission is None:
+                return self._record(snapshot, "observe", "Capital work awaits reconciliation")
+            if not admission:
+                reason = "Capital demand or payback changed before transfer recovery"
+                abandon_capital(self, 'fresh_demand_changed')
+                self.memory.status = "running"
+                self._fail_plan(reason)
+                return self._record(snapshot, "reconcile", reason)
             return self._dispatch_retained_transfer(plan, step, snapshot)
         if self._absent_ambiguous_placement(plan, step, snapshot):
             name = step.parameters["name"]
             reason = (f"Observed no durable {name} placement and retained all reserved "
                       "materials; replan without replaying the ambiguous dispatch")
             self.memory.status = "running"
+            self._restore_capital_unpaid_after_rejection(plan)
             self._fail_plan(reason)
             return self._record(snapshot, "reconcile", reason)
         if self._absent_ambiguous_connection(plan, step, snapshot):
@@ -4028,6 +4083,7 @@ class HierarchicalLoop(AgentLoop):
             reason = (f"Observed no durable {kind} construction and retained all reserved "
                       "materials; replan without replaying the ambiguous dispatch")
             self.memory.status = "running"
+            self._restore_capital_unpaid_after_rejection(plan)
             self._fail_plan(reason)
             return self._record(snapshot, "reconcile", reason)
         if self._partial_unacknowledged_gather(step, snapshot):
@@ -4164,6 +4220,9 @@ class HierarchicalLoop(AgentLoop):
             return next((by_id[key] for key in ranking if key in by_id), plans[0])
         return min(plans, key=lambda plan: (len(plan.steps), plan.id))
 
+    def _begin_iteration(self):
+        """Initialize per-iteration state after the controller admits a step."""
+
     @_serialized_async_actor
     @traced_step
     def step(self) -> dict:
@@ -4175,9 +4234,11 @@ class HierarchicalLoop(AgentLoop):
         self._planning_diagnostics = {}
         self._trace.observation_phase = "before_decision"
         self._phases = []
+        self._phases_truncated = False
         from .performance import PerformanceCounters
         self._performance = PerformanceCounters()
         self._trace.metrics = self._performance if self.factory_scheduling == "ready-work" else None
+        self._begin_iteration()
         snapshot = self._observe()
         if self.async_decisions:
             self._async_reconcile_terminal_pointer()
@@ -4227,6 +4288,7 @@ class HierarchicalLoop(AgentLoop):
             # verifies. Its admitted source reevaluation must nevertheless use
             # the same capital intent, deadline and cost filters as normal work.
             self._source_reevaluation_planning = blocked_reevaluation
+            snapshot._capital_frontier_gather = None
             try:
                 with phase("planning", self._diagnostic_trace):
                     plans, blocker = self._trace.call(
@@ -4244,7 +4306,7 @@ class HierarchicalLoop(AgentLoop):
             # This boundary is after capability/capital compilation, not a claim
             # that every Lua survey or earlier eligibility rejection was retained.
             self._planning_diagnostics = {
-                "schema": 1, "observed_tick": snapshot.tick,
+                "schema": 2, "observed_tick": snapshot.tick,
                 "boundary": "post_capability_frontier",
                 "generated_plan_ids": [p.id for p in generated],
                 "eligible_plan_ids": [p.id for p in plans],
@@ -4252,10 +4314,8 @@ class HierarchicalLoop(AgentLoop):
                 "duplicate_plan_ids": [], "ranked_plan_ids": [],
                 "deferred_plan_ids": [], "defer_reason": None,
             }
-            research_ids = [key for key in getattr(snapshot, "_independent_research_ids", ())
-                            if key in budget_counts]
-            if research_ids:
-                self._planning_diagnostics["independent_research_gather_ids"] = research_ids
+            if snapshot._capital_frontier_gather is not None:
+                self._planning_diagnostics["capital_frontier_gather"] = snapshot._capital_frontier_gather
             if self._trace.enabled:
                 self._trace.emit("candidate_set_filtered", {
                     **deepcopy(self._planning_diagnostics), "filter": "existing_plan_failure_budget"})
@@ -4673,6 +4733,14 @@ class HierarchicalLoop(AgentLoop):
             return self._record(snapshot, "verify", "Plan effects already observed", fresh, True)
         self.memory.step_index = index
         step = plan.steps[index]
+        from .capital_controller import fresh_unpaid_allowed, abandon as abandon_capital
+        admission = fresh_unpaid_allowed(self, plan, step, fresh)
+        if admission is None:
+            return self._record(snapshot, "observe", "Capital work awaits reconciliation", fresh)
+        if not admission:
+            abandon_capital(self, 'fresh_demand_changed')
+            self._fail_plan("Capital demand or payback changed before dispatch")
+            return self._record(snapshot, "observe", self.memory.reason, fresh)
         if not self._trace.call("precondition_checked",
                                 lambda: self._step_allowed(step, fresh)
                                 and self._investment_step_allowed(plan, step, fresh),
@@ -4694,6 +4762,15 @@ class HierarchicalLoop(AgentLoop):
             unit_number=unit if type(unit) is int and unit > 0 else None,
         )
         self._attempt_clock = (self.memory.attempt["id"], time.perf_counter())
+        # Once expenditure may be dispatched, retain its obligation on recovery.
+        from .planning import capital
+        investment = self.memory.capital_investment
+        cleared_unpaid = bool(investment and investment.get('unpaid') and capital.matches(plan, investment)
+                and (step.costs or step.action in {'factory_craft', 'factory_craft_job',
+                                                   'factory_place', 'factory_insert'}))
+        if cleared_unpaid:
+            investment['unpaid'] = False
+            self.memory.attempt['cleared_capital_unpaid'] = True
         # Write-ahead checkpoint: after a crash even a prepared command is
         # treated as potentially dispatched, never blindly replayed.
         self._save()
@@ -4738,6 +4815,8 @@ class HierarchicalLoop(AgentLoop):
             self.memory.event(reason, attempt_id=self.memory.attempt["id"], tick=fresh.tick)
             self._finish_attempt(fresh, reason)
             self.memory.pending = None
+            if cleared_unpaid:
+                investment['unpaid'] = True
             self._trace.clear_pending()
             return self._record(snapshot, "observe", reason, fresh)
         except DispatchCancelledBeforeEntry:
@@ -4766,6 +4845,8 @@ class HierarchicalLoop(AgentLoop):
                               plan_id=plan.id, step_index=index, tick=fresh.tick)
             self._finish_attempt(fresh, "cancelled_before_dispatch")
             self.memory.pending = None
+            if cleared_unpaid:
+                investment['unpaid'] = True
             self._trace.clear_pending()
             self._save()
             return self._record(
@@ -4824,6 +4905,7 @@ class HierarchicalLoop(AgentLoop):
                     "action": step.action, "plan_id": plan.id, "step_index": index,
                     "code": error.code, "mutation_started": False,
                 })
+                self._restore_capital_unpaid_after_rejection(plan)
                 self._finish_attempt(fresh, "connection_preflight_rejected")
                 self._fail_plan(reason)
                 return self._record(snapshot, step.action, reason, fresh)

@@ -7,6 +7,7 @@ an explicit selection, and cyclic production requires a different solver.
 from __future__ import annotations
 
 import math
+import sys
 from dataclasses import dataclass, field
 
 
@@ -15,7 +16,7 @@ def quantities(values: dict[str, float]) -> dict[str, float]:
     for name, value in values.items():
         if not isinstance(name, str) or not name or isinstance(value, bool):
             raise ValueError("Invalid material entry")
-        if not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        if not isinstance(value, (int, float)) or not 0 <= value <= sys.float_info.max:
             raise ValueError(f"Invalid quantity for {name}")
         result[name] = float(value)
     return result
@@ -45,8 +46,10 @@ class MaterialPlan:
 def requirements(demand: dict[str, float], inventory: dict[str, float],
                  recipes: list[Recipe], selected: dict[str, str] | None = None,
                  reserved: dict[str, float] | None = None,
-                 max_expansions: int = 1000) -> MaterialPlan:
+                 max_expansions: int = 1000, *,
+                 max_quantity: int | None = None) -> MaterialPlan:
     """Expand demand once per consumed unit, accounting for batch co-products."""
+    limit = sys.float_info.max if max_quantity is None else min(max_quantity, sys.float_info.max)
     demand, stock = quantities(demand), quantities(inventory)
     for item, amount in quantities(reserved or {}).items():
         if amount > stock.get(item, 0):
@@ -66,6 +69,18 @@ def requirements(demand: dict[str, float], inventory: dict[str, float],
     result = MaterialPlan()
     expansions = 0
 
+    def checked_quantity(item: str, value: float) -> float:
+        if not 0 <= value <= limit:
+            raise ValueError(f"Unrepresentable quantity for {item}")
+        return value
+
+    def scaled_quantity(item: str, value: float, count: int) -> float:
+        try:
+            scaled = value * count
+        except OverflowError as exc:
+            raise ValueError(f"Unrepresentable quantity for {item}") from exc
+        return checked_quantity(item, scaled)
+
     # Finish frames defer production credits until all ingredients have been
     # consumed, just as returning from a recursive call would. The active path
     # tracks only ancestors of the current depth-first traversal.
@@ -81,13 +96,15 @@ def requirements(demand: dict[str, float], inventory: dict[str, float],
             assert recipe is not None
             result.batches[recipe.id] = result.batches.get(recipe.id, 0) + count
             for product, produced in recipe.products.items():
-                stock[product] = stock.get(product, 0) + produced * count
+                total = scaled_quantity(product, produced, count)
+                stock[product] = checked_quantity(product, stock.get(product, 0) + total)
             stock[item] -= amount
             path.pop()
             active.remove(item)
             continue
-        amount *= count
-        available = min(stock.get(item, 0), amount)
+        amount = scaled_quantity(item, amount, count)
+        # Check combined supply before subtraction can hide a rounded total.
+        available = min(checked_quantity(item, stock.get(item, 0)), amount)
         stock[item] = stock.get(item, 0) - available
         amount -= available
         if amount <= 1e-9:
@@ -105,10 +122,15 @@ def requirements(demand: dict[str, float], inventory: dict[str, float],
         if len(choices) > 1:
             raise ValueError(f"Select an alternative recipe explicitly for {item}")
         if not choices:
-            result.shortages[item] = result.shortages.get(item, 0) + amount
+            result.shortages[item] = checked_quantity(
+                item, result.shortages.get(item, 0) + amount)
             continue
         recipe = choices[0]
-        count = math.ceil(amount / recipe.products[item])
+        required_batches = amount / recipe.products[item]
+        if not math.isfinite(required_batches):
+            raise ValueError(f"Nonfinite recipe batch count for {item}")
+        count = math.ceil(required_batches)
+        checked_quantity(item, count)
         path.append(item)
         active.add(item)
         work.append(("finish", item, amount, recipe, count))

@@ -335,6 +335,7 @@ class OutputBufferPlanner(ReadyWorkPlanner):
         for row in sources(self.snapshot).values():
             if (row.get("source", "").startswith("growth:")
                     or row.get("item") != item
+                    or self._private_successor_output(row.get("chest_role", ""))
                     or not flow_complete(row.get("source", ""), row.get("layout", ""), self.snapshot)):
                 continue
             role = row.get("chest_role", "")
@@ -370,7 +371,8 @@ class OutputBufferPlanner(ReadyWorkPlanner):
         if ready is not None:
             return ready
         for row in sources(self.snapshot).values():
-            if row.get("source", "").startswith("growth:"):
+            if (row.get("source", "").startswith("growth:")
+                    or self._private_successor_output(row.get("chest_role", ""))):
                 continue  # Explicit trial/preference policy owns successor collection.
             if row.get("item") != item or row.get("state") == "fault":
                 continue

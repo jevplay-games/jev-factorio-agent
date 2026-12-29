@@ -11,8 +11,8 @@ from test_factory import catalog, machine, snapshot
 def pickup(planner_type, stocks, need=20, *, carried=0, position=(0, 0)):
     state = snapshot(inventory={"iron-plate": carried}, player_position=position)
     state.factory["entities"] = {
-        role: machine(output={"iron-plate": count}, position=location, crafting=False)
-        for role, count, location in stocks
+        role: machine(unit_number=unit, output={"iron-plate": count}, position=location, crafting=False)
+        for unit, (role, count, location) in enumerate(stocks, start=1)
     }
     before = deepcopy(state)
     plan = planner_type(catalog(), state, "rocket_launch")._need("iron-plate", need)
@@ -97,9 +97,9 @@ def test_successor_private_output_cannot_win_pickup_ranking():
         "growth:iron-plate": {"chest_role": "output-chest:private"},
     }})
     state.factory["entities"] = {
-        "growth:iron-plate": machine(output={"iron-plate": 200}),
-        "output-chest:private": machine("wooden-chest", output={"iron-plate": 200}),
-        "recipe:iron-plate": machine(output={"iron-plate": 2}),
+        "growth:iron-plate": machine(unit_number=17, output={"iron-plate": 200}),
+        "output-chest:private": machine("wooden-chest", unit_number=18, output={"iron-plate": 200}),
+        "recipe:iron-plate": machine(unit_number=19, output={"iron-plate": 2}),
     }
     step = FactoryPlanner(catalog(), state, "rocket_launch")._need("iron-plate", 20).steps[0]
     assert step.parameters["role"] == "recipe:iron-plate"

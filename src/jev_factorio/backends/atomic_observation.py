@@ -69,8 +69,8 @@ def _integer(value: Any, label: str, minimum: int = 0) -> int:
 
 def _position(value: Any) -> tuple[float, float]:
     if (not isinstance(value, dict) or set(value) != {'x', 'y'}
-            or any(type(v) not in {int, float} or not math.isfinite(v)
-                   or abs(v) > 1_000_000 for v in value.values())):
+            or any(type(v) not in {int, float} or abs(v) > 1_000_000
+                   or not math.isfinite(v) for v in value.values())):
         raise ValueError('Invalid atomic position')
     return value['x'], value['y']
 
@@ -169,7 +169,8 @@ def observe_atomic(native: Any, snapshot: GameSnapshot) -> GameSnapshot:
     if snapshot.session_id and snapshot.session_id != session:
         raise ValueError('Atomic snapshot session changed')
     tick = _integer(result.get('tick'), 'tick')
-    if tick < max(snapshot.tick, getattr(native, '_coherent_tick', 0)):
+    if (tick < getattr(native, '_coherent_tick', 0)
+            or (snapshot.tick is not None and tick < snapshot.tick)):
         raise ValueError('Atomic observation tick regressed')
     position = _position(result.get('position'))
     inventory = _inventory(result.get('inventory'))
@@ -198,6 +199,10 @@ def observe_atomic(native: Any, snapshot: GameSnapshot) -> GameSnapshot:
         else:
             _integer(controls.get(field), 'controls')
     factory = _map(result.get('factory'), 'factory')
+    exploration_radius = factory.get('exploration_radius', 32)
+    if type(exploration_radius) is not int or not 1 <= exploration_radius <= 32:
+        raise ValueError('Invalid atomic exploration bound')
+    discovery_radius = exploration_radius * 32
     runtime = factory.get('acceptance_runtime')
     if (not isinstance(runtime, dict) or runtime.get('schema') != 1
             or type(runtime.get('schema')) is not int
@@ -211,6 +216,11 @@ def observe_atomic(native: Any, snapshot: GameSnapshot) -> GameSnapshot:
     for key in ('actor_unit', 'surface_index', 'force_index'):
         if type(runtime.get(key)) is not int or runtime[key] != result[key]:
             raise ValueError('Atomic runtime identity changed')
+    prior_player = getattr(native, '_coherent_player_index', None)
+    player_index = (_integer(runtime['player_index'], 'player index', 1)
+                    if 'player_index' in runtime else None)
+    if prior_player is not None and player_index != prior_player:
+        raise ValueError('Atomic player identity changed or missing')
     for key in ('entities', 'receipts'):
         factory[key] = _map(factory.get(key), key)
     # Capacity is private same-tick planning evidence. Keep it off factory and
@@ -325,6 +335,8 @@ def observe_atomic(native: Any, snapshot: GameSnapshot) -> GameSnapshot:
                     or value['surface_index'] != result['surface_index']):
                 raise ValueError('Invalid atomic discovery identity')
             x, y = _position(value.get('position'))
+            if group == 'targets' and math.hypot(x, y) > discovery_radius:
+                raise ValueError('Atomic discovery target outside query bounds')
             if (group == 'anchors' and item == 'water'
                     and (attachment is None or profile in {
                          WATER_ORIGIN_OBSERVATION_PROFILE, MANUAL_CYCLE_PROFILE,
@@ -376,6 +388,13 @@ def observe_atomic(native: Any, snapshot: GameSnapshot) -> GameSnapshot:
     if bootstrap_output is not None:
         from ..bootstrap_output import binding
         from .native_bootstrap_output import read_witness
+        if (drill is None or not bootstrap['output_connected']
+                or bootstrap_output.get('drill_unit') != drill.unit_number
+                or _position(bootstrap_output.get('drill_position'))
+                   != (drill.position.x, drill.position.y)
+                or _position(bootstrap_output.get('drop_position'))
+                   != (drill.drop_position.x, drill.drop_position.y)):
+            raise ValueError('Bootstrap output does not match observed drill')
         witness = (read_witness(attachment)
                    if bootstrap_output['origin'] == 'legacy_authorized_current_asset' else None)
         probe = SimpleNamespace(world_kind='fle', session_id=session, tick=tick,
@@ -404,6 +423,8 @@ def observe_atomic(native: Any, snapshot: GameSnapshot) -> GameSnapshot:
     backend._resources, backend._drill = resources, drill
     backend._bootstrap_output_pending = factory.get('bootstrap_output_pending', False)
     native._coherent_identity, native._coherent_tick = identity, tick
+    # The crafting wrapper and backend still have to verify this snapshot.
+    snapshot._coherent_player_index = player_index
     native._coherent_drill = drill.unit_number if drill else None
     for name, value in counts.items():
         backend._observation_profile.cache[name] += value

@@ -9,7 +9,7 @@ action. Every report includes `offline: true`, `replay_authorized: false`,
 
 There are three explicitly selectable formats (`--format`, default `auto`):
 
-* Read existing records now, preserve their evidence, and report the information
+* `legacy` reads existing gameplay records, preserves their evidence, and reports the information
   that was never captured. A legacy trace cannot become a complete research
   record retroactively.
 * `research-v1` reads canonical PR5 writer output and PR9 causal payloads.
@@ -97,6 +97,13 @@ bound fails visibly; no suffix is silently discarded. Increase limits only when
 sufficient memory is available. Manifests are limited to the smaller of the
 line limit and 1 MiB. Integers are limited to 128 literal characters.
 
+In legacy replay, the wait codec limits each reconstructed compact wait to
+16 MiB and one million JSON values. Full legacy records can exceed both limits
+if they fit within the configured line and input limits. In addition to limiting
+raw input bytes, `--max-input-bytes` caps the combined canonical JSON size of
+full records and reconstructed waits. If the codec rejects a full record as an
+anchor, replay keeps the record and clears the previous anchor.
+
 Python callers can use:
 
 ```python
@@ -144,6 +151,14 @@ prepared action; an absent step, malformed step, or mismatch cannot support a
 verified action. If the plan commitment or step details are unavailable, the
 reader retains an incomplete gap and any observed return, but leaves the action
 unverified rather than treating missing plan evidence as a match.
+
+Compact persistent-wait gameplay records are reconstructed in physical line order
+using the preceding full anchor and actual on-disk byte lengths. The codec checks
+anchor scope, retention, and reconstructed content; missing, expired, or corrupt
+references stop replay with a sanitized line-specific error. A new full anchor
+allows subsequent waits to use a changed session. The input digest still covers
+raw encoded bytes, and successful reconstruction does not verify legacy provenance.
+Older opaque omission records remain opaque. Replay never contacts a backend.
 
 For legacy files each JSONL record has a line locator, not a fabricated
 `decision_id`. `decision_count` is null; `legacy_record_count` and
@@ -278,6 +293,7 @@ explicit, hash-verified blob contract is integrated with the writer.
 ## Validation
 
 ```sh
+PYTHONPATH=src python -m pytest tests/test_replay_compact_waits.py -q
 PYTHONPATH=src python -m pytest tests/test_replay.py -q
 PYTHONPATH=src python -m pytest tests/test_replay_controller_integration.py -q
 PYTHONPATH=src python -m pytest tests/test_replay_research.py -q
@@ -286,9 +302,14 @@ PYTHONPATH=src python -m pytest tests/ -q
 python -m compileall -q src
 ```
 
-The first file tests synthetic v1/legacy evidence, integrity, causal mismatches,
-crash prefixes, malformed-field mutations, limits, output safety, and a fresh
-process with live-client imports, sockets, and process execution forbidden.
+`tests/test_replay_compact_waits.py` compares compact waits with full records
+and checks session changes, invalid references, and reconstruction limits.
+
+`tests/test_replay.py` runs replay in a fresh process with live-client imports,
+sockets, and process execution forbidden. It also tests synthetic v1/legacy
+evidence, integrity, causal mismatches, crash prefixes, malformed-field
+mutations, limits, and output safety.
+
 The integration file uses the repository's actual `MockBackend`,
 `MockJevClient`, flat loop, and hierarchical loop to generate legacy records,
 then forbids further client/backend calls while replaying them.

@@ -955,14 +955,98 @@ def test_capital_completion_at_compilation(tmp_path, early):
         assert issue in funding_history_issues(initial, [record], final)
 
 
+def test_capital_continuation_keeps_original_gather_budget(tmp_path):
+    from jev_factorio.planning import capital
+    from test_capital_investments import MACHINE, offer, scenario, wait
+    from test_factory import recipe, snapshot
+    from test_solid_funding_background_terminal import background_loop
+
+    catalog, world = scenario()
+    spec = offer(catalog, world).materials[capital.MARKER]['spec']
+    catalog.recipes[MACHINE] = recipe(MACHINE, {'stone': 4})
+    catalog.recipes['electronic-circuit'] = recipe('electronic-circuit', {'iron-plate': 1})
+    spec.update(item='electronic-circuit', recipe='electronic-circuit', role='recipe:electronic-circuit')
+    spec['catalog_sha256'] = capital.catalog_digest(catalog, spec['recipe'], MACHINE)
+    spec['key'] = capital.key_for(spec)
+    loop, backend = background_loop(tmp_path, target='rocket_launch')
+    loop.catalog = catalog
+    loop._compile_candidates = lambda state: ([wait(catalog, state)], '')
+    backend.state.nearby_resources['stone'] = 4
+    backend.state.factory['fair_resource_targets']['stone'] = snapshot().factory['fair_resource_targets']['stone']
+    loop.memory.capital_investment = dict(spec=spec, stage='kit', started_tick=0, deadline_tick=7200,
+                                         unit_number=None, products_baseline=None)
+    execute = backend.execute
+
+    def lose_ack(action, parameters):
+        assert (action, parameters) == ('factory_gather', {'resource': 'stone', 'quantity': 4})
+        raise TimeoutError()
+
+    initial = asdict(loop.memory)
+    backend.execute = lose_ack
+    rows = [loop.step(), loop.step()]
+    backend.state.inventory['stone'] = 1
+    rows.append(loop.step())
+    receipt = rows[-1]['history'][-2]
+    assert receipt['kind'] == 'gather_partial_progress'
+    key = receipt['plan']['id']
+    assert rows[-1]['failure_budgets'][key] == 1
+    backend.execute = execute
+    rows.append(loop.step())
+    assert rows[-1]['decision']['plan_id'] == key
+    assert backend.calls[-1] == ('factory_gather', {'resource': 'stone', 'quantity': 3})
+    final = asdict(loop.memory)
+    assert not funding_history_issues(initial, rows, final)
+    record = rows[-1]
+    diagnostics = record['planning_diagnostics']
+    definition = next(e['definition'] for e in reversed(record['history']) if e['kind'] == 'plan_committed')
+    investment = initial['capital_investment']
+    assert diagnostics['capital_frontier_gather']['id'] == key
+    assert not _ordinary_frontier_matches(record, definition, {key: 2}, {}, {}, None,
+                                          capital_at_selection=investment)
+    marker = diagnostics['capital_frontier_gather']['investment']
+    marker['stage'] = 'supply'
+    assert 'solid_funding_ordinary_frontier_unproven' in funding_history_issues(initial, rows, final)
+    marker['stage'] = 'kit'
+    site = record['state']['factory']['fair_resource_targets']['stone']
+    site['position']['x'] += 1
+    assert 'solid_funding_ordinary_frontier_unproven' in funding_history_issues(initial, rows, final)
+
+
+def test_ordinary_gather_recompiled_after_rejected_capital_keeps_remainder(monkeypatch):
+    from jev_factorio.planning import capital
+    from jev_factorio.planning.ready_work import ReadyWorkPlanner
+    from test_capital_investments import Backend, make_loop, offer, scenario
+
+    catalog, state = scenario()
+    stale = offer(catalog, state)
+    state.factory['research'] = ''
+    loop = make_loop(Backend(catalog, state), primary=lambda _: stale)
+    spec = stale.materials[capital.MARKER]['spec']
+    loop.memory.failures[spec['key']] = 2
+    original = ReadyWorkPlanner(catalog, state, loop.target)._need('stone', 4)
+    loop.memory.event('gather_partial_progress', session_id=state.session_id, plan=original.to_dict(),
+                      step_index=0, observed_inventory=1, tick=state.tick, started_tick=1,
+                      attempt_id='partial')
+    loop.memory.failures[original.id] = 2
+    state.inventory['stone'] = 1
+    remaining = ReadyWorkPlanner(catalog, state, loop.target)._need('stone', 4)
+    monkeypatch.setattr(ReadyWorkPlanner, 'candidates', lambda self: [remaining])
+
+    plans, _ = loop._work_candidates(state)
+    assert [plan.id for plan in plans] == [original.id + ':remainder-quantity:3']
+
+
 @pytest.mark.parametrize('mode', ['running', 'complete_on_dispatch', 'research_wait', 'research_probe'])
-def test_background_partial_gather_keeps_base_id(tmp_path, monkeypatch, mode):
+@pytest.mark.parametrize('legacy', [False, True])
+def test_background_partial_gather_identity(tmp_path, monkeypatch, mode, legacy):
     from jev_factorio.background import BackgroundWorkLoop
     from test_factory import machine
     from test_solid_funding_background_terminal import background_loop
 
     loop, backend = background_loop(tmp_path, target='rocket_launch')
     research_wait = mode in {'research_wait', 'research_probe'}
+    if legacy:
+        loop._gather_remainder_plan = lambda plan, state: plan
     if research_wait:
         from jev_factorio.controller import HierarchicalLoop
         wait = Plan('wait', 'rocket_launch', 'Wait for research', (
@@ -1006,11 +1090,20 @@ def test_background_partial_gather_keeps_base_id(tmp_path, monkeypatch, mode):
     if research_wait:
         assert (':target:18:' if mode == 'research_wait' else ':target:40:') in base
         assert all(row['background_job'] is None for row in rows)
-    assert record['decision']['plan_id'] == base
+    remainder = base + ':remainder-quantity:' + str(receipt['plan']['steps'][0]['threshold'] - 1)
+    assert record['decision']['plan_id'] == (base if legacy else remainder)
     final = asdict(loop.memory)
+    if legacy:
+        for row in rows:
+            diagnostics = row['planning_diagnostics']
+            if diagnostics:
+                diagnostics['schema'] = 1
+                if research_wait:
+                    diagnostics['independent_research_gather_ids'] = [
+                        value for value in diagnostics['generated_plan_ids'] if 'factory:factory_gather:' in value]
     assert not funding_history_issues(initial, rows, final)
 
-    if research_wait:
+    if research_wait and legacy:
         diagnostics = record['planning_diagnostics']
         ids = diagnostics.pop('independent_research_gather_ids')
         assert base in ids
@@ -1035,8 +1128,8 @@ def test_background_partial_gather_keeps_base_id(tmp_path, monkeypatch, mode):
         assert 'solid_funding_ordinary_frontier_unproven' in funding_history_issues(initial, rows, final)
         record['state']['factory']['research'] = 'study'
 
-    # Even a matching partial receipt cannot give an independent alternative a fresh budget.
-    wrong = base + ':remainder-quantity:' + str(receipt['plan']['steps'][0]['threshold'] - 1)
+    # A captured frontier cannot use both identities for the same gather.
+    wrong = remainder if legacy else base
     diagnostics = record['planning_diagnostics']
     for field in ('generated_plan_ids', 'eligible_plan_ids', 'ranked_plan_ids'):
         diagnostics[field].append(wrong)
@@ -1417,6 +1510,30 @@ def test_bill_deferral_requires_unmet_demand_across_whole_horizon(bill_deferral)
     assert not _ordinary_frontier_matches(record, plan, {}, {}, {}, None)
 
 
+@pytest.mark.parametrize('collectible, direct, valid', [
+    (1, 0, True), (2, 0, False), (4, 0, False),
+    (4, 4, True), (6, 4, False),
+])
+def test_bill_deferral_requires_intermediate_batches(bill_deferral, collectible, direct, valid):
+    from test_bill_craft_defer import context, frontier, memory
+    from jev_factorio.planning.decision_support import defer_gather_until_bill_craft
+
+    record, plan = bill_deferral
+    item = plan['steps'][0]['item']
+    record['state']['factory']['entities']['belt-store'] = {'output': {item: collectible}}
+    if direct:
+        record['state']['factory'].update(research='study', research_progress=0.5)
+        shared = record['planning_diagnostics']['candidate_evidence'][plan['id']]['shared_bill_craft']
+        shared['bounded_workload_demands'][item] = direct
+    else:
+        state, catalog, plans = frontier()
+        state.factory['entities']['belt-store'] = {'output': {item: collectible}}
+        retained, _ = defer_gather_until_bill_craft(plans, context(state, catalog, plans),
+                                                  state, memory(state))
+        assert (len(retained) == 1) is valid
+    assert _ordinary_frontier_matches(record, plan, {}, {}, {}, None) is valid
+
+
 @pytest.mark.parametrize('cause, reason', [
     ('extract', 'kit_acquisition_failure_budget'),
     ('craft', 'kit_acquisition_failure_budget'),
@@ -1425,6 +1542,10 @@ def test_bill_deferral_requires_unmet_demand_across_whole_horizon(bill_deferral)
     ('cycle', 'kit_catalog_unavailable'),
     ('missing_ingredients', 'kit_catalog_unavailable'),
     ('missing_products', 'kit_catalog_unavailable'),
+    ('unrelated_enabled', 'kit_catalog_unavailable'),
+    ('unrelated_quantity', 'kit_catalog_unavailable'),
+    ('unrelated_unlocked_quantity', 'kit_catalog_unavailable'),
+    ('unrelated_duplicate', 'kit_catalog_unavailable'),
 ])
 def test_coal_bill_release_requires_observed_inputs(tmp_path, cause, reason):
     from collections import Counter
@@ -1433,13 +1554,15 @@ def test_coal_bill_release_requires_observed_inputs(tmp_path, cause, reason):
     from jev_factorio.planning import coal_funding, solid_funding
     from jev_factorio.research_log import Redactor
     from test_coal_kit_funding import Backend, controller
+    from test_factory import recipe
 
     backend = Backend('craft' if cause == 'craft' else 'output')
     loop = controller(backend, tmp_path, solid_science_policy=True)
     snapshot = loop._observe()
     kit = next(p for p in loop._compile_candidates(snapshot)[0] if p.id.startswith('coal-kit:'))
     loop._commit_solid(kit, snapshot)
-    original = coal_funding.bill_catalog_inputs(loop.memory.coal_funding['kit'], loop.catalog)
+    original = coal_funding.bill_catalog_inputs(loop.memory.coal_funding['kit'], loop.catalog,
+                                               snapshot.researched or [])
     drill = loop.catalog.recipes['electric-mining-drill']
     if cause == 'extract':
         loop.memory.failures['factory:factory_extract:kit:storage'] = 2
@@ -1453,6 +1576,20 @@ def test_coal_bill_release_requires_observed_inputs(tmp_path, cause, reason):
         drill['energy'] *= 2
     elif cause.startswith('missing_'):
         del drill[cause.removeprefix('missing_')]
+    elif cause.startswith('unrelated_'):
+        unrelated = recipe('unrelated', {'stone': 1})
+        loop.catalog.recipes['unrelated'] = unrelated
+        if cause == 'unrelated_enabled':
+            del unrelated['enabled']
+        elif cause == 'unrelated_duplicate':
+            loop.catalog.recipes['other-key'] = deepcopy(unrelated)
+        else:
+            unrelated['ingredients'][0]['amount'] = -1
+            if cause == 'unrelated_unlocked_quantity':
+                unrelated['enabled'] = False
+                loop.catalog.technologies['unrelated-unlock'] = {
+                    'effects': [{'type': 'unlock-recipe', 'recipe': 'unrelated'}]}
+                backend.state.researched.append('unrelated-unlock')
     else:
         drill['ingredients'][0]['name'] = 'electric-mining-drill'
     initial = asdict(loop.memory)

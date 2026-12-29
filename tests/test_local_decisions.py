@@ -400,7 +400,10 @@ def test_tree_named_wood_target_is_valid_gather_start_evidence():
     }
     plan = FactoryPlanner(data, state, 'rocket_launch')._need('wooden-chest', 1)
     assert plan.steps[0].action == 'factory_gather'
-    assert plan.steps[0].parameters == {'resource': 'wood', 'quantity': 1}
+    assert plan.steps[0].parameters == {
+        'resource': 'wood', 'quantity': 1,
+        'site': state.factory['fair_resource_targets']['wood'],
+    }
     row = candidate_evidence(state, data, [plan])[plan.id]
     assert row['gather_start_evidence']['fair_target_identity_observed'] is True
     assert row['raw_prerequisite']['direct_product'] == 'wooden-chest'
@@ -638,6 +641,36 @@ def test_native_direct_target_gather_is_only_conditional_inventory_closure():
     assert decision.plan_id is None
     assert decision.diagnostics['candidate_rejections'][plan.id] == [
         'low_benefit_confidence']
+
+
+def test_direct_wood_target_requires_the_same_tree_for_forecast_and_judgment():
+    state, data, template = _native_target_gather_plan(target=1, quantity=1)
+    state.nearby_resources['wood'] = 3
+    state.factory['fair_resource_targets']['wood'] = {
+        'name': 'tree-01', 'surface_index': 1, 'position': {'x': 3, 'y': 0},
+    }
+    state.factory['inventory_insertable']['wood'] = 10
+    state.factory['inventory_insertable_evidence']['items']['wood'] = 10
+    plan = FactoryPlanner(data, state, 'rocket_launch')._need('wood', 1)
+    template.materials['local_objective']['item'] = 'wood'
+    plan = replace(plan, materials=template.materials)
+    context = {'facts': state.for_jev(),
+               **scheduling_context(state, data, [plan], 'rocket_launch')}
+    proof = context['candidate_evidence'][plan.id]['local_target_completion_evidence']
+    assert proof['fair_target_name'] == 'tree-01'
+    hint = 'only if a fresh native inventory observation confirms the target threshold'
+    _, questions, _ = question_batch(context, [plan])
+    assert hint in questions[plan.id + '/benefit']['instructions']
+
+    state.factory['fair_resource_targets']['wood']['position']['x'] += 1
+    row = candidate_evidence(state, data, [plan])[plan.id]
+    assert row['local_target_completion_evidence'] is None
+    assert row['gather_start_evidence']['fair_target_identity_observed'] is False
+    assert 'travel:factory_gather' in row['unknowns']
+    # A retained forecast cannot qualify against changed facts.
+    context['facts'] = state.for_jev()
+    _, questions, _ = question_batch(context, [plan])
+    assert hint not in questions[plan.id + '/benefit']['instructions']
 
 
 def test_lookahead_gather_cannot_claim_direct_target_closure():

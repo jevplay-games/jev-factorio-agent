@@ -84,9 +84,12 @@ def _number(value):
 def _position(value):
     if isinstance(value, dict):
         value = [value.get('x'), value.get('y')]
-    if (isinstance(value, (list, tuple)) and len(value) == 2
-            and all(type(v) in {int, float} and math.isfinite(v) for v in value)):
-        return tuple(value)
+    try:
+        if (isinstance(value, (list, tuple)) and len(value) == 2
+                and all(type(v) in {int, float} and math.isfinite(v) for v in value)):
+            return tuple(value)
+    except OverflowError:
+        pass
     return None
 
 
@@ -107,8 +110,8 @@ def measurements(rows: list[dict]) -> dict:
             or any(b < a for a, b in zip(ticks, ticks[1:]))
             or any(b < a for a, b in zip(times, times[1:]))):
         raise ValueError('Gameplay timestamps or ticks regressed')
-    record_ids = [json.dumps([r.get(k) for k in ('execution_id', 'tick', 'recorded_at_utc')],
-                             sort_keys=True) for r in rows]
+    record_ids = [(json.dumps([r.get('execution_id'), r.get('tick')], sort_keys=True), time)
+                  for r, time in zip(rows, times)]
     if len(set(record_ids)) != len(record_ids):
         raise ValueError('Duplicate gameplay records must be removed before aggregation')
     calls = [r for r in rows if r.get('model_call') is True]
@@ -137,8 +140,13 @@ def measurements(rows: list[dict]) -> dict:
                 if current is None or previous is None:
                     unknown_legs += 1
                 else:
-                    distance += math.dist(previous, current)
-                    known_legs += 1
+                    leg = math.dist(previous, current)
+                    total = distance + leg
+                    if math.isfinite(leg) and math.isfinite(total):
+                        distance = total
+                        known_legs += 1
+                    else:
+                        unknown_legs += 1
             states.append(state)
             previous, previous_tick = current, tick if type(tick) is int else None
     # Baseline receipts are historical, not work done in this capture.

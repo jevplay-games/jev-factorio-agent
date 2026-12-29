@@ -454,3 +454,26 @@ def test_fresh_ordinary_acquisition_failure_budget_stops_dispatch(tmp_path):
     record = loop.step()
     assert not record['verified'] and backend.calls == []
     assert loop.memory.failures['factory:factory_craft:copper-cable'] == 2
+
+
+@pytest.mark.parametrize('expire', [False, True])
+def test_unrelated_alias_conflict_defers_only_payback(tmp_path, expire):
+    loop, backend = kit_loop(tmp_path)
+    assert loop.step()['verified']
+    funding = deepcopy(loop.memory.solid_funding)
+    state = backend.state
+    for count in (1, 2):
+        state.factory['entities'][f'other:{count}'] = {
+            'name': 'wooden-chest', 'unit_number': 90001, 'output': {'iron-plate': count}}
+    loop._observe()
+    assert loop.memory.solid_funding == funding
+    assert loop.memory.failures == {}
+    if expire:
+        state.tick = state.factory['solid_routes']['tick'] = funding['deadline_tick']
+        loop._observe()
+        assert loop.memory.solid_funding is None
+        assert loop.memory.failures[funding['key'] + ':kit'] == 2
+    else:
+        del state.factory['entities']['other:2']
+        assert loop.step()['verified']
+        assert loop.memory.failures == {}

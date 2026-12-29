@@ -16,7 +16,6 @@ from . import coal_supply as coal, solid_routes as solid
 from .backends.coal_supply import CoalSupplyFactory
 from .planning.coal_supply import MARKER, candidates
 from .planning import coal_admission, coal_funding, solid_funding, solid_investment
-from .planning.demand import SupplyLedger
 from .research_log import RunConfiguration, ResearchLogError
 from .skills import Plan
 from .solid_controller import UNBOUND_FAULT as SOLID_UNBOUND
@@ -64,6 +63,8 @@ class CoalSupplyMixin:
         self._coal_economic_admission = coal_economic_admission
         self._coal_admission_evidence = {}
         self._coal_admission_cache_key = None
+        self._coal_admission_snapshot = None
+        self._coal_observed_snapshot = None
         self._coal_kit_evidence = {}
         self._coal_targets = coal.validate_targets(coal_targets)
         self._coal_fault = False
@@ -149,7 +150,22 @@ class CoalSupplyMixin:
                 return False
         return True
 
+    def _observe(self, stage="observe"):
+        self._coal_observed_snapshot = None
+        self._coal_admission_snapshot = None
+        self._coal_admission_cache_key = None
+        try:
+            return super()._observe(stage)
+        except BaseException:
+            self._coal_observed_snapshot = None
+            self._coal_admission_snapshot = None
+            self._coal_admission_cache_key = None
+            raise
+
     def _observe_snapshot(self):
+        self._coal_observed_snapshot = None
+        self._coal_admission_snapshot = None
+        self._coal_admission_cache_key = None
         snapshot = super()._observe_snapshot()
         if not self._coal_protocol_matches_treatment(snapshot):
             # Do not raise inside the observation phase: its diagnostic callback
@@ -175,6 +191,7 @@ class CoalSupplyMixin:
             except (ValueError, KeyError, TypeError, AttributeError):
                 self._coal_fault = True
                 self.memory.status, self.memory.reason = "uncertain", UNBOUND_FAULT
+        self._coal_observed_snapshot = snapshot
         return snapshot
 
     def _observe_solid(self, stage="observe"):
@@ -254,10 +271,18 @@ class CoalSupplyMixin:
         if (not self._coal_economic_admission or self.memory.coal_commitments
                 or self.memory.coal_funding is not None):
             return True
-        cache_key = (id(snapshot), snapshot.tick, self.memory.last_tick,
+        if self._coal_observed_snapshot is None:
+            self._coal_admission_evidence = {"eligible": False,
+                                             "reason": "coal_observation_unavailable"}
+            return False
+        cache_key = (snapshot.tick, self.memory.last_tick,
                      self.memory.active_goal, self.memory.status)
-        if self._coal_admission_cache_key == cache_key:
+        if (snapshot is self._coal_observed_snapshot
+                and snapshot is self._coal_admission_snapshot
+                and self._coal_admission_cache_key == cache_key):
             return self._coal_admission_evidence.get("eligible") is True
+        self._coal_admission_snapshot = None
+        self._coal_admission_cache_key = None
         factory = getattr(getattr(self, "backend", None), "_factory", None)
         while factory is not None and not isinstance(factory, CoalSupplyFactory):
             factory = getattr(factory, "native", None)
@@ -281,7 +306,9 @@ class CoalSupplyMixin:
                         "observed_tick": snapshot.tick,
                         "session_id": snapshot.session_id}
         self._coal_admission_evidence = evidence
-        self._coal_admission_cache_key = cache_key
+        if snapshot is self._coal_observed_snapshot:
+            self._coal_admission_snapshot = snapshot
+            self._coal_admission_cache_key = cache_key
         return self._coal_admission_evidence.get("eligible") is True
 
     def _coal_prepared_first_payment_retry(self, step, snapshot):
@@ -383,9 +410,7 @@ class CoalSupplyMixin:
             for owner, held in self.memory.reservations.items():
                 if owner != active:
                     reserved.update(held)
-            ledger = SupplyLedger.capture(snapshot, self.catalog, reserved=dict(reserved),
-                                           job=getattr(self, "_job", lambda: None)())
-            if any(ledger.carried.get(item, 0) < n for item, n in bill.items()):
+            if not self._route_supply_allows(step, snapshot, reserved, bill):
                 return False
         except (ValueError, KeyError, TypeError, AttributeError):
             return False
@@ -543,7 +568,8 @@ class CoalSupplyMixin:
                 # A dispatch can replace the fresh observation in the record.
                 try:
                     inputs = {"stage": stage,
-                              "catalog": coal_funding.bill_catalog_inputs(state["kit"], self.catalog)}
+                              "catalog": coal_funding.bill_catalog_inputs(
+                                  state["kit"], self.catalog, snapshot.researched or [])}
                     if stage == "pre_dispatch_observe":
                         inputs["observation"] = coal_funding.bill_observation(snapshot)
                     evidence["inputs_sha256"] = solid_funding.digest(inputs)

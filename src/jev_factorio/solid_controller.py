@@ -15,7 +15,7 @@ from . import solid_routes as routes, coal_supply as coal
 from .backends.solid_routes import SolidRouteFactory, validate_intents
 from .planning.solid_routes import candidates
 from .planning import solid_investment, solid_funding
-from .planning.demand import SupplyLedger
+from .planning.demand import SupplyAliasConflict, SupplyLedger
 from .skills import Plan
 from .research_log import ResearchLogError, RunConfiguration
 from .telemetry import phase, fingerprint
@@ -233,6 +233,8 @@ class SolidRouteMixin:
                 if key not in rows or not routes.reconciles(saved, rows[key]):
                     raise ValueError("Paid solid commitment disappeared or regressed")
             from .construction_journal import require_owner
+            staged = deepcopy(self.memory.solid_commitments)
+            final_receipt_mismatch = False
             for key, row in rows.items():
                 require_owner(self.memory, action=routes.COMMAND, binding={"route": key},
                               layout=row["layout"], journal=row["pending"])
@@ -241,16 +243,45 @@ class SolidRouteMixin:
                 if (row["source"]["role"], row["target"]["role"], row["item"], row["target"]["inventory"]) not in intents:
                     raise ValueError("Unrequested solid route")
                 if row["state"] != "proposed":
-                    if key not in self.memory.solid_commitments:
+                    saved = self.memory.solid_commitments.get(key)
+                    if saved is None:
                         plan = Plan.from_dict(self.memory.active_plan) if self.memory.active_plan else None
                         step = plan.steps[self.memory.step_index] if plan else None
                         if (not self.memory.pending or step is None or step.action != routes.COMMAND
                                 or (step.parameters or {}).get("route") != key
                                 or step.parameters.get("layout") != row["layout"]):
                             raise ValueError("Untracked native solid commitment requires reconciliation")
-                    self.memory.solid_commitments[key] = routes.commitment(row)
+                    previous = saved["parts"] if saved else {}
+                    added = set(row["parts"]) - set(previous)
+                    if len(added) > 1:
+                        raise ValueError("Multiple unexplained solid components")
+                    if added:
+                        part = next(iter(added))
+                        receipt = row["parts"][part]["receipt"]
+                        if (self._solid_resume_observing and saved and row["topology"]
+                                and isinstance(self.memory.pending, dict)
+                                and self.memory.pending.get("dispatch") == "prepared"):
+                            plan = Plan.from_dict(self.memory.active_plan)
+                            expected = plan.steps[self.memory.step_index].parameters or {}
+                            if expected.get("part") == part and expected.get("receipt") != receipt:
+                                # Keep the observed final asset for recovery, but never
+                                # treat a different receipt as a verified payment.
+                                require_owner(self.memory, action=routes.COMMAND, binding={"route": key},
+                                              layout=row["layout"], journal={"part": part,
+                                              "receipt": expected.get("receipt")})
+                                final_receipt_mismatch = True
+                            else:
+                                require_owner(self.memory, action=routes.COMMAND, binding={"route": key},
+                                              layout=row["layout"], journal={"part": part, "receipt": receipt})
+                        else:
+                            require_owner(self.memory, action=routes.COMMAND, binding={"route": key},
+                                          layout=row["layout"], journal={"part": part, "receipt": receipt})
+                    staged[key] = routes.commitment(row)
+            self.memory.solid_commitments = staged
             self.memory.solid_epoch = epoch
             self.memory.solid_intents = deepcopy(self._solid_intents)
+            if final_receipt_mismatch:
+                raise ValueError("Final solid component receipt differs from the pending attempt")
         except (ValueError, TypeError, KeyError, AttributeError):
             self._solid_fault = True
             self.memory.status = "uncertain"
@@ -336,8 +367,10 @@ class SolidRouteMixin:
             try:
                 if solid_funding.catalog_digest(row, snapshot, self.catalog) != state["catalog_sha256"]:
                     reason = "kit_catalog_changed"
-                demand, _ = solid_investment.requirements(snapshot, self.catalog,
+                demand, status = solid_investment.requirements(snapshot, self.catalog,
                     reserved=self._solid_reservations(), job=getattr(self, "_job", lambda: None)())
+                if reason is None and status == SupplyAliasConflict.reason:
+                    return  # Recheck payback when the machine observations agree.
                 if not solid_investment.offer_value(row, snapshot, self.catalog, demand,
                                                     self.memory.attempt_outcomes).get("eligible"):
                     reason = reason or "kit_demand_or_payback_changed"
@@ -380,6 +413,18 @@ class SolidRouteMixin:
         return (self._persistence_failed or self._solid_resume_observing or self._solid_fault
                 or super()._execution_barrier(snapshot))
 
+    def _route_supply_allows(self, step, snapshot, reserved, needed):
+        job = getattr(self, "_job", lambda: None)()
+        try:
+            ledger = SupplyLedger.capture(snapshot, self.catalog, reserved=dict(reserved), job=job)
+        except SupplyAliasConflict:
+            # A passive poll spends nothing. Both route controllers still
+            # delegate to the background job and normal dispatch checks.
+            return (job is not None and step.action == "factory_wait"
+                    and step.effect == "crafting_idle" and not step.costs
+                    and step.parameters is None)
+        return all(ledger.carried.get(item, 0) >= count for item, count in needed.items())
+
     def _step_allowed(self, step, snapshot):
         if self._execution_barrier(snapshot) or not routes.permits(step.action, step.parameters or {}, snapshot):
             return False
@@ -395,10 +440,8 @@ class SolidRouteMixin:
             for owner, held in self.memory.reservations.items():
                 if owner != active:
                     reserved.update(held)
-            job = getattr(self, "_job", lambda: None)()
-            ledger = SupplyLedger.capture(snapshot, self.catalog, reserved=dict(reserved), job=job)
-            needed = (routes.remaining(routes.routes(snapshot)[own]) if own else step.costs or {})
-            if any(ledger.carried.get(item, 0) < count for item, count in needed.items()):
+            needed = routes.remaining(routes.routes(snapshot)[own]) if own else step.costs or {}
+            if not self._route_supply_allows(step, snapshot, reserved, needed):
                 return False
         except (ValueError, KeyError, TypeError, AttributeError):
             return False

@@ -726,8 +726,9 @@ def _admission_journal(value, expected_epoch, expected_profile=None):
                                'legacy_manual_history', 'rows'}
             and value['status'] == 'observed'
             and value['schema'] == 'jev.native-coal-admission-journal.v1'
-            and value['protocol'] == 1
+            and type(value['protocol']) is int and value['protocol'] == 1
             and value['session_id'] == expected_epoch['session_id']
+            and type(value['actor_unit']) is int
             and value['actor_unit'] == expected_epoch['actor_unit']
             and value['guard_asset_sha256'] == NATIVE_ADMISSION_SOURCE_SHA256
             and value['builder_asset_sha256'] == NATIVE_COAL_SUPPLY_ASSET_SHA256
@@ -747,12 +748,15 @@ def _admission_journal(value, expected_epoch, expected_profile=None):
                 and attempt['schema'] == 'jev.native-coal-admission-attempt.v1'
                 and attempt['phase'] in {'dispatching', 'unknown', 'paid'}
                 and attempt['session_id'] == expected_epoch['session_id']
+                and type(attempt['actor_unit']) is int
                 and attempt['actor_unit'] == expected_epoch['actor_unit']
                 and attempt['source_asset_sha256'] == NATIVE_ADMISSION_SOURCE_SHA256
                 and attempt['builder_asset_sha256'] == NATIVE_COAL_SUPPLY_ASSET_SHA256
                 and attempt['part'] == 'chest',
                 'coal_native_admission_attempt_fields')
         receipt = identity(attempt['receipt'])
+        require(len(receipt) == 64 and all(c in '0123456789abcdef' for c in receipt),
+                'coal_native_admission_receipt_identity')
         target = identity(attempt['target'])
         identity(attempt['layout'])
         require(receipt not in seen, 'coal_native_admission_receipt_alias')
@@ -760,6 +764,10 @@ def _admission_journal(value, expected_epoch, expected_profile=None):
         tick = integer(attempt['tick'], 0, expected_epoch['tick'])
         proof_epoch = {'session_id': attempt['session_id'],
                        'actor_unit': attempt['actor_unit'], 'tick': tick}
+        require(isinstance(attempt['admission'], dict)
+                and type(attempt['admission'].get('actor_unit')) is int
+                and type(attempt['admission'].get('tick')) is int,
+                'coal_native_admission_attempt_proof')
         proof = _native_admission(attempt['admission'], proof_epoch,
                                   NATIVE_ADMISSION_SOURCE_SHA256)
         require(proof.get('qualified') is True,
@@ -772,10 +780,13 @@ def _admission_journal(value, expected_epoch, expected_profile=None):
                     and identity(paid['role'])
                     and paid['role'] == f"coal:{target}:{attempt['part']}"
                     and integer(paid['unit_number'], 1)
-                    and paid['paid'] == 1
+                    and type(paid['paid']) is int and paid['paid'] == 1
                     and integer(paid['tick'], tick, expected_epoch['tick'])
                     and isinstance(current, dict)
                     and set(current) == {'role', 'unit_number', 'paid'}
+                    and identity(current['role'])
+                    and integer(current['unit_number'], 1)
+                    and type(current['paid']) is int and current['paid'] == 1
                     and current == {key: paid[key] for key in ('role', 'unit_number', 'paid')},
                     'coal_native_admission_paid_receipt')
         else:
@@ -785,7 +796,7 @@ def _admission_journal(value, expected_epoch, expected_profile=None):
                          and identity(current['role'])
                          and current['role'] == f"coal:{target}:{attempt['part']}"
                          and integer(current['unit_number'], 1)
-                         and current['paid'] == 1)),
+                         and type(current['paid']) is int and current['paid'] == 1)),
                     'coal_native_admission_unresolved_receipt')
         normalized.append({**attempt, 'admission': proof})
     return {**value, 'legacy_manual_history': legacy_history,

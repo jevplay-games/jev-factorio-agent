@@ -170,7 +170,7 @@ def _validate_performance_record(row: dict) -> tuple[dict, list[tuple[str, int]]
         _validate_call_table(cpu_calls, cpu=True)
         for name, value in cpu_calls.items():
             if name not in calls or value['count'] > calls[name]['count']:
-                raise ValueError('CPU call count exceeds corresponding wall calls')
+                raise ValueError('CPU samples do not match wall calls')
     if 'cpu_clock' in metrics and metrics['cpu_clock'] != CPU_CLOCK:
         raise ValueError('Unsupported CPU clock')
 
@@ -178,6 +178,10 @@ def _validate_performance_record(row: dict) -> tuple[dict, list[tuple[str, int]]
     if 'checkpoint_operations' in metrics:
         _validate_counter_table(checkpoint_operations, CHECKPOINT_OPERATION_COUNTS,
                                 'checkpoint operation')
+        checkpoint_count = sum(checkpoints.get(status, 0) for status in CHECKPOINT_STATUSES)
+        for field in ('measured_calls', 'io_measured_calls', 'phase_fields_present_calls'):
+            if checkpoint_operations.get(field, 0) > checkpoint_count:
+                raise ValueError('Checkpoint coverage exceeds checkpoint count')
 
     events = row['phases']
     if type(events) is not list:
@@ -270,7 +274,7 @@ def summarize(path: Path) -> dict:
                'cpu_timed_records': 0, 'actions': {}, 'capacity_reasons': {},
                'durations_are_inclusive': True,
                'wall_time_or_speedup_inferred': False}
-    def merge(destination, key, count, total, maximum):
+    def merge(destination, key, count, total, maximum, failed=None):
         if any(type(v) is not int or v < 0 for v in (count, total, maximum)):
             raise ValueError('Invalid nonnegative performance counter')
         previous = destination.get(key, {'count': 0, 'total_ns': 0, 'max_ns': 0})
@@ -282,6 +286,8 @@ def summarize(path: Path) -> dict:
             'total_ns': merged_total,
             'max_ns': max(previous['max_ns'], maximum),
         }
+        if failed is not None:
+            destination[key]['failed'] = previous.get('failed', 0) + failed
     opener = gzip.open if path.suffix == '.gz' else open
     from .wait_record_codec import iter_stream
     with opener(path, 'rb') as stream:
@@ -307,8 +313,8 @@ def summarize(path: Path) -> dict:
                 summary['instrumented_records'] += 1
                 summary['actions'][action] = summary['actions'].get(action, 0) + 1
                 for name, value in validated['calls'].items():
-                    merge(summary['calls'], name, value['count'], value['total_ns'], value['max_ns'])
-                    summary['calls'][name]['failed'] = summary['calls'][name].get('failed', 0) + value['failed']
+                    merge(summary['calls'], name, value['count'], value['total_ns'], value['max_ns'],
+                          value['failed'])
                 cpu_calls = validated['cpu_calls']
                 if cpu_calls is not None:
                     summary['cpu_timed_records'] += 1
