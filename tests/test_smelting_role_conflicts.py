@@ -57,3 +57,12 @@ def test_duplicate_idle_registration_is_also_rejected():
     entities['recipe:steel-plate'] = deepcopy(entities['recipe:copper-plate'])
     with pytest.raises(ValueError, match='furnace'):
         smelting_sample(observation, validation, **binding)
+
+
+@pytest.mark.parametrize('recipe', ['iron-plate', ''])
+def test_oversized_furnace_unit_is_rejected_before_recipe_filtering(recipe):
+    observation, validation, binding = pairs()[0]
+    furnace = observation['payload']['snapshot']['factory']['entities']['recipe:iron-plate']
+    furnace.update(unit_number=2**53, recipe=recipe)
+    with pytest.raises(ValueError, match='furnace'):
+        smelting_sample(observation, validation, **binding)

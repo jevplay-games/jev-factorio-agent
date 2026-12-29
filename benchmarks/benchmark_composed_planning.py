@@ -16,6 +16,7 @@ import tempfile
 import time
 import os
 from collections import Counter
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 
@@ -28,6 +29,9 @@ SOURCE_FILES = (
     'src/jev_factorio/planning/ready_work.py',
     'src/jev_factorio/planning/input_routes.py',
     'src/jev_factorio/planning/factory.py',
+    'src/jev_factorio/planning/capital.py',
+    'src/jev_factorio/planning/catalog.py',
+    'tests/test_capital_investments.py',
     'tests/test_input_route_integration.py',
     'tests/test_maintenance_progress.py',
     'benchmarks/benchmark_composed_planning.py',
@@ -60,9 +64,13 @@ LOADED_SELECTED_SOURCE_SHA256 = {
 LOADED_INPUT_TREE_SHA256 = benchmark_input_tree_sha256()
 
 # Capture provenance before loading the measured planner and fixture modules.
+from jev_factorio.planning import capital
+from jev_factorio.planning.catalog import Catalog
 from jev_factorio.planning.ready_work import ReadyWorkPlanner
 from jev_factorio.planning.factory import FactoryPlanner
 from jev_factorio.controller import HierarchicalLoop
+from test_capital_investments import Backend as CapitalBackend, ITEM as CAPITAL_ITEM
+from test_capital_investments import make_loop as make_capital_loop, scenario as capital_scenario
 from test_input_route_integration import RouteLoop, controller
 from test_maintenance_progress import progress_scenario
 
@@ -133,6 +141,54 @@ def benchmark(samples):
             'results':results}
 
 
+def _capital_research_wait_fixture(directory):
+    data, snapshot = capital_scenario()
+    # The paid science assembler can work through the next refill, so the
+    # ordinary planner waits while the remaining research bill supports a gear offer.
+    snapshot.factory['entities']['recipe:automation-science-pack']['input'][CAPITAL_ITEM] = 100
+    backend = CapitalBackend(data, snapshot)
+    loop = make_capital_loop(backend, directory / 'state.json', kind=RouteLoop)
+    ordinary, blocker = loop._compile_candidates(snapshot)
+    if (blocker or len(ordinary) != 1 or len(ordinary[0].steps) != 1
+            or ordinary[0].steps[0].action != 'factory_wait'
+            or ordinary[0].steps[0].effect != 'research_progress'):
+        raise RuntimeError('capital_research_wait: expected an ordinary research wait')
+    wait_id = ordinary[0].id
+    # The controller still generates this wait but rejects it before selection.
+    loop.memory.failures[wait_id] = 2
+    return backend, loop, wait_id
+
+
+def _failure_budget_rejections(loop, plans):
+    """Observe the controller's post-capability failure-budget boundary only."""
+    rejected = []
+    for plan in plans:
+        failures = loop._plan_failure_count(plan)
+        if failures >= 2:
+            rejected.append({'plan_id': plan.id, 'reason': 'plan_failure_budget',
+                             'failures': failures})
+    return rejected
+
+
+def _assert_capital_frontier(plans, wait_id, rejections):
+    marker = (plans[0].materials or {}).get(capital.MARKER, {}) if plans else {}
+    if (len(plans) != 2 or not all(p.steps for p in plans)
+            or marker.get('stage') != 'kit' or marker.get('spec', {}).get('item') != CAPITAL_ITEM
+            or plans[0].steps[0].action != 'factory_craft'
+            or plans[0].steps[0].parameters.get('recipe') != CAPITAL_ITEM
+            or plans[1].id != wait_id or plans[1].steps[0].action != 'factory_wait'
+            or plans[1].steps[0].effect != 'research_progress'):
+        raise RuntimeError('capital_research_wait: expected a capital kit offer and research wait')
+    if rejections != [{'plan_id': wait_id, 'reason': 'plan_failure_budget', 'failures': 2}]:
+        raise RuntimeError('capital_research_wait: expected the research wait to exhaust its budget')
+
+
+def _snapshot_inputs(snapshot):
+    # The compiler overwrites this decision-local scratch field from memory.
+    return {key: value for key, value in vars(snapshot).items()
+            if key != '_planner_failure_budgets'}
+
+
 def paired_benchmark(samples):
     """Compare current composition with one discarded, equivalent compilation.
 
@@ -144,19 +200,21 @@ def paired_benchmark(samples):
         raise ValueError('Choose 5..10000 samples')
     assert_inputs_unchanged()
     results = {}
-    for name, science in [('ready_science', 20), ('ready_science_craft', 0)]:
+    for name, science in [('ready_science', 20), ('ready_science_craft', 0),
+                          ('capital_research_wait', None)]:
         measures = {arm: {'wall_ns': [], 'process_cpu_ns': [],
                           'planner_constructors': [], 'expansion_visits': [],
-                          'candidate_compilations': []}
+                          'material_expansions': [], 'candidate_compilations': []}
                     for arm in ('current', 'redundant_control')}
         original_init, original_visit = ReadyWorkPlanner.__init__, FactoryPlanner._visit
         original_compile = HierarchicalLoop._compile_candidates
+        original_material_demands = Catalog.material_demands
         counts = Counter()
         expected_action = (
             ('factory_insert', {'item': 'logistic-science-pack', 'role': 'utility:lab'})
             if science else ('factory_craft', {'recipe': 'logistic-science-pack'})
         )
-        frontier = None
+        reference = None
 
         def initialize(self, *args, **kwargs):
             counts['builders'] += 1
@@ -166,36 +224,54 @@ def paired_benchmark(samples):
             counts['visits'] += 1
             return original_visit(self, *args, **kwargs)
 
+        def expand_materials(self, *args, **kwargs):
+            counts['material_expansions'] += 1
+            return original_material_demands(self, *args, **kwargs)
+
         def compile_candidates(self, *args, **kwargs):
             counts['compilations'] += 1
             return original_compile(self, *args, **kwargs)
 
         with tempfile.TemporaryDirectory() as directory:
-            backend, _ = progress_scenario(science=science)
-            loop = controller(backend, Path(directory), kind=RouteLoop)
+            wait_id = None
+            if science is None:
+                backend, loop, wait_id = _capital_research_wait_fixture(Path(directory))
+            else:
+                backend, _ = progress_scenario(science=science)
+                loop = controller(backend, Path(directory), kind=RouteLoop)
             compile_once = loop._compile_candidates
+            baseline_snapshot = deepcopy(_snapshot_inputs(backend.state))
+            baseline_memory = deepcopy(vars(loop.memory))
+
+            def check_fixture(phase, arm):
+                if _snapshot_inputs(backend.state) != baseline_snapshot:
+                    raise RuntimeError(f'{name}/{arm} ({phase}): planning snapshot changed')
+                if vars(loop.memory) != baseline_memory:
+                    raise RuntimeError(f'{name}/{arm} ({phase}): controller memory changed')
 
             def compile_with_discard(snapshot):
                 compile_once(snapshot)  # The historical adapter's discarded work.
                 return compile_once(snapshot)
 
-            # Warm both arms before recording. The fixture is immutable for
-            # measurements; alternate order to reduce monotonic host drift.
-            loop._work_candidates(backend.state)
-            with patch.object(loop, '_compile_candidates', compile_with_discard):
-                loop._work_candidates(backend.state)
+            compilers = {'current': compile_once, 'redundant_control': compile_with_discard}
+            for arm, compiler in compilers.items():
+                check_fixture('before warm-up', arm)
+                with patch.object(loop, '_compile_candidates', compiler):
+                    loop._work_candidates(backend.state)
+                check_fixture('after warm-up', arm)
+            # Alternate measurements to reduce monotonic host drift.
             with patch.object(ReadyWorkPlanner, '__init__', initialize), \
                     patch.object(FactoryPlanner, '_visit', expand), \
+                    patch.object(Catalog, 'material_demands', expand_materials), \
                     patch.object(HierarchicalLoop, '_compile_candidates', compile_candidates):
                 for index in range(samples):
                     pair = {}
                     order = ('current', 'redundant_control') if index % 2 == 0 else (
                         'redundant_control', 'current')
                     for arm in order:
+                        check_fixture('before measurement', arm)
                         counts.clear()
-                        with patch.object(loop, '_compile_candidates',
-                                          compile_with_discard if arm == 'redundant_control'
-                                          else compile_once):
+                        with patch.object(loop, '_compile_candidates', compilers[arm]):
                             wall_start, cpu_start = time.perf_counter_ns(), time.process_time_ns()
                             plans, blocker = loop._work_candidates(backend.state)
                             cpu_elapsed = time.process_time_ns() - cpu_start
@@ -205,29 +281,41 @@ def paired_benchmark(samples):
                         values['process_cpu_ns'].append(cpu_elapsed)
                         values['planner_constructors'].append(counts['builders'])
                         values['expansion_visits'].append(counts['visits'])
+                        values['material_expansions'].append(counts['material_expansions'])
                         values['candidate_compilations'].append(counts['compilations'])
-                        pair[arm] = json.dumps({'plans': [p.to_dict() for p in plans],
-                                                'blocker': blocker}, sort_keys=True)
-                    if pair['current'] != pair['redundant_control']:
+                        frontier = json.dumps({'plans': [p.to_dict() for p in plans],
+                                               'blocker': blocker}, sort_keys=True, allow_nan=False)
+                        rejections = _failure_budget_rejections(loop, plans)
+                        check_fixture('after measurement', arm)
+                        pair[arm] = (frontier, rejections)
+                    if pair['current'][0] != pair['redundant_control'][0]:
                         raise RuntimeError('Paired arms changed frontier semantics')
-                    # Validate after timing both arms; the ordered signature includes
-                    # every plan body and the blocker, not just the first action.
-                    if not plans or not plans[0].steps:
-                        raise RuntimeError(f'{name}: missing first science action')
-                    step = plans[0].steps[0]
-                    action, parameters = expected_action
-                    if step.action != action or any(
-                            step.parameters.get(key) != value
-                            for key, value in parameters.items()):
-                        raise RuntimeError(f'{name}: unexpected first science action')
-                    if frontier is None:
-                        frontier = pair['current']
-                    elif frontier != pair['current']:
+                    if pair['current'][1] != pair['redundant_control'][1]:
+                        raise RuntimeError('Paired arms changed failure-budget rejections')
+                    # Validate after timing both arms; compare every ordered plan
+                    # body and the blocker, not just the expected first action.
+                    if wait_id is not None:
+                        _assert_capital_frontier(plans, wait_id, rejections)
+                    else:
+                        if not plans or not plans[0].steps:
+                            raise RuntimeError(f'{name}: missing first science action')
+                        step = plans[0].steps[0]
+                        action, parameters = expected_action
+                        if step.action != action or any(
+                                step.parameters.get(key) != value
+                                for key, value in parameters.items()):
+                            raise RuntimeError(f'{name}: unexpected first science action')
+                    if reference is None:
+                        reference = pair['current']
+                    elif reference != pair['current']:
                         raise RuntimeError(f'{name}: frontier changed between pairs')
         results[name] = {
             'arms': {arm: {key: distribution(values) for key, values in metrics.items()}
                      for arm, metrics in measures.items()},
             'paired_frontiers_equal': True,
+            'paired_failure_budget_rejections_equal': True,
+            'frontier': json.loads(reference[0]),
+            'failure_budget_rejections': reference[1],
             'paired_cpu_delta_ns': distribution([
                 redundant - current for redundant, current in zip(
                     measures['redundant_control']['process_cpu_ns'],

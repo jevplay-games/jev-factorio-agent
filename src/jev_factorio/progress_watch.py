@@ -20,7 +20,26 @@ import time
 
 
 def number(value):
-    return type(value) in (int, float) and math.isfinite(value)
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def counter(value):
+    return type(value) is int and value >= 0
+
+
+def progress_tick(value):
+    return counter(value) and value <= 2**53 - 1
+
+
+def _valid_force_index(value):
+    return type(value) is int and 1 <= value <= 2**31 - 1
+
+
+def _valid_unit_number(value):
+    return type(value) is int and 1 <= value <= 2**53 - 1
 
 
 def background_sample(checkpoint):
@@ -54,37 +73,57 @@ def background_sample(checkpoint):
                 deadline_tick=job.get('deadline_tick'), observed_tick=checkpoint.get('last_tick'))
 
 
-def craft_progress(sample, previous, now):
+class _InvalidBaseline(ValueError):
+    """Stored evidence is unusable even if the current probe is valid."""
+
+
+def _valid_advancement(stamp, value, tick, reference):
+    return stamp is None or (number(stamp) and number(reference)
+                             and 0 <= stamp <= reference and value > 0 and tick > 0)
+
+
+def craft_progress(sample, previous, now, *, prior_at=None):
     """Require observed counter movement, not a fresh timestamp or new job ID."""
     if sample is None:
         return None
     if not isinstance(sample, dict):
         raise ValueError('invalid tracked craft evidence')
     keys = ('requested', 'finished', 'started_tick', 'last_progress_tick',
-            'deadline_tick', 'observed_tick')
+            'deadline_tick')
     receipt = sample.get('receipt')
     if (not isinstance(receipt, str) or not 1 <= len(receipt) <= 128
-            or any(type(sample.get(k)) is not int or sample[k] < 0 for k in keys)
+            or not progress_tick(sample.get('observed_tick'))
+            or any(not counter(sample.get(k)) for k in keys)
             or not 0 <= sample['finished'] < sample['requested'] <= 200
+            or (sample['finished'] == 0
+                and sample['last_progress_tick'] != sample['started_tick'])
             or not sample['started_tick'] <= sample['last_progress_tick']
             <= sample['observed_tick'] < sample['deadline_tick']):
         raise ValueError('invalid tracked craft evidence')
-    result = {k: sample[k] for k in ('receipt', *keys)}
+    result = {k: sample[k] for k in ('receipt', *keys, 'observed_tick')}
     result['advanced_at'] = None
     if isinstance(previous, dict) and previous.get('receipt') == receipt:
         fixed = ('requested', 'started_tick', 'deadline_tick')
         counters = ('finished', 'last_progress_tick', 'observed_tick')
-        if (any(previous.get(k) != sample[k] for k in fixed)
-                or any(type(previous.get(k)) is not int or sample[k] < previous[k]
-                       for k in counters)):
+        if (not progress_tick(previous.get('observed_tick'))
+                or any(not counter(previous.get(k)) for k in keys)
+                or (previous['finished'] == 0
+                    and previous['last_progress_tick'] != previous['started_tick'])
+                or any(previous[k] != sample[k] for k in fixed)
+                or any(sample[k] < previous[k] for k in counters)
+                or not previous['started_tick'] <= previous['last_progress_tick']
+                <= previous['observed_tick']):
             raise ValueError('tracked craft evidence regressed or changed')
         count_moved = sample['finished'] > previous['finished']
         tick_moved = sample['last_progress_tick'] > previous['last_progress_tick']
         if count_moved != tick_moved:
             raise ValueError('tracked craft counter and event tick disagree')
         stamp = previous.get('advanced_at')
-        if stamp is not None and (not number(stamp) or not 0 <= stamp <= now + 2):
-            raise ValueError('invalid tracked craft progress time')
+        if ('advanced_at' not in previous
+                or not _valid_advancement(stamp, previous['finished'],
+                                          previous['last_progress_tick'] - previous['started_tick'],
+                                          now if prior_at is None else prior_at)):
+            raise _InvalidBaseline('invalid tracked craft progress time')
         result['advanced_at'] = now if count_moved else stamp
     return result
 
@@ -112,7 +151,7 @@ def research_sample(observation, validation, *, session_id, execution_id, checkp
                 or snapshot['session_id'] != session_id
                 or factory['tick'] != tick or factory['observation_snapshot_schema'] != 2
                 or runtime['schema'] != 1 or runtime['session_id'] != session_id
-                or type(runtime['force_index']) is not int or runtime['force_index'] < 1
+                or not _valid_force_index(runtime['force_index'])
                 or runtime['speed'] != 1 or runtime['tick_paused'] is not False):
             raise ValueError('unbound research observation')
         for event, payload in ((observation, observed), (validation, accepted)):
@@ -131,29 +170,32 @@ def research_sample(observation, validation, *, session_id, execution_id, checkp
         raise ValueError('invalid research observation') from error
 
 
-def research_progress(sample, previous, now):
+def research_progress(sample, previous, now, *, prior_at=None):
     """Count only advancing native research fraction and observation tick."""
     if sample is None:
         return None
     if (not isinstance(sample, dict)
             or not isinstance(sample.get('technology'), str)
             or not 1 <= len(sample['technology']) <= 128
-            or type(sample.get('force_index')) is not int or sample['force_index'] < 1
+            or not _valid_force_index(sample.get('force_index'))
             or not number(sample.get('progress')) or not 0 <= sample['progress'] < 1
-            or type(sample.get('observed_tick')) is not int or sample['observed_tick'] < 0):
+            or not progress_tick(sample.get('observed_tick'))):
         raise ValueError('invalid tracked research evidence')
     result = {k: sample[k] for k in ('technology', 'force_index', 'progress', 'observed_tick')}
     result['advanced_at'] = None
     if (isinstance(previous, dict) and all(previous.get(k) == sample[k]
                                          for k in ('technology', 'force_index'))):
         old_progress, old_tick = previous.get('progress'), previous.get('observed_tick')
-        if (not number(old_progress) or type(old_tick) is not int
+        if (not _valid_force_index(previous.get('force_index')) or not progress_tick(old_tick)
+                or not number(old_progress) or not 0 <= old_progress < 1
                 or sample['progress'] < old_progress or sample['observed_tick'] < old_tick
                 or (sample['progress'] > old_progress and sample['observed_tick'] == old_tick)):
             raise ValueError('tracked research evidence regressed or changed')
         stamp = previous.get('advanced_at')
-        if stamp is not None and (not number(stamp) or not 0 <= stamp <= now + 2):
-            raise ValueError('invalid tracked research progress time')
+        if ('advanced_at' not in previous
+                or not _valid_advancement(stamp, old_progress, old_tick,
+                                          now if prior_at is None else prior_at)):
+            raise _InvalidBaseline('invalid tracked research progress time')
         result['advanced_at'] = now if sample['progress'] > old_progress else stamp
     return result
 
@@ -172,14 +214,15 @@ def smelting_sample(observation, validation, **binding):
         row = entities.get(role)
         if row is None:
             continue
-        if (not isinstance(row, dict) or row.get('name') not in {
-                'stone-furnace', 'steel-furnace', 'electric-furnace'}):
+        if (not isinstance(row, dict) or row.get('name') not in (
+                'stone-furnace', 'steel-furnace', 'electric-furnace')):
             raise ValueError('invalid registered furnace')
         unit = row.get('unit_number')
-        if type(unit) is int and unit > 0:
-            if unit in seen_units:
-                raise ValueError('duplicate registered furnace')
-            seen_units.add(unit)
+        if not _valid_unit_number(unit):
+            raise ValueError('invalid registered furnace unit number')
+        if unit in seen_units:
+            raise ValueError('duplicate registered furnace')
+        seen_units.add(unit)
         # Empty furnaces have no active recipe. Neither idle inventory nor an
         # unrelated recipe supplies activity credit for this registered role.
         if row.get('recipe') != recipe:
@@ -190,43 +233,62 @@ def smelting_sample(observation, validation, **binding):
             'force_index': factory['acceptance_runtime']['force_index'], 'machines': machines}
 
 
-def smelting_progress(sample, previous, now):
+def smelting_progress(sample, previous, now, *, prior_at=None):
     """Require a stable furnace identity and increasing native completed batches."""
     if sample is None:
         return None
-    if (not isinstance(sample, dict) or type(sample.get('observed_tick')) is not int
-            or sample['observed_tick'] < 0 or type(sample.get('force_index')) is not int
-            or sample['force_index'] < 1 or not isinstance(sample.get('machines'), list)
+    if (not isinstance(sample, dict) or not progress_tick(sample.get('observed_tick'))
+            or not _valid_force_index(sample.get('force_index'))
+            or not isinstance(sample.get('machines'), list)
             or len(sample['machines']) > 3):
         raise ValueError('invalid native smelting evidence')
     old = previous if isinstance(previous, dict) else {}
+    old_machines = old.get('machines', [])
+    if not isinstance(old_machines, list) or len(old_machines) > 3:
+        raise _InvalidBaseline('invalid retained native smelting evidence')
+    if old and (not _valid_force_index(old.get('force_index'))
+                or not progress_tick(old.get('observed_tick'))):
+        raise _InvalidBaseline('invalid retained native smelting evidence')
+    seen_old = set()
+    for row in old_machines:
+        if (not isinstance(row, dict) or not _valid_unit_number(row.get('unit_number'))
+                or row.get('recipe') not in (
+                    'iron-plate', 'copper-plate', 'steel-plate')
+                or row.get('role') != 'recipe:' + row['recipe']
+                or row.get('name') not in ('stone-furnace', 'steel-furnace', 'electric-furnace')
+                or not progress_tick(row.get('products_finished'))
+                or type(row.get('crafting')) is not bool
+                or row['role'] in seen_old or row['unit_number'] in seen_old
+                or 'advanced_at' not in row
+                or not _valid_advancement(row.get('advanced_at'), row['products_finished'],
+                                          old['observed_tick'], now if prior_at is None else prior_at)):
+            raise _InvalidBaseline('invalid retained native smelting evidence')
+        seen_old.update((row['role'], row['unit_number']))
     result = {'observed_tick': sample['observed_tick'],
               'force_index': sample['force_index'], 'machines': []}
     seen = set()
     for machine in sample['machines']:
-        if (not isinstance(machine, dict) or type(machine.get('unit_number')) is not int
-                or machine['unit_number'] <= 0 or machine.get('recipe') not in {
-                    'iron-plate', 'copper-plate', 'steel-plate'}
+        if (not isinstance(machine, dict) or not _valid_unit_number(machine.get('unit_number'))
+                or machine.get('recipe') not in (
+                    'iron-plate', 'copper-plate', 'steel-plate')
                 or machine.get('role') != 'recipe:' + machine['recipe']
-                or machine.get('name') not in {'stone-furnace', 'steel-furnace', 'electric-furnace'}
-                or type(machine.get('products_finished')) is not int
-                or machine['products_finished'] < 0 or type(machine.get('crafting')) is not bool
+                or machine.get('name') not in ('stone-furnace', 'steel-furnace', 'electric-furnace')
+                or not progress_tick(machine.get('products_finished'))
+                or type(machine.get('crafting')) is not bool
                 or machine['role'] in seen or machine['unit_number'] in seen):
             raise ValueError('invalid native furnace counter')
         seen.update((machine['role'], machine['unit_number']))
         identity = ('unit_number', 'role', 'name', 'recipe')
-        prior = next((row for row in old.get('machines', []) if isinstance(row, dict)
+        prior = next((row for row in old_machines if isinstance(row, dict)
                       and all(row.get(k) == machine[k] for k in identity)), None)
-        row = dict(machine, advanced_at=None)
+        row = {key: machine[key] for key in (*identity, 'products_finished', 'crafting')}
+        row['advanced_at'] = None
         if prior is not None and old.get('force_index') == sample['force_index']:
             count, tick = prior.get('products_finished'), old.get('observed_tick')
-            if (type(count) is not int or type(tick) is not int
-                    or machine['products_finished'] < count or sample['observed_tick'] < tick
+            if (machine['products_finished'] < count or sample['observed_tick'] < tick
                     or machine['products_finished'] > count and sample['observed_tick'] == tick):
                 raise ValueError('native furnace counter regressed or changed')
             stamp = prior.get('advanced_at')
-            if stamp is not None and (not number(stamp) or not 0 <= stamp <= now + 2):
-                raise ValueError('invalid furnace progress time')
             row['advanced_at'] = now if machine['products_finished'] > count else stamp
         result['machines'].append(row)
     return result
@@ -272,117 +334,226 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
     """Do not turn process liveness, tick movement or a restart into progress."""
     previous = previous if isinstance(previous, dict) else {}
     prior = previous if previous.get('session_id') == session_id else {}
+    prior_at = prior.get('at')
+    valid_prior_at = number(prior_at) and prior_at >= 0
+    clock_regressed = valid_prior_at and now + 2 < prior_at
+    prior_tick, prior_stamp = prior.get('progress_tick'), prior.get('last_progress_at')
+    # A poll before any verified work writes two explicit nulls.
+    empty_watermark = ('progress_tick' in prior and 'last_progress_at' in prior
+                       and prior_tick is None and prior_stamp is None)
+    prior_tick = prior_tick if progress_tick(prior_tick) else None
+    clock_reason = 'monitor clock regressed'
+    # A rollback can leave retained evidence ahead of the current poll. Keep
+    # the earlier poll as its bound while the clock catches up.
+    rollback = prior.get('rollback_at')
+    valid_rollback = number(rollback) and rollback >= 0
+    reference_at = prior_at if valid_prior_at else None
+    if valid_rollback and (reference_at is None or rollback > reference_at):
+        reference_at = rollback
+    valid_prior_stamp = (prior_tick is not None and reference_at is not None and number(prior_stamp)
+                         and 0 <= prior_stamp <= reference_at + 2)
+    # Explicit null allows a first timestamp. A missing field may have lost one.
+    invalid_stamp = ('last_progress_at' not in prior or
+                     (prior_stamp is not None and not valid_prior_stamp))
+    rejected = prior.get('rejected_progress_time', False)
+    rejected_stamp = (prior_tick is not None and
+                      (invalid_stamp or rejected is not False))
+    valid_prior_stamp = valid_prior_stamp and not rejected_stamp
+    future_prior_stamp = valid_prior_stamp and prior_stamp > now + 2
     result = {'schema': 1, 'at': now, 'session_id': session_id,
-              'status': 'unknown', 'reason': 'probe unavailable', 'attention': True,
-              'last_progress_at': prior.get('last_progress_at'),
-              'progress_tick': prior.get('progress_tick'),
+              'status': 'unknown', 'attention': True,
+              'reason': clock_reason if future_prior_stamp else 'probe unavailable',
+              'last_progress_at': prior_stamp if valid_prior_stamp else None,
+              'progress_tick': prior_tick,
               'progress_age_seconds': None, 'blocked_since': None,
               'blocked_age_seconds': None, 'pending': False,
               'automatic_recovery_allowed': False, 'craft_progress': None,
               'research_progress': None, 'smelting_progress': None}
-    if number(prior.get('at')) and now + 2 < prior['at']:
-        result['reason'] = 'monitor clock regressed'
+    prior_status = prior.get('status')
+    displayed_since = prior.get('blocked_since')
+    displayed_wait = prior_status in ('blocked', 'uncertain', 'crafting', 'researching', 'smelting')
+    non_wait_status = prior_status in ('unknown', 'progressing', 'no_progress', 'stopped', 'completed')
+    invalid_native_baseline = 'invalid retained native progress evidence'
+    # Early returns may save a rejection without a probe error. A running poll
+    # that repairs a stored native baseline also displays unknown, but accepts
+    # the current observation and can end a wait.
+    prior_rejected = (prior.get('probe_error') or prior.get('clock_warning')
+                      or (prior_status == 'unknown'
+                          and prior.get('reason') != invalid_native_baseline))
+    if displayed_wait:
+        valid_display = (valid_prior_at and number(displayed_since)
+                         and 0 <= displayed_since <= reference_at)
+    else:
+        valid_display = displayed_since is None and ('status' not in prior or non_wait_status)
+    has_episode = 'accepted_blocked_since' in prior
+    if has_episode or valid_rollback:
+        since = prior.get('accepted_blocked_since')
+        valid_episode = has_episode and (since is None or (
+            number(since) and reference_at is not None and 0 <= since <= reference_at))
+        # A rejected poll can display a wait without accepting its start.
+        if (displayed_wait and valid_display and not prior_rejected
+                and (not valid_episode or since != displayed_since)):
+            since = displayed_since
+            valid_episode = False
+        elif not valid_episode or (since is not None and non_wait_status and not prior_rejected):
+            since = None
+            valid_episode = False
+    else:
+        # Older states stored the episode only in the displayed classification.
+        since = displayed_since
+        valid_episode = valid_display and (since is None or (
+            not prior_rejected and (since <= now or clock_regressed)))
+        if not valid_episode:
+            since = None
+    result['accepted_blocked_since'] = since
+    if prior and (not valid_prior_at or invalid_stamp or not valid_display or not valid_episode
+                  or ('rollback_at' in prior and not valid_rollback)
+                  or (prior_tick is None and not empty_watermark)
+                  or type(rejected) is not bool):
+        result['state_error'] = 'Jev warning: invalid stored state'
+    if future_prior_stamp or (reference_at is not None and now < reference_at):
+        result['rollback_at'] = reference_at
+    if rejected_stamp:
+        result['rejected_progress_time'] = True
+    native_fields = (('background_craft', 'craft_progress', craft_progress),
+                     ('native_research', 'research_progress', research_progress),
+                     ('native_smelting', 'smelting_progress', smelting_progress))
+    # A rejected poll must carry the original time with its retained evidence.
+    # Accepted observations can use the monitor poll time itself.
+    missing_retained_time = prior_rejected and 'native_observed_at' not in prior
+    native_at = prior.get('native_observed_at', None if missing_retained_time else prior_at)
+    valid_native_at = (number(native_at) and reference_at is not None
+                       and 0 <= native_at <= reference_at)
+    if 'native_observed_at' in prior and not valid_native_at:
+        result['state_error'] = 'Jev warning: invalid stored state'
+    invalid_baselines = set()
+    for _, key, project in native_fields:
+        retained = prior.get(key)
+        if retained is None:
+            continue
+        if missing_retained_time:
+            result['state_error'] = 'Jev warning: invalid stored state'
+            continue
+        try:
+            baseline = project(retained, retained, native_at)
+        except ValueError:
+            invalid_baselines.add(key)
+            result['state_error'] = 'Jev warning: invalid stored state'
+            continue
+        if valid_native_at:
+            result[key] = baseline
+            result['native_observed_at'] = native_at
+    if clock_regressed:
+        result['reason'] = clock_reason
         return result
     if not isinstance(sample, dict) or sample.get('session_id') != session_id:
         return result
     at = sample.get('at')
-    if not number(at) or at > now + 2 or now - at > heartbeat_seconds:
+    if not number(at) or not 0 <= at <= now + 2 or now - at > heartbeat_seconds:
         result['reason'] = 'stale or invalid controller heartbeat'
         return result
+    status, phase = sample.get('checkpoint_status'), sample.get('owner_phase')
+    status = status if isinstance(status, str) else None
+    terminal = {}
+    if phase == 'stopped_by_service_owner':
+        terminal = {'status': 'stopped', 'reason': 'stopped by service owner'}
+    elif status == 'completed':
+        terminal = {'status': 'completed', 'reason': 'campaign completed'}
+
     tick, stamp = sample.get('progress_tick'), sample.get('last_progress_at')
-    if type(tick) is not int or tick < 0 or (stamp is not None and (
-            not number(stamp) or stamp < 0 or stamp > now + 2)):
-        result['reason'] = 'invalid progress evidence'
-        return result
-    prior_tick = prior.get('progress_tick')
-    if type(prior_tick) is int and tick < prior_tick:
-        result['reason'] = 'verified progress tick regressed'
+    progress_error = None
+    if (not progress_tick(tick) or 'last_progress_at' not in sample
+            or (stamp is not None and (not number(stamp) or not 0 <= stamp <= now + 2))):
+        progress_error = 'invalid progress evidence'
+    elif prior_tick is not None and tick < prior_tick:
+        progress_error = 'verified progress tick regressed'
+    repeated_tick = prior_tick == tick and (prior_stamp is not None or rejected_stamp)
+    if progress_error or (repeated_tick and future_prior_stamp):
+        result['reason'] = progress_error or clock_reason
+        if terminal:
+            result.update(terminal)
+            if progress_error:
+                result['probe_error'] = 'invalid probe fields'
+            if future_prior_stamp:
+                result['clock_warning'] = clock_reason
         return result
     # A repeated historical tick cannot be made fresh by a rewritten timestamp.
-    if prior_tick == tick and number(prior.get('last_progress_at')):
-        stamp = prior['last_progress_at']
-    # Newly learned receipts may be historical. Their supplied completion
-    # time remains authoritative even when the progress watermark increases.
-    result.update(progress_tick=tick, last_progress_at=stamp,
-                  progress_age_seconds=max(0, now - stamp) if stamp is not None else None,
-                  pending=sample.get('pending') is True)
-    craft_error = None
+    if repeated_tick:
+        stamp = prior_stamp if valid_prior_stamp else None
+    result['pending'] = sample.get('pending') is True
     # After a long observer gap, a larger counter only proves work occurred
     # sometime during that gap. Establish a fresh baseline before crediting it.
-    continuous_sample = number(prior.get('at')) and 0 <= now - prior['at'] < stall_seconds
-    try:
-        craft = craft_progress(sample.get('background_craft'),
-                               prior.get('craft_progress') if continuous_sample else None, now)
-        result['craft_progress'] = craft
-    except ValueError as error:
-        craft = None
-        craft_error = str(error)
-    craft_stamp = craft.get('advanced_at') if craft else None
-    research_error = None
-    try:
-        research = research_progress(sample.get('native_research'),
-                                     prior.get('research_progress') if continuous_sample else None, now)
-        result['research_progress'] = research
-    except ValueError as error:
-        research = None
-        research_error = str(error)
-    research_stamp = research.get('advanced_at') if research else None
-    smelting_error = None
-    try:
-        smelting = smelting_progress(sample.get('native_smelting'),
-            prior.get('smelting_progress') if continuous_sample else None, now)
-        result['smelting_progress'] = smelting
-    except ValueError as error:
-        smelting = None
-        smelting_error = str(error)
+    continuous_sample = valid_native_at and 0 <= now - native_at < stall_seconds
+    valid_pending = 'pending' not in sample or type(sample['pending']) is bool
+    errors = [] if valid_pending else ['invalid pending flag']
+    baseline_error = None
+    current_native = {}
+    for field, key, project in native_fields:
+        current = sample.get(field)
+        try:
+            if key in invalid_baselines:
+                raise _InvalidBaseline(invalid_native_baseline)
+            current_native[key] = project(current, result[key] if continuous_sample else None,
+                                          now, prior_at=native_at)
+        except _InvalidBaseline as error:
+            result['state_error'] = 'Jev warning: invalid stored state'
+            baseline_error = str(error)
+            try:
+                current_native[key] = project(current, None, now)
+            except ValueError as probe_error:
+                errors.append(str(probe_error))
+        except ValueError as error:
+            errors.append(str(error))
+    craft_stamp = (current_native.get('craft_progress') or {}).get('advanced_at')
+    research_stamp = (current_native.get('research_progress') or {}).get('advanced_at')
+    smelting = current_native.get('smelting_progress')
     advancing_furnaces = [row for row in (smelting or {}).get('machines', [])
         if row['crafting'] and number(row['advanced_at'])
         and now - row['advanced_at'] < stall_seconds]
-    status, phase = sample.get('checkpoint_status'), sample.get('owner_phase')
-    if phase == 'stopped_by_service_owner':
-        result.update(status='stopped', reason='stopped by service owner', attention=False)
-    elif status == 'completed':
-        result.update(status='completed', reason='campaign completed', attention=False)
+    reason = sample.get('reason')
+    valid_phase = 'owner_phase' not in sample or isinstance(phase, str)
+    valid_reason = reason is None or isinstance(reason, str)
+    if terminal:
+        result.update(terminal, attention=False)
     elif sample.get('owner_alive') is not True or sample.get('child_alive') is not True:
         result.update(status='stopped', reason='controller process unavailable')
-    elif status in {'blocked', 'uncertain'}:
-        since = prior.get('blocked_since')
-        if (prior.get('status') not in {'blocked', 'uncertain', 'crafting', 'researching', 'smelting'}
-                or not number(since) or since > now):
-            since = now
-        result.update(status=status, reason=str(sample.get('reason') or status)[:180],
-                      blocked_since=since, blocked_age_seconds=now - since)
+    elif status in ('blocked', 'uncertain'):
+        blocked_since = now if since is None else since
+        result.update(status=status, reason=(reason or status)[:180] if valid_reason
+                      else 'invalid controller reason',
+                      blocked_since=blocked_since, blocked_age_seconds=max(0, now - blocked_since))
         # A policy wait affects the next foreground choice. It does not stop an
         # already admitted native craft whose receipt-bound counter is moving.
         # Native uncertainty and unrelated holds keep their attention priority.
-        if (status == 'blocked' and sample.get('reason') in {
-                'low choice confidence', 'Candidate evidence insufficient'}
-                and not research_error and not smelting_error
+        policy_wait = (valid_phase and not errors and not baseline_error
+                       and status == 'blocked'
+                       and isinstance(reason, str) and reason in (
+                           'low choice confidence', 'Candidate evidence insufficient'))
+        if (policy_wait
                 and number(craft_stamp) and now - craft_stamp < stall_seconds):
             result.update(status='crafting', reason='tracked craft is advancing; foreground decision waiting',
                           attention=False, foreground_status=status,
-                          foreground_reason=sample['reason'])
-        elif (status == 'blocked' and sample.get('reason') in {
-                'low choice confidence', 'Candidate evidence insufficient'}
-                and not craft_error and not smelting_error and number(research_stamp)
+                          foreground_reason=reason)
+        elif (policy_wait
+                and number(research_stamp)
                 and now - research_stamp < stall_seconds):
             result.update(status='researching', reason='native research is advancing; foreground decision waiting',
                           attention=False, foreground_status=status,
-                          foreground_reason=sample['reason'])
-        elif (status == 'blocked' and sample.get('reason') in {
-                'low choice confidence', 'Candidate evidence insufficient'}
-                and not craft_error and not research_error and advancing_furnaces):
+                          foreground_reason=reason)
+        elif policy_wait and advancing_furnaces:
             result.update(status='smelting',
                           reason='native furnace production is advancing; foreground decision waiting',
-                          attention=False, foreground_status=status, foreground_reason=sample['reason'])
+                          attention=False, foreground_status=status, foreground_reason=reason)
     elif status != 'running':
         result['reason'] = 'unrecognized controller state'
-    elif craft_error:
-        result['reason'] = craft_error
-    elif research_error:
-        result['reason'] = research_error
-    elif smelting_error:
-        result['reason'] = smelting_error
+    elif not valid_phase:
+        result['reason'] = 'invalid owner phase'
+    elif not valid_reason:
+        result['reason'] = 'invalid controller reason'
+    elif errors:
+        result['reason'] = errors[0]
+    elif baseline_error:
+        result['reason'] = baseline_error
     elif number(craft_stamp) and now - craft_stamp < stall_seconds:
         result.update(status='progressing', reason='tracked craft is advancing', attention=False)
     elif number(research_stamp) and now - research_stamp < stall_seconds:
@@ -394,6 +565,27 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
                       else 'no recent verified useful action'))
     else:
         result.update(status='progressing', reason='verified useful progress', attention=False)
+    # Newly learned receipts may be historical, so retain their supplied
+    # completion time. An invalid probe cannot replace the last usable watermarks.
+    valid_controller = (
+        valid_phase and valid_pending and valid_reason
+        and status in ('running', 'blocked', 'uncertain', 'completed')
+        and all(type(sample.get(key)) is bool for key in ('owner_alive', 'child_alive')))
+    valid_probe = valid_controller and not errors
+    if valid_probe:
+        # A continuing wait can still need the earlier clock bound.
+        if since is None or result['blocked_since'] is None:
+            result.pop('rollback_at', None)
+        result.pop('native_observed_at', None)
+        if prior_tick is None or tick > prior_tick:
+            result.pop('rejected_progress_time', None)
+        result.update(progress_tick=tick, last_progress_at=stamp,
+                      progress_age_seconds=max(0, now - stamp) if stamp is not None else None)
+        result['accepted_blocked_since'] = result['blocked_since']
+        result.update(current_native)
+    else:
+        result['probe_error'] = 'invalid probe fields'
+        result['attention'] = True
     return result
 
 
@@ -414,7 +606,45 @@ def banner(state):
                 f" | Foreground waiting: {state['foreground_reason']}")[:240]
     age = state.get('progress_age_seconds')
     suffix = f' | {int(age // 60)}m since progress' if number(age) else ''
-    return ('Jev ' + status.replace('_', ' ') + ': ' + state['reason'] + suffix)[:240]
+    warning = state.get('clock_warning')
+    warning_suffix = f' | Jev warning: {warning}' if warning else ''
+    return ('Jev ' + status.replace('_', ' ') + ': ' + state['reason'] + suffix + warning_suffix)[:240]
+
+
+def monitor_json(raw):
+    def unique_object(pairs):
+        value = {}
+        for key, item in pairs:
+            if key in value:
+                raise ValueError('duplicate key in monitor JSON')
+            value[key] = item
+        return value
+
+    def reject_nonfinite(_):
+        raise ValueError('nonfinite number in monitor JSON')
+
+    def finite_float(text):
+        value = float(text)
+        if not math.isfinite(value):
+            reject_nonfinite(text)
+        return value
+
+    try:
+        value = json.loads(raw, object_pairs_hook=unique_object,
+                           parse_constant=reject_nonfinite, parse_float=finite_float)
+    except RecursionError:
+        raise ValueError('monitor JSON nesting exceeds bound') from None
+    # Some JSON decoders accept nesting beyond Python's recursion limit.
+    pending = [(value, 1)]
+    while pending:
+        item, depth = pending.pop()
+        if not isinstance(item, (dict, list)):
+            continue
+        if depth > 64:
+            raise ValueError('monitor JSON nesting exceeds bound')
+        children = item.values() if isinstance(item, dict) else item
+        pending.extend((child, depth + 1) for child in children)
+    return value
 
 
 def read_json(path, limit=65536):
@@ -422,7 +652,7 @@ def read_json(path, limit=65536):
         raw = stream.read(limit + 1)
     if len(raw) > limit:
         raise ValueError('monitor input exceeds bound')
-    return json.loads(raw)
+    return monitor_json(raw)
 
 
 def command(path):
@@ -517,17 +747,39 @@ def probe_output(probe, timeout):
 def run_once(probe, display, state_dir, session_id, *, timeout=10,
              heartbeat_seconds=30, stall_seconds=120):
     root = Path(state_dir)
-    try: previous = read_json(root / 'status.json')
-    except (OSError, ValueError): previous = {}
+    state_error = None
+    try:
+        previous = read_json(root / 'status.json')
+        if not isinstance(previous, dict):
+            raise ValueError('stored state requires a JSON object')
+        stored_session = previous.get('session_id')
+        if not isinstance(stored_session, str) or not stored_session.strip():
+            raise ValueError('stored state requires a session ID')
+    except FileNotFoundError:
+        previous = {}
+    except (OSError, ValueError):
+        previous = {}
+        state_error = 'Jev warning: could not load stored state'
     error = None
     try:
-        sample = json.loads(probe_output(probe, timeout))
+        sample = monitor_json(probe_output(probe, timeout))
+        if not isinstance(sample, dict):
+            raise ValueError('probe requires a JSON object')
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         sample = None; error = type(exc).__name__
-    state = classify(sample, previous, time.time(), session_id,
+    now = time.time()
+    state = classify(sample, previous, now, session_id,
                      heartbeat_seconds=heartbeat_seconds, stall_seconds=stall_seconds)
-    state['probe_error'] = error
+    state['probe_error'] = error or state.get('probe_error')
+    state_error = state_error or state.get('state_error')
+    state['state_error'] = state_error
     state['banner'] = banner(state)
+    if state['probe_error'] == 'invalid probe fields':
+        state['banner'] = ' | '.join(filter(None, ('Jev warning: invalid probe fields',
+                                                  state['banner'])))[:240]
+    if state_error:
+        state['attention'] = True
+        state['banner'] = ' | '.join(filter(None, (state_error, state['banner'])))[:240]
     state['display_error'] = None
     if display:
         try:
@@ -536,7 +788,8 @@ def run_once(probe, display, state_dir, session_id, *, timeout=10,
                            timeout=timeout, check=True)
         except (OSError, subprocess.SubprocessError) as exc:
             state['display_error'] = type(exc).__name__
-    keys = ('status', 'reason', 'attention', 'probe_error', 'display_error')
+    keys = ('status', 'reason', 'attention', 'state_error', 'probe_error',
+            'display_error', 'clock_warning')
     if any(state.get(k) != previous.get(k) for k in keys):
         append_event(root / 'transitions.jsonl', state)
         print(json.dumps(state, sort_keys=True), flush=True)
