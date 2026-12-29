@@ -251,6 +251,7 @@ class AsyncProviderClient:
         self._closing = False
         self._close_lock = asyncio.Lock()
         self._client_closed = False
+        self._client_close_task: asyncio.Task[None] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         if http_client is None:
             self._owns_client = True
@@ -512,7 +513,39 @@ class AsyncProviderClient:
             while self._active or self._waiting:
                 await self._condition.wait()
         async with self._close_lock:
-            if not self._client_closed:
-                if self._owns_client:
-                    await self.http_client.aclose()
-                self._client_closed = True
+            if self._client_closed:
+                return
+            if self._client_close_task is None:
+                self._client_close_task = asyncio.create_task(
+                    self._close_owned_client()
+                )
+            close_task = self._client_close_task
+
+            # Shield the one HTTPX close operation from caller cancellation.
+            # Keep waiting through repeated cancellation so transport cleanup
+            # completes before cancellation is returned to this caller.
+            cancellation: asyncio.CancelledError | None = None
+            while not close_task.done():
+                try:
+                    await asyncio.shield(close_task)
+                except asyncio.CancelledError as error:
+                    cancellation = error
+                except BaseException:
+                    break
+            if close_task.cancelled():
+                raise asyncio.CancelledError
+            failure = close_task.exception()
+            if failure is not None:
+                raise failure
+            if cancellation is not None:
+                raise cancellation
+
+    async def _close_owned_client(self) -> None:
+        try:
+            if self._owns_client:
+                await self.http_client.aclose()
+        finally:
+            # HTTPX may set its closed flag before transport cleanup raises.
+            # Preserve the one-attempt behavior: callers already waiting on
+            # this task receive its failure, while later closes are harmless.
+            self._client_closed = True
