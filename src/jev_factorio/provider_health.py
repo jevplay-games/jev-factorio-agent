@@ -996,9 +996,9 @@ class ProviderCircuit:
         self._save_decision_state(reservation)
 
     def _finish_decision_success(self, lease, record, flight, identity):
-        result = lease.recover_result(record)
+        lease.recover_result(record)
         self._commit_decision_success(lease, record, flight)
-        return result
+        return lease.recover_result(record)
 
     def _commit_decision_success(self, lease, record, flight):
         if not self._flight_matches(lease, flight):

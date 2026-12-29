@@ -476,3 +476,56 @@ def test_response_consumed_by_identity_field_access_cannot_replay(saved_response
     ConsumingIdentity.armed = True
     with pytest.raises(WALResponseConsumed):
         replace(lease, request_identity=caller).recover_result()
+
+
+@pytest.mark.parametrize("mode", ["implicit", "supplied", "consumed"])
+@pytest.mark.parametrize("field", ["provider_id", "model_id", "health_state_sha256", "trace_binding"])
+def test_lease_configuration_must_match_wal(saved_responses, mode, field):
+    wal, requests, _, save = saved_responses
+    provider, lease, _ = asyncio.run(save("first", 1))
+    receipt = lease.inspect()
+    if mode == "consumed":
+        receipt = wal.consume_response(lease.identity, lease.wal_request, receipt.result_sha256)
+    if field == "provider_id":
+        other = AsyncJevClient(api_key="offline", model=lease.model_id,
+                               base_url="https://other.example.invalid")
+        value = other.decision_provider_id()
+        asyncio.run(other.aclose())
+    else:
+        value = {"model_id": "other-model", "health_state_sha256": "0" * 64,
+                 "trace_binding": {"session_id": "other"}}[field]
+    changed = replace(lease, **{field: value})
+    if field == "provider_id":
+        other = AsyncJevClient(api_key="offline", model=lease.model_id,
+                               base_url="https://other.example.invalid")
+        changed.assert_call(other, {"tick": 1}, QUESTIONS, lease.request_identity)
+        asyncio.run(other.aclose())
+    before = _snapshot(wal, requests, provider)
+    with pytest.raises(ValueError, match="durable WAL request binding"):
+        if mode == "consumed":
+            changed.validate_consumed_response(receipt, expected_model=lease.model_id,
+                                               expected_payload_sha256=lease.request_payload_sha256)
+        else:
+            changed.recover_result(receipt if mode == "supplied" else None)
+    assert _snapshot(wal, requests, provider) == before
+
+
+def test_reopened_circuit_rejects_another_endpoint(saved_responses):
+    wal, requests, circuit, save = saved_responses
+    provider, lease, _ = asyncio.run(save("first", 1))
+    reopened = circuit("first")
+    client = reopened.client
+    client.base_url = "https://other.example.invalid"
+    changed = replace(lease, provider_id=client.decision_provider_id())
+    before = _snapshot(wal, requests, provider, reopened)
+
+    async def replay():
+        try:
+            await reopened.evaluate_async({"tick": 1}, QUESTIONS,
+                                          identity=lease.request_identity, decision_lease=changed)
+        finally:
+            await client.aclose()
+
+    with pytest.raises(ValueError, match="durable WAL request binding"):
+        asyncio.run(replay())
+    assert _snapshot(wal, requests, provider, reopened) == before

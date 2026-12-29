@@ -326,6 +326,9 @@ class ProviderDecisionLease:
         }
         actual_payload_sha256 = canonical_sha256(self.payload)
         wal_request = self.wal_request
+        trace_sha256 = canonical_sha256(_detach_receipt_json(self.trace_binding))
+        provider_id, model_id = self.provider_id, self.model_id
+        health_state_sha256 = self.health_state_sha256
         if consumed:
             saved = self.wal.inspect(self.identity, wal_request)
             if saved.state != "consumed":
@@ -340,6 +343,10 @@ class ProviderDecisionLease:
 
         payload_sha256 = wal_request.get("provider_payload_sha256")
         if (not _matches_binding(self.request_sha256, saved.request_sha256)
+                or not _matches_binding(provider_id, saved.identity.provider_id)
+                or not _matches_binding(model_id, saved.identity.model_id)
+                or not _matches_binding(health_state_sha256, wal_request.get("health_state_sha256"))
+                or trace_sha256 != canonical_sha256(wal_request.get("trace_binding"))
                 or any(not _matches_binding(value, getattr(saved.identity, field))
                        for field, value in identity_fields.items())
                 or type(payload_sha256) is not str

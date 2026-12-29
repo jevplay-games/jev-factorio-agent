@@ -86,3 +86,31 @@ def test_interrupted_success_rejects_changed_identity_without_health_mutation(tm
     assert circuit.state == before_state
     assert wal.path.read_bytes() == before_wal
     assert circuit.state["in_flight"] is not None
+
+
+def test_consumption_during_health_commit_prevents_replay(tmp_path):
+    from jev_factorio.provider_decision_wal import WALResponseConsumed
+
+    wal = ProviderDecisionWAL.initialize(tmp_path / "decisions.json")
+    circuit = ProviderCircuit(SaveThenInterrupt(), tmp_path / "provider.json")
+    state = {"facts": {"tick": 8}, "candidate_plans": {"plan-a": {"id": "plan-a"}}}
+    questions = {"next_action": {"type": "choice", "criteria": {"plan-a": "choose"}}}
+    identity = RequestIdentity("session-a", "actor-a", "observation-a", "decision-a")
+    lease = circuit.prepare_decision_lease(wal, state, questions, identity=identity)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(circuit.evaluate_async(state, questions, identity=identity, decision_lease=lease))
+    receipt = lease.inspect()
+    calls = 0
+
+    def consume_during_commit():
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            wal.consume_response(lease.identity, lease.wal_request, receipt.result_sha256)
+        return 1000.0
+
+    circuit.clock = consume_during_commit
+    with pytest.raises(WALResponseConsumed):
+        asyncio.run(circuit.evaluate_async(state, questions, identity=identity, decision_lease=lease))
+    assert calls == 2
+    assert lease.inspect().state == "consumed"
