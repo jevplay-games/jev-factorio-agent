@@ -679,7 +679,7 @@ def _capture_deferral(tmp_path, mode, *, unplaced=False):
             started_tick=0, deadline_tick=backend.state.tick, unit_number=machine.get('unit_number'),
             products_baseline=machine.get('products_finished'))
         loop._compile_candidates = candidates
-    else:
+    elif mode != 'persistent':
         loop._work_candidates = candidates
 
     def stop_before_dispatch(*args):
@@ -694,7 +694,17 @@ def _capture_deferral(tmp_path, mode, *, unplaced=False):
     older[-1] = dict(kind='blocked_decision_reevaluation_consumed', tick=0)
     loop.memory.history = [receipt, *older, *loop.memory.history]
     initial = asdict(loop.memory)
-    record = loop.step()
+    if mode == 'persistent':
+        from jev_factorio.controller import HierarchicalLoop
+        from jev_factorio.background import BackgroundWorkLoop
+
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            monkeypatch.setattr(HierarchicalLoop, '_compile_candidates', lambda self, observation: candidates(observation))
+            loop._compile_candidates = lambda observation: BackgroundWorkLoop._compile_candidates(loop, observation)
+            record = loop.step()
+            assert record['planning_diagnostics']['background_gather_boundary'] == 'ordinary'
+    else:
+        record = loop.step()
     final = asdict(loop.memory)
     d = record['planning_diagnostics']
     expected = gather.id + ':remainder-quantity:3' if mode in {'commit', 'persistent', 'deadline'} else gather.id
@@ -1118,16 +1128,26 @@ def test_recompiled_unselected_gather_without_receipt_binds_site(tmp_path, monke
 
 
 @pytest.mark.parametrize('mode', ['running', 'complete_on_dispatch', 'research_wait', 'research_probe'])
-@pytest.mark.parametrize('legacy', [False, True])
-def test_background_partial_gather_identity(tmp_path, monkeypatch, mode, legacy):
+@pytest.mark.parametrize('capture', ['current', 'missing_source', 'source_drift', 'unpinned_v2', 'legacy_v1'])
+def test_background_partial_gather_identity(tmp_path, monkeypatch, mode, capture):
     from jev_factorio.background import BackgroundWorkLoop
     from test_factory import machine
     from test_solid_funding_background_terminal import background_loop
 
     loop, backend = background_loop(tmp_path, target='rocket_launch')
     research_wait = mode in {'research_wait', 'research_probe'}
-    if legacy:
-        loop._gather_remainder_plan = lambda plan, state: plan
+    legacy = capture == 'legacy_v1'
+    if capture in ('current', 'source_drift'):
+        from test_background_gather_settlement import SOURCE
+        loop.provenance = {'code_revision': deepcopy(SOURCE)}
+    elif capture == 'unpinned_v2':
+        # Reproduce the old compiler only in the historical replay fixture.
+        from jev_factorio.planning.background_work import independent_candidates
+        def historical_candidates(state, job):
+            plans = independent_candidates(loop.memory.active_goal, state, loop.catalog, job, loop.planner_type)
+            resolved = (loop._gather_remainder_plan(plan, state) for plan in plans)
+            return [plan for plan in resolved if loop._plan_failure_count(plan) < 2]
+        loop._independent_candidates = historical_candidates
     if research_wait:
         from jev_factorio.controller import HierarchicalLoop
         wait = Plan('wait', 'rocket_launch', 'Wait for research', (
@@ -1165,6 +1185,9 @@ def test_background_partial_gather_identity(tmp_path, monkeypatch, mode, legacy)
         return execute(action, parameters)
 
     backend.execute = finish_gather
+    if capture == 'source_drift':
+        loop.provenance = {'code_revision': {**SOURCE, 'commit': 'd' * 40}}
+    checkpoint = asdict(loop.memory)
     rows.append(loop.step())
     record = rows[-1]
     assert (record['background_job'] is None) == (mode != 'running')
@@ -1172,8 +1195,16 @@ def test_background_partial_gather_identity(tmp_path, monkeypatch, mode, legacy)
         assert (':target:18:' if mode == 'research_wait' else ':target:40:') in base
         assert all(row['background_job'] is None for row in rows)
     remainder = base + ':remainder-quantity:' + str(receipt['plan']['steps'][0]['threshold'] - 1)
-    assert record['decision']['plan_id'] == (base if legacy else remainder)
+    scoped = capture in ('current', 'unpinned_v2')
+    assert record['decision']['plan_id'] == (remainder if scoped else base)
     final = asdict(loop.memory)
+    if capture in ('legacy_v1', 'unpinned_v2'):
+        for row in rows:
+            row['planning_diagnostics'].pop('background_gather_boundary', None)
+        for history in [*rows, checkpoint, final]:
+            for event in history.get('history', []):
+                if event.get('kind') == 'plan_committed':
+                    event.pop('background_gather_boundary', None)
     if legacy:
         for row in rows:
             diagnostics = row['planning_diagnostics']
@@ -1183,6 +1214,47 @@ def test_background_partial_gather_identity(tmp_path, monkeypatch, mode, legacy)
                     diagnostics['independent_research_gather_ids'] = [
                         value for value in diagnostics['generated_plan_ids'] if 'factory:factory_gather:' in value]
     assert not funding_history_issues(initial, rows, final)
+
+    if capture == 'current':
+        assert not funding_history_issues(checkpoint, [record], final)
+        changed = deepcopy(rows)
+        changed[-1]['planning_diagnostics']['background_gather_boundary'] = 'ordinary'
+        event = next(event for event in reversed(changed[-1]['history']) if event.get('kind') == 'plan_committed')
+        event['background_gather_boundary'] = 'ordinary'
+        assert 'solid_funding_final_history_record_mismatch' in funding_history_issues(initial, changed, final)
+        for index in (0, 2, 3):
+            changed = deepcopy(rows)
+            del changed[index]['code_revision']
+            assert funding_history_issues(initial, changed, final)
+        changed = deepcopy(rows)
+        changed[-1]['planning_diagnostics'].pop('background_gather_boundary')
+        assert 'solid_funding_ordinary_frontier_unproven' in funding_history_issues(initial, changed, final)
+        changed = deepcopy(rows)
+        changed[-1]['planning_diagnostics']['background_gather_boundary'] = 'ordinary'
+        assert 'solid_funding_ordinary_frontier_unproven' in funding_history_issues(initial, changed, final)
+        changed = deepcopy(rows)
+        event = next(event for event in reversed(changed[-1]['history']) if event.get('kind') == 'plan_committed')
+        event.pop('background_gather_boundary')
+        assert 'solid_funding_ordinary_frontier_unproven' in funding_history_issues(initial, changed, final)
+        changed = deepcopy(rows)
+        event = next(event for event in reversed(changed[-1]['history']) if event.get('kind') == 'plan_committed')
+        event['background_gather_boundary'] = 'ordinary'
+        assert 'solid_funding_ordinary_frontier_unproven' in funding_history_issues(initial, changed, final)
+        changed = deepcopy(rows)
+        changed[1]['attempt']['dispatch_phases']['dispatch']['seconds'] += 1
+        assert 'solid_funding_partial_gather_unreconciled' in funding_history_issues(initial, changed, final)
+        # Remove the settled witness consistently, so suffix continuity alone
+        # cannot account for rejection of the scoped selection.
+        before, selection, after = deepcopy((checkpoint, record, final))
+        for value in (before, after):
+            value['history'] = [e for e in value['history'] if e['kind'] != 'background_gather_settled']
+        selection['history'] = after['history'][-8:]
+        assert 'solid_funding_ordinary_frontier_unproven' in funding_history_issues(before, [selection], after)
+    if capture == 'unpinned_v2':
+        changed = deepcopy(record)
+        changed['planning_diagnostics']['background_gather_boundary'] = (
+            'research_wait' if research_wait else 'active_job')
+        assert 'solid_funding_ordinary_frontier_unproven' in funding_history_issues(checkpoint, [changed], final)
 
     if research_wait and legacy:
         diagnostics = record['planning_diagnostics']
@@ -1210,7 +1282,7 @@ def test_background_partial_gather_identity(tmp_path, monkeypatch, mode, legacy)
         record['state']['factory']['research'] = 'study'
 
     # A captured frontier cannot use both identities for the same gather.
-    wrong = remainder if legacy else base
+    wrong = base if scoped else remainder
     diagnostics = record['planning_diagnostics']
     for field in ('generated_plan_ids', 'eligible_plan_ids', 'ranked_plan_ids'):
         diagnostics[field].append(wrong)

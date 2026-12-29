@@ -33,10 +33,9 @@ def ambiguous(loop, plan):
     loop._save()
 
 
-def test_public_partial_gathers_survive_reload_with_paid_craft(tmp_path, monkeypatch):
+def test_unpinned_pending_checkpoint_cannot_refresh_exhausted_budget(tmp_path, monkeypatch):
     backend = ReceiptBackend()
-    producer = controller(backend, tmp_path)
-    producer.step()
+    controller(backend, tmp_path).step()
     loop = resumed(backend, tmp_path)
     loop._observe()
     job = deepcopy(loop.memory.background_job)
@@ -53,8 +52,29 @@ def test_public_partial_gathers_survive_reload_with_paid_craft(tmp_path, monkeyp
         loop = resumed(backend, tmp_path)
         state = loop._observe()
         plans, _ = loop._compile_candidates(state)
-        assert plans[0].id == f"{original.id}:remainder-quantity:{20 - amount}"
+        if amount == 6:
+            assert plans[0].id == original.id
+        else:
+            assert plans[0].id.startswith("background-wait:")
         assert loop.memory.failures == {original.id: amount - 5}
+        assert loop.memory.background_job == job
+        assert loop.memory.pending is None
+
+
+def test_public_partial_gathers_survive_reload_with_paid_craft(tmp_path, monkeypatch):
+    from test_background_gather_settlement import gather as planned_gather, reconcile, setup
+
+    backend, path, loop = setup(tmp_path, monkeypatch)
+    original = planned_gather(loop, loop._observe())
+    job = deepcopy(loop.memory.background_job)
+    loop.memory.failures[original.id] = 1
+    for amount in (6, 7):
+        assert loop.step()["pending"]["dispatch"] == "ambiguous"
+        calls = deepcopy(backend.calls)
+        loop, state = reconcile(backend, path)
+        plans, _ = loop._compile_candidates(state)
+        assert plans[0].id == f"{original.id}:remainder-quantity:{20 - amount}"
+        assert loop.memory.failures[original.id] == 2
         assert loop.memory.background_job == job
         assert loop.memory.pending is None
     assert [e["observed_inventory"] for e in loop.memory.history
@@ -63,6 +83,7 @@ def test_public_partial_gathers_survive_reload_with_paid_craft(tmp_path, monkeyp
     plans, _ = loop._compile_candidates(state)
     assert plans[0].id.startswith("background-wait:")
     assert backend.calls == calls
+    del backend.execute  # Restore the mock's ordinary successful dispatch.
     del loop.memory.failures[original.id + ":remainder-quantity:13"]
     record = loop.step()
     assert record["action"] == "factory_gather"
@@ -110,7 +131,8 @@ def test_candidate_boundary_respects_receipts_and_waits(tmp_path, monkeypatch, p
                             lambda *args, **kwargs: ([wait] if path == "research" else [candidate], ""))
         loop.catalog = backend.enable_factory()
     plans, _ = loop._compile_candidates(state)
-    if change == "valid":
+    if change == "valid" and path == "ordinary":
+        # A legacy history row remains a base receipt, not an independent retry.
         assert plans[0].id == original.id + ":remainder-quantity:14"
     elif path == "job":
         assert plans[0].id.startswith("background-wait:")

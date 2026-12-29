@@ -644,20 +644,25 @@ class BackgroundWorkLoop(HierarchicalLoop):
                        steps=(replace(step, action="factory_craft_job", effect="craft_job_complete",
                                       parameters=parameters),))
 
+    def _independent_candidates(self, snapshot, job):
+        from .planning.background_gather import settled_remainder_plan
+
+        plans = independent_candidates(
+            self.memory.active_goal, snapshot, self.catalog, job, self.planner_type)
+        source = self.provenance.get("code_revision")
+        resolved = (settled_remainder_plan(plan, snapshot, self.memory, source) for plan in plans)
+        return [plan for plan in resolved if self._plan_failure_count(plan) < 2]
+
     def _compile_candidates(self, snapshot):
         job = self._job()
         if job:
-            plans = independent_candidates(
-                self.memory.active_goal, snapshot, self.catalog, job, self.planner_type)
-            plans = [self._gather_remainder_plan(plan, snapshot) for plan in plans]
-            plans = [plan for plan in plans if self._plan_failure_count(plan) < 2]
+            snapshot._background_gather_boundary = "active_job"
+            plans = self._independent_candidates(snapshot, job)
             return plans or [background_wait(self.memory.active_goal, job, snapshot.tick)], ""
+        snapshot._background_gather_boundary = "ordinary"
         plans, blocker = super()._compile_candidates(snapshot)
         if (plans and plans[0].steps[0].action == "factory_wait"
                 and plans[0].steps[0].effect == "research_progress"):
-            independent = independent_candidates(
-                self.memory.active_goal, snapshot, self.catalog, None, self.planner_type)
-            independent = [self._gather_remainder_plan(plan, snapshot) for plan in independent]
-            plans = [plan for plan in independent
-                     if self._plan_failure_count(plan) < 2] or plans
+            snapshot._background_gather_boundary = "research_wait"
+            plans = self._independent_candidates(snapshot, None) or plans
         return [self._tracked_plan(plan, snapshot) for plan in plans], blocker

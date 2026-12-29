@@ -4096,12 +4096,16 @@ class HierarchicalLoop(AgentLoop):
             return self._record(snapshot, "reconcile", reason)
         if self._partial_unacknowledged_gather(step, snapshot):
             quantity = snapshot.inventory[step.item]
-            self.memory.event(
-                "gather_partial_progress", session_id=snapshot.session_id,
+            progress = dict(
+                kind="gather_partial_progress", session_id=snapshot.session_id,
                 plan=plan.to_dict(), step_index=self.memory.step_index,
                 observed_inventory=quantity, tick=snapshot.tick,
                 started_tick=pending["started_tick"], attempt_id=self.memory.attempt["id"],
             )
+            if not self.async_decisions and hasattr(self.memory, "background_job"):
+                from .planning.background_gather import settle_gather
+                settle_gather(self.memory, snapshot, self.provenance.get("code_revision"), progress)
+            self.memory.event(**progress)
             reason = (
                 f"Observed {quantity} {step.item} below committed inventory threshold "
                 f"{step.threshold} after an unacknowledged native gather; replan without "
@@ -4298,6 +4302,7 @@ class HierarchicalLoop(AgentLoop):
             self._source_reevaluation_planning = blocked_reevaluation
             snapshot._capital_frontier_gather = None
             snapshot._capital_recompiled_gather_ids = []
+            snapshot._background_gather_boundary = None
             try:
                 with phase("planning", self._diagnostic_trace):
                     plans, blocker = self._trace.call(
@@ -4323,6 +4328,8 @@ class HierarchicalLoop(AgentLoop):
                 "duplicate_plan_ids": [], "ranked_plan_ids": [],
                 "deferred_plan_ids": [], "defer_reason": None,
             }
+            if snapshot._background_gather_boundary is not None:
+                self._planning_diagnostics["background_gather_boundary"] = snapshot._background_gather_boundary
             if snapshot._capital_frontier_gather is not None:
                 self._planning_diagnostics["capital_frontier_gather"] = snapshot._capital_frontier_gather
             recompiled = [p.id for p in generated if p.id in snapshot._capital_recompiled_gather_ids]
@@ -4683,11 +4690,14 @@ class HierarchicalLoop(AgentLoop):
                     }
             self.memory.active_plan = chosen.to_dict()
             self.memory.step_index = 0
-            self.memory.event("plan_committed", plan=chosen.id, source=self._decision.source,
-                              tick=snapshot.tick, **({'definition': chosen.to_dict()}
-                                  if getattr(self, '_solid_science_policy', False)
-                                  and not (chosen.id.startswith('solid-project:')
-                                           and chosen.id.endswith(':kit')) else {}))
+            plan_details = ({'definition': chosen.to_dict()}
+                            if getattr(self, '_solid_science_policy', False)
+                            and not (chosen.id.startswith('solid-project:')
+                                     and chosen.id.endswith(':kit')) else {})
+            if plan_details and 'background_gather_boundary' in self._planning_diagnostics:
+                plan_details['background_gather_boundary'] = self._planning_diagnostics['background_gather_boundary']
+            self.memory.event('plan_committed', plan=chosen.id, source=self._decision.source,
+                              tick=snapshot.tick, **plan_details)
             if persistent_input_sha256 is not None:
                 from .blocked_persistence import finish_attempt
                 finish_attempt(self.memory, self.provenance["code_revision"],
@@ -4774,6 +4784,10 @@ class HierarchicalLoop(AgentLoop):
             unit_number=unit if type(unit) is int and unit > 0 else None,
         )
         self._attempt_clock = (self.memory.attempt["id"], time.perf_counter())
+        if (step.action == "factory_gather" and not self.async_decisions
+                and hasattr(self.memory, "background_job")):
+            from .planning.background_gather import prepare_gather
+            prepare_gather(self.memory, fresh, self.provenance.get("code_revision"))
         # Once expenditure may be dispatched, retain its obligation on recovery.
         from .planning import capital
         investment = self.memory.capital_investment

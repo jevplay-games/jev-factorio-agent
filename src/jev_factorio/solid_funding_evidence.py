@@ -502,10 +502,28 @@ def _gather_identity_matches(record, plan_id, selected, history, session_id, *,
         return ((not deferred or recompiled_capital) and plan_id == base_id and resource in snapshot.nearby_resources
                 and step.allowed(snapshot) and not step.satisfied(snapshot)
                 and (plan_id != selected.id or not selected.steps[0].costs))
-    # Old background controllers bypassed remainder compilation.
-    if record['planning_diagnostics']['schema'] == 1 and (
+    diagnostics = record['planning_diagnostics']
+    boundary = diagnostics.get('background_gather_boundary')
+    if diagnostics['schema'] == 1 and (
             legacy_background or _independent_research_gather(record, selected, snapshot, base_id)):
-        return plan_id == base_id
+        return plan_id == base_id  # Before background remainder compilation.
+    if boundary in ('active_job', 'research_wait'):
+        from .planning.background_gather import remainder_from_progress
+
+        if plan_id != selected.id:
+            # The reconstructed raw step needs the planner's gather timeout,
+            # not the generic Step default, for the exact prior step comparison.
+            gather = replace(gather, steps=(replace(step, timeout_ticks=18000),))
+        # The frontier supplies only the verified receipt for this boundary.
+        progress = history[0] if history else None
+        return remainder_from_progress(gather, snapshot, progress, session_id).id == plan_id
+    # Old unpinned schema-2 captures used the base helper. This is read-only
+    # compatibility, never a fallback for a stripped modern selection record.
+    if boundary is None and (legacy_background or record.get('background_work') is True) and (
+            record.get('code_revision') is not None or any(
+                entry.get('kind') in ('background_gather_prepared', 'background_gather_settled')
+                or 'settlement_sha256' in entry for entry in history)):
+        return False
     return gather_remainder_plan(gather, snapshot, history, session_id).id == plan_id
 
 
@@ -634,6 +652,22 @@ def _ordinary_frontier_matches(record: dict, definition: dict, budgets: dict,
         session_id = selection_memory.session_id
 
     background_active = getattr(selection_memory, 'background_job', None) is not None
+    gather_history = history
+    if 'background_gather_boundary' in diagnostics:
+        boundary = diagnostics['background_gather_boundary']
+        if (diagnostics['schema'] != 2 or record.get('background_work') is not True
+                or record.get('factory_scheduling') != 'ready-work'
+                or boundary not in ('active_job', 'research_wait', 'ordinary')
+                or (boundary == 'active_job') != background_active):
+            return False
+        if boundary != 'ordinary':
+            from .planning.background_gather import settled_progress
+
+            if selection_memory is None:
+                return False  # The record suffix is not a pre-selection checkpoint.
+            progress = settled_progress(selection_memory, GameSnapshot(**record['state']),
+                                        record.get('code_revision'))
+            gather_history = [progress] if progress else []
     partial_ids = {entry['plan']['id'] for entry in history
                    if entry.get('kind') == 'gather_partial_progress'
                    and isinstance(entry.get('plan'), dict) and isinstance(entry['plan'].get('id'), str)}
@@ -651,7 +685,7 @@ def _ordinary_frontier_matches(record: dict, definition: dict, budgets: dict,
                               and ':remainder-quantity:' not in plan_id)
         if ((late_capital or recompiled_capital or ':remainder-quantity:' in plan_id
              or plan_id in partial_bases or plan_id in deferred)
-                and not _gather_identity_matches(record, plan_id, selected, history, session_id,
+                and not _gather_identity_matches(record, plan_id, selected, gather_history, session_id,
                                                  deferred=plan_id in deferred,
                                                  legacy_background=background_active,
                                                  late_capital=late_capital,
@@ -1832,6 +1866,20 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
                 precompile.add('background_job_completed')
             if working is not None:
                 precompile.update({'solid_kit_abandoned', 'solid_kit_paid_handoff'})
+            if policy and any(e.get('kind') == 'background_gather_settled'
+                              or 'settlement_sha256' in e for e in fresh):
+                from .planning.background_gather import settlement_matches
+
+                settlements = [e for e in fresh if e.get('kind') == 'background_gather_settled']
+                receipts = [e for e in fresh if e.get('kind') == 'gather_partial_progress']
+                replay_memory.active_goal = active_goal
+                replay_memory.attempt_outcomes = outcomes
+                if (len(settlements) != 1 or len(receipts) != 1
+                        or fresh.index(settlements[0]) + 1 != fresh.index(receipts[0])
+                        or not settlement_matches(replay_memory, GameSnapshot(**record['state']),
+                                                  record.get('code_revision'), previous_attempt,
+                                                  settlements[0], receipts[0])):
+                    issues.add('solid_funding_partial_gather_unreconciled')
             for entry in fresh:
                 kind = entry.get('kind')
                 if (ordinary_commits and selection_memory is None
@@ -1840,7 +1888,8 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
                         session_id=replay_memory.session_id,
                         status='blocked' if blocked_selection else previous_status,
                         target=initial.get('target'), active_goal=active_goal, failures=selection_budgets,
-                        pending=previous_pending, attempt=previous_attempt, transfer_recovery=recovery,
+                        pending=previous_pending, attempt=previous_attempt, attempt_outcomes=outcomes,
+                        transfer_recovery=recovery,
                         background_job=dispatch_job,
                         background_attempt=None if completed_before_selection else background_attempt,
                         background_step=None if completed_before_selection else background_step)
@@ -1988,11 +2037,19 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
                 count = _budget(selection_budgets, event.get('plan'))
                 if count is None or count >= 2:
                     issues.add('solid_funding_ordinary_budget_exhausted')
-                if (set(event) != {'kind', 'plan', 'source', 'tick', 'definition'}
+                if (set(event) - {'background_gather_boundary'} != {'kind', 'plan', 'source', 'tick', 'definition'}
                         or not isinstance(event.get('source'), str)
                         or not _tick(event.get('tick')) or event['tick'] != before_tick
                         or not _selection_matches(record, event.get('plan'), event.get('source'))):
                     issues.add('solid_funding_ordinary_selection_unproven')
+                diagnostics = record.get('planning_diagnostics')
+                if (not isinstance(diagnostics, dict)
+                        or ('background_gather_boundary' in event)
+                        != ('background_gather_boundary' in diagnostics)
+                        or ('background_gather_boundary' in event
+                            and not _same(event['background_gather_boundary'],
+                                          diagnostics['background_gather_boundary']))):
+                    issues.add('solid_funding_ordinary_frontier_unproven')
                 if not isinstance(event.get('definition'), dict) or not _ordinary_frontier_matches(
                         record, event['definition'], selection_budgets,
                         initial.get('connection_failure_attribution', {}),
@@ -2154,6 +2211,15 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
                     ordinary_index = candidate_index + 1
                     reservations.pop(plan.id, None)
                 elif previous_pending is None and record.get('pending') is not None and step is not None:
+                    prepared = [e for e in fresh if e.get('kind') == 'background_gather_prepared']
+                    if prepared and record['pending'].get('dispatch') == 'ambiguous':
+                        # Ambiguous dispatch records the fresh pre-RPC observation as after_state.
+                        from .planning.background_gather import dispatch_binding
+                        replay_memory.active_goal = active_goal
+                        binding = dispatch_binding(replay_memory, snapshot, record.get('code_revision'),
+                                                   ordinary_plan, record.get('attempt'))
+                        if not _same(prepared, [binding]):
+                            issues.add('solid_funding_pending_admission_unproven')
                     dispatched = _current_dispatch_attempts(record, before_tick, now, seen_attempts)
                     if (len(dispatched) == 1 and dispatched[0].get('plan_id') == plan.id
                             and dispatched[0].get('step_index') == candidate_index
@@ -2259,6 +2325,17 @@ def funding_history_issues(initial: dict, rows: list[dict], final: dict) -> list
             issues.add('solid_funding_final_ordinary_plan_mismatch')
         if ordinary_plan is not None and not _same(ordinary_index, final.get('step_index')):
             issues.add('solid_funding_final_ordinary_progress_mismatch')
+        if policy:
+            replay_boundary_events = [
+                event for event in ordinary_history(replay_memory.history)
+                if event.get('kind') == 'plan_committed' and 'background_gather_boundary' in event
+            ]
+            final_boundary_events = [
+                event for event in ordinary_history(final.get('history', []))
+                if event.get('kind') == 'plan_committed' and 'background_gather_boundary' in event
+            ]
+            if not _same(replay_boundary_events, final_boundary_events):
+                issues.add('solid_funding_final_history_record_mismatch')
         final_events = _funding_events(final.get('history', []))
         if not _same(final.get('history', [])[-8:], rows[-1].get('history', [])):
             issues.add('solid_funding_final_history_record_mismatch')
