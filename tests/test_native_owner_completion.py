@@ -31,7 +31,71 @@ def save(path, value):
     return path.read_bytes()
 
 
-def unchanged(path, raw, value, *, allowed, input_observation=None):
+def geometry_observation(value):
+    """Synthetic native evidence for tests whose subject is another guard."""
+    from jev_factorio import input_routes, output_buffers
+    tick = value['last_tick']
+    session = value['session_id']
+    inputs = deepcopy(value.get('input_commitments', {}))
+    outputs = deepcopy(value.get('output_commitments', {}))
+    for source, project in value.get('successor_projects', {}).items():
+        receipt = value['successor_receipts'][source]
+        for owners, kind in ((inputs, 'input'), (outputs, 'output')):
+            owners[source] = dict(source_unit=project['source_unit'], layout=receipt[kind + '_layout'],
+                                  parts=deepcopy(receipt[kind]))
+    entities, input_rows, output_rows = {}, {}, {}
+    for index, source in enumerate(sorted(set(inputs) | set(outputs))):
+        unit = (inputs.get(source) or outputs[source])['source_unit']
+        entities[source] = dict(name='stone-furnace', unit_number=unit)
+        base = 1000 + index * 100
+        if source in inputs:
+            saved = inputs[source]
+            try:
+                order = input_routes.layout_parts(saved['layout'], saved['source_unit'])
+            except ValueError:
+                order = None
+            order = order or ['inserter', 'belt:3', 'belt:2', 'belt:1', 'drill']
+            steps = []
+            for i, key in enumerate(order):
+                point = {'x': base + i * 3 + (0 if key == 'drill' else .5),
+                         'y': 1000 + (0 if key == 'drill' else .5)}
+                steps.append(dict(part=key, name=input_routes.PARTS[key], position=point, direction=0))
+                if key in saved['parts']:
+                    paid = saved['parts'][key]
+                    entities[paid['role']] = dict(name=input_routes.PARTS[key],
+                                                  unit_number=paid['unit_number'], position=point)
+            input_rows[source] = dict(source=source, source_unit=saved['source_unit'],
+                item=source[7:], ore=input_routes.ORES[source], layout=saved['layout'], steps=steps,
+                parts=deepcopy(saved['parts']), state='ready', topology=True, reserve_belts=0, flow={})
+        if source in outputs:
+            saved = outputs[source]
+            for i, (key, paid) in enumerate(saved['parts'].items()):
+                entities[paid['role']] = dict(name=output_buffers.PARTS[key], unit_number=paid['unit_number'],
+                                             position={'x': base + i * 3 + .5, 'y': 1020.5})
+            output_rows[source] = dict(source=source, source_unit=saved['source_unit'], item=source[7:],
+                layout=saved['layout'], parts=deepcopy(saved['parts']), state='ready', topology=True,
+                chest_role=saved['parts'].get('chest', {}).get('role'))
+    for route in value.get('solid_commitments', {}).values():
+        for endpoint in (route['source'], route['target']):
+            entity = entities.get(endpoint['role'])
+            if entity and entity['unit_number'] == endpoint['unit_number']:
+                entity['position'] = deepcopy(endpoint['position'])
+    routes = (value.get('connector_ownership') or {}).get('routes', {})
+    actor = next(iter(routes.values()))['actor_unit'] if routes else 1
+    world = next(iter(routes.values())) if routes else value.get('solid_epoch') or next(iter(value.get('outpost_commitments', {}).values()), {})
+    runtime = dict(session_id=session, actor_unit=actor, surface_index=world.get('surface_index', 1),
+                   force_index=world.get('force_index', 1))
+    envelope = lambda rows: dict(protocol=1, session_id=session, tick=tick, sources=rows)
+    return GameSnapshot(session_id=session, tick=tick, world_kind='fle', factory={
+        'entities': entities, 'input_routes': envelope(input_rows), 'output_buffers': envelope(output_rows),
+        'acceptance_runtime': runtime, 'successors': {}})
+
+
+_AUTO = object()
+
+def unchanged(path, raw, value, *, allowed, input_observation=_AUTO):
+    if input_observation is _AUTO:
+        input_observation = geometry_observation(value)
     receipt = path.parent / 'receipt.json'
     receipt.write_bytes(b'original receipt')
     for _ in range(2):
@@ -465,7 +529,13 @@ def test_legacy_input_needs_independent_layout_evidence(tmp_path, successor):
     complete_fixture(value)
     path = tmp_path / 'checkpoint.json'
     raw = save(path, value)
-    unchanged(path, raw, value, allowed=False)
+    extra = geometry_observation(value)
+    observation.factory['acceptance_runtime'] = extra.factory['acceptance_runtime']
+    observation.factory['output_buffers'] = extra.factory['output_buffers']
+    for role, entity in extra.factory['entities'].items():
+        if role.startswith('output-'):
+            observation.factory['entities'][role] = entity
+    unchanged(path, raw, value, allowed=False, input_observation=None)
     unchanged(path, raw, value, allowed=True, input_observation=observation)
     for unrelated in (replace(observation, world_kind='mock'), replace(observation, session_id='other')):
         unchanged(path, raw, value, allowed=False, input_observation=unrelated)
@@ -1286,3 +1356,53 @@ def test_character_unit_is_distinct_from_other_retained_entities(tmp_path, actor
     route['cells'][0]['unit_number'] = 200
     memory.connector_ownership = owner
     check_retained_owners(tmp_path, asdict(memory), allowed=actor == 999999)
+
+@pytest.mark.parametrize('family,part', [
+    ('ordinary_input', 'belt:2'), ('ordinary_input', 'drill'),
+    ('ordinary_output', 'chest'), ('ordinary_output', 'inserter'),
+    ('successor_input', 'belt:2'), ('successor_input', 'drill'),
+    ('successor_output', 'chest'), ('successor_output', 'inserter'),
+])
+def test_connector_avoids_observed_input_and_output_footprints(tmp_path, family, part):
+    if family.startswith('successor'):
+        value = successor_checkpoint()
+        source = GROWTH
+        paid = value['successor_receipts'][source][family.removeprefix('successor_')][part]
+    else:
+        value = asdict(input_with_output())
+        source = SOURCE
+        paid = value[family.removeprefix('ordinary_') + '_commitments'][source]['parts'][part]
+    from jev_factorio.connector_checkpoint import connection_key
+    owner = connector_owner()
+    owner['session_id'] = value['session_id']
+    rows = list(owner['routes'].values())
+    owner['routes'] = {}
+    for row in rows:
+        row['session_id'] = value['session_id']
+        for cell in row['cells']:
+            cell['unit_number'] += 100000
+        row['id'] = connection_key(row)
+        owner['routes'][row['id']] = row
+    value['connector_ownership'] = owner
+    complete_fixture(value)
+    observation = geometry_observation(value)
+    path = tmp_path / 'geometry.json'
+    raw = save(path, value)
+    unchanged(path, raw, value, allowed=True, input_observation=observation)
+    unchanged(path, raw, value, allowed=False, input_observation=None)
+    for alteration in ('identity', 'session', 'world'):
+        invalid = deepcopy(observation)
+        if alteration == 'identity':
+            invalid.factory['entities'][paid['role']]['unit_number'] += 99999
+        elif alteration == 'session':
+            invalid.session_id = 'different'
+        else:
+            invalid.factory['acceptance_runtime']['surface_index'] += 1
+        unchanged(path, raw, value, allowed=False, input_observation=invalid)
+    route = next(iter(value['connector_ownership']['routes'].values()))
+    point = observation.factory['entities'][paid['role']]['position']
+    route['cells'][0]['position'] = ({'x': point['x'] + .5, 'y': point['y'] + .5}
+                                     if part == 'drill' else dict(point))
+    raw = save(path, value)
+    load_checkpoint_bytes(raw, value['session_id'], value['target'], checkpoint_path=path)
+    unchanged(path, raw, value, allowed=False, input_observation=observation)

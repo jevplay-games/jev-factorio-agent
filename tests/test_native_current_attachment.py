@@ -163,3 +163,28 @@ def test_lua_rejects_changed_native_identity_callbacks_or_nonempty_ledger(tamper
     with pytest.raises(Exception, match='assertion failed'):
         lua.execute(current_connector_snapshot_command(row).removeprefix('/sc '))
     assert results == []
+
+@pytest.mark.parametrize('revision', ['main', 'current', 'unknown'])
+def test_reviewed_input_and_site_assets_reattach_without_reinstall(revision):
+    from jev_factorio.backends.native_attachment import require_asset
+    row = current()
+    assets = row['native_installation']['assets']
+    if revision == 'main':
+        assets.update(input_routes='cbd7326dbda47b8dd9c0eb10782e190dd8c9cc06923d1dab7df5c30607ba2c54',
+                      production_sites='f215c67e4febf4e77c620e79d1dfd2ce91dae6dd5c1a386a27d1e805ca0dde2b')
+    elif revision == 'unknown':
+        assets['input_routes'] = '0' * 64
+    before = deepcopy(row)
+    client = Client(row)
+    if revision == 'unknown':
+        with pytest.raises(RuntimeError, match='differs from installed manifest'):
+            readback(client)
+        with pytest.raises(RuntimeError, match='differs from the verified installed revision'):
+            require_asset(row, 'input_routes')
+        assert len(client.sent) == 1
+    else:
+        result = readback(client)
+        assert len(client.sent) == 2
+        assert result['native_installation'] == before['native_installation']
+        assert all(require_asset(result, name) for name in ('input_routes', 'production_sites'))
+    assert row == before

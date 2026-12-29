@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import math
 
 from . import coal_supply, input_routes, mining_outposts, output_buffers, solid_routes, successors
 from .acceptance_io import load_json
@@ -65,7 +66,7 @@ def _check_solid_footprints(endpoints, occupied) -> None:
         checked.append((unit, footprint))
 
 
-def _check_route_identities(memory: CampaignMemory) -> None:
+def _check_route_identities(memory: CampaignMemory, observation: GameSnapshot | None) -> None:
     """Allow shared references only when they identify the same entity."""
     units: dict[str, int] = {}
     roles: dict[int, str] = {}
@@ -108,6 +109,68 @@ def _check_route_identities(memory: CampaignMemory) -> None:
             bind_parts(receipt[kind], kind, unit)
 
     occupied = {}
+
+    def occupy(surface, unit, name, point):
+        offsets = ((-1, 0, 1) if name == 'electric-mining-drill'
+                   else (-.5, .5) if name == 'burner-mining-drill' else (0,))
+        for dx in offsets:
+            for dy in offsets:
+                tile = (surface, point['x'] + dx, point['y'] + dy)
+                if occupied.setdefault(tile, unit) != unit:
+                    raise CompletionRefused("Paid construction overlaps another entity")
+
+    input_owners = dict(getattr(memory, 'input_commitments', {}))
+    output_owners = dict(getattr(memory, 'output_commitments', {}))
+    for source, project in getattr(memory, 'successor_projects', {}).items():
+        receipt = memory.successor_receipts[source]
+        input_owners[source] = {'source_unit': project['source_unit'],
+                                'layout': receipt['input_layout'], 'parts': receipt['input']}
+        output_owners[source] = {'source_unit': project['source_unit'],
+                                 'layout': receipt['output_layout'], 'parts': receipt['output']}
+    observed_world = None
+    if input_owners or output_owners:
+        if (observation is None or observation.world_kind != 'fle'
+                or observation.session_id != memory.session_id
+                or type(observation.tick) is not int or observation.tick < memory.last_tick):
+            raise CompletionRefused("Paid input and output geometry requires a current native observation")
+        runtime = observation.factory.get('acceptance_runtime', {})
+        if (runtime.get('session_id') != memory.session_id
+                or any(type(runtime.get(k)) is not int or runtime[k] <= 0
+                       for k in ('surface_index', 'force_index', 'actor_unit'))):
+            raise CompletionRefused("Observed construction world is not bound")
+        observed_world = (runtime['surface_index'], runtime['force_index'])
+        entities = observation.factory.get('entities', {})
+        for kind, owners, module in (('input', input_owners, input_routes),
+                                     ('output', output_owners, output_buffers)):
+            if not owners:
+                continue
+            rows = module.sources(observation)
+            for source, saved in owners.items():
+                row = rows.get(source, {})
+                source_entity = entities.get(source, {})
+                if (source_entity.get('name') != 'stone-furnace'
+                        or type(source_entity.get('unit_number')) is not int
+                        or source_entity['unit_number'] != saved['source_unit']
+                        or row.get('source_unit') != saved['source_unit']
+                        or row.get('layout') != saved['layout']
+                        or row.get('parts') != saved['parts']
+                        or row.get('state') != 'ready' or row.get('topology') is not True
+                        or not module.current(row, observation)):
+                    raise CompletionRefused("Observed route differs from retained ownership")
+                for key, part in saved['parts'].items():
+                    entity = entities.get(part['role'], {})
+                    point = entity.get('position')
+                    name = module.PARTS[key]
+                    if (type(entity.get('unit_number')) is not int
+                            or entity['unit_number'] != part['unit_number'] or entity.get('name') != name
+                            or not isinstance(point, dict) or set(point) != {'x', 'y'}
+                            or any(type(v) not in (int, float) or not math.isfinite(v)
+                                   or abs(v) > 1_000_000 for v in point.values())
+                            or any(v % 1 != (0 if name == 'burner-mining-drill' else .5)
+                                   for v in point.values())):
+                        raise CompletionRefused("Observed paid component geometry is invalid")
+                    bind(part['role'], part['unit_number'], name, point)
+                    occupy(runtime['surface_index'], part['unit_number'], name, point)
     epoch = getattr(memory, 'solid_epoch', {})
     for field in ('coal_commitments', 'outpost_commitments', 'solid_commitments'):
         for saved in getattr(memory, field, {}).values():
@@ -120,14 +183,7 @@ def _check_route_identities(memory: CampaignMemory) -> None:
                 unit = part['unit_number']
                 point = step['position']
                 bind(part['role'], unit, step['name'], point)
-                offsets = ((-1, 0, 1) if step['name'] == 'electric-mining-drill'
-                           else (-.5, .5) if step['name'] == 'burner-mining-drill'
-                           else (0,))
-                for dx in offsets:
-                    for dy in offsets:
-                        tile = (surface, point['x'] + dx, point['y'] + dy)
-                        if occupied.setdefault(tile, unit) != unit:
-                            raise CompletionRefused("Paid construction overlaps another entity")
+                occupy(surface, unit, step['name'], point)
     # Each coal source already matches a solid corridor with the same target.
     endpoints = []
     for route in getattr(memory, 'solid_commitments', {}).values():
@@ -139,6 +195,8 @@ def _check_route_identities(memory: CampaignMemory) -> None:
     routes = memory.connector_ownership['routes'] if memory.connector_ownership is not None else {}
     worlds = {(row['surface_index'], row['force_index'])
               for row in (*outposts.values(), *routes.values())}
+    if observed_world:
+        worlds.add(observed_world)
     if epoch:
         worlds.add((epoch['surface_index'], epoch['force_index']))
     if len(worlds) > 1:
@@ -147,6 +205,8 @@ def _check_route_identities(memory: CampaignMemory) -> None:
 
     if routes:
         actor = next(iter(routes.values()))['actor_unit']
+        if observed_world and runtime['actor_unit'] != actor:
+            raise CompletionRefused("Observed construction actor differs from connector actor")
         for route in routes.values():
             if route['actor_unit'] != actor:
                 raise CompletionRefused("Connector routes disagree on actor")
@@ -251,7 +311,7 @@ def _check_construction(memory: CampaignMemory, input_observation: GameSnapshot 
         if receipt['use']['input_layout'] != receipt['input_layout']:
             raise CompletionRefused("Successor proof belongs to another input route")
         proof_cutoff = project['started_tick']
-    _check_route_identities(memory)
+    _check_route_identities(memory, input_observation)
 
 
 def check_completion(checkpoint_path: Path, decision_bytes: bytes,
@@ -259,8 +319,8 @@ def check_completion(checkpoint_path: Path, decision_bytes: bytes,
     """Admit only the unchanged, typed, completed capture with no durable work.
 
     The caller must retain its writer lock and other source, attachment and
-    cutoff checks throughout the decision and reporting boundary. Legacy input
-    layouts require an independent observation from that verified native world.
+    cutoff checks throughout the decision and reporting boundary. Input and output
+    receipts require an independent observation from that verified native world.
     """
     memory = None
     try:

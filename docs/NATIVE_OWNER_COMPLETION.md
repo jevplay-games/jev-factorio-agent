@@ -10,7 +10,8 @@ from jev_factorio.native_owner_completion import CompletionRefused, check_comple
 
 # Inside the existing completed branch, immediately before reporting completion:
 try:
-    check_completion(checkpoint_path, checkpoint_bytes, expected_session, expected_target)
+    check_completion(checkpoint_path, checkpoint_bytes, expected_session, expected_target,
+                     input_observation=native_observation)
 except CompletionRefused:
     return  # stop without reporting completion, launching, retrying or writing state
 # Existing completion report follows here.
@@ -44,11 +45,10 @@ must be a stone furnace. Input and output layouts must identify the furnace
 recorded in the commitment or successor project. Newly planned native input
 layouts carry the belt count from the original steps. The preflight requires
 every planned belt, the inserter and the drill for both ordinary and successor
-routes. For older layout IDs, pass `input_observation=` with an independently
+routes. For all retained input and output receipts, pass `input_observation=` with an independently
 obtained `GameSnapshot` from the verified native attachment under the existing
 lock and cutoff checks. Its session must match and its tick must be at or after
-the checkpoint tick. Its ready layout, furnace, paid receipts and entity
-identities must agree with the checkpoint. Stop without reporting completion
+the checkpoint tick. Its ready input and output layouts, furnaces, paid receipts, entity identities and positions must agree with the checkpoint. Its `acceptance_runtime` must identify the session, actor, surface and force; these must match retained connector and world evidence. The observed geometry includes the full mining drill footprint and is checked against all other paid construction, solid endpoints and connector cells. Stop without reporting completion
 if that evidence is unavailable. An ordinary input route
 requires both paid output-buffer components for the same source and
 furnace unit. Growth routes use their successor receipts for output
