@@ -1,0 +1,530 @@
+{
+  "active_goal": null,
+  "active_plan": null,
+  "attempt": null,
+  "attempt_outcomes": [],
+  "blocked_reevaluations": [],
+  "compatible_source_recoveries": [],
+  "completed_goals": {},
+  "connection_failure_attribution": {},
+  "connector_ownership": null,
+  "failures": {},
+  "history": [],
+  "last_tick": -1,
+  "pending": null,
+  "reason": "",
+  "reservations": {},
+  "session_id": "mock:be072ff1c1b04f30a82db9d2f792ee19",
+  "stalled_decisions": 0,
+  "status": "running",
+  "step_index": 0,
+  "target": "bootstrap_mining",
+  "transfer_recovery": null,
+  "two_stage_decision": {
+    "assessment": {
+      "coal/benefit": {
+        "confidence": 1.0,
+        "legend": {
+          "0": "The steps do not improve the active goal's required state",
+          "1": "The steps make partial progress but leave a required action unplanned",
+          "2": "The steps supply all actions needed to satisfy the active goal"
+        },
+        "probabilities": {
+          "0": 0.0,
+          "1": 0.0,
+          "2": 1.0
+        },
+        "score": 2.0,
+        "type": "score"
+      },
+      "coal/disruption": {
+        "confidence": 1.0,
+        "legend": {
+          "0": "Only moves, gathers resources, waits, fuels an existing machine, or handcrafts from carried inputs without changing existing entities",
+          "1": "Places new machinery or connectors, such as pipes, poles or belts, without removing any existing entity",
+          "2": "Stops, removes, or rebuilds existing factory infrastructure"
+        },
+        "probabilities": {
+          "0": 1.0,
+          "1": 0.0,
+          "2": 0.0
+        },
+        "score": 0.0,
+        "type": "score"
+      },
+      "coal/needs_observation": {
+        "noul": 0.0,
+        "type": "noul"
+      },
+      "coal/useful_progress": {
+        "choice": "useful",
+        "confidence": 0.9,
+        "probabilities": {
+          "unsupported": 0.0,
+          "useful": 1.0
+        },
+        "type": "choice"
+      },
+      "walk/benefit": {
+        "confidence": 1.0,
+        "legend": {
+          "0": "The steps do not improve the active goal's required state",
+          "1": "The steps make partial progress but leave a required action unplanned",
+          "2": "The steps supply all actions needed to satisfy the active goal"
+        },
+        "probabilities": {
+          "0": 0.0,
+          "1": 0.0,
+          "2": 1.0
+        },
+        "score": 2.0,
+        "type": "score"
+      },
+      "walk/disruption": {
+        "confidence": 1.0,
+        "legend": {
+          "0": "Only moves, gathers resources, waits, fuels an existing machine, or handcrafts from carried inputs without changing existing entities",
+          "1": "Places new machinery or connectors, such as pipes, poles or belts, without removing any existing entity",
+          "2": "Stops, removes, or rebuilds existing factory infrastructure"
+        },
+        "probabilities": {
+          "0": 1.0,
+          "1": 0.0,
+          "2": 0.0
+        },
+        "score": 0.0,
+        "type": "score"
+      },
+      "walk/needs_observation": {
+        "noul": 0.8,
+        "type": "noul"
+      },
+      "walk/useful_progress": {
+        "choice": "useful",
+        "confidence": 0.9,
+        "probabilities": {
+          "unsupported": 0.0,
+          "useful": 1.0
+        },
+        "type": "choice"
+      }
+    },
+    "binding": {
+      "confidence_floor": 0.45,
+      "frontier_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+      "input_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "max_request_bytes": 48000,
+      "native_sha256": "5c1347bbc7c56cae477ab71ebd645eca36bbe7ff3d830982fe1737e67cc3f968",
+      "session_id": "mock:be072ff1c1b04f30a82db9d2f792ee19",
+      "source_revision": {
+        "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "source_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "state_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+      "target": "bootstrap_mining"
+    },
+    "choice": {
+      "candidate": {
+        "choice": "coal",
+        "confidence": 0.9,
+        "probabilities": {
+          "coal": 1.0,
+          "observe": 0.0
+        },
+        "type": "choice"
+      }
+    },
+    "choice_request": {
+      "questions": {
+        "candidate": {
+          "criteria": {
+            "coal": "Gather five coal",
+            "observe": "Gather another observation without mutating the factory"
+          },
+          "instructions": "Choose the best supplied candidate plan for `active_goal` using `facts`, `candidate_evidence` when present, and `history`. Select observe only when evidence needed to start is missing. For a gather candidate, `gather_start_evidence` when present summarizes the current observed resource and fair target; an estimated travel distance is not proof of arrival. Uncertain later crafting, research, or travel outcome is checked after this bounded step and does not by itself require another observation. Compare observe by the specific start fact it could resolve now: when the current gather has an observed resource and fair target and no start fact is missing, repeating the same observation alone does not establish a future travel or crafting outcome. Keep observe available for a genuinely missing or disputed start fact. For a handcraft, `craft_start_evidence` describes current inputs and actor readiness; expected output still needs native verification. Report confidence in choosing the best next action from this observed frontier, not confidence in completing the ultimate goal. ",
+          "type": "choice"
+        }
+      },
+      "state": {
+        "active_goal": "stockpile_fuel",
+        "candidate_plans": {
+          "coal": {
+            "description": "Gather five coal",
+            "goal": "stockpile_fuel",
+            "id": "coal",
+            "materials": {
+              "proof": {
+                "description": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+              }
+            },
+            "steps": [
+              {
+                "action": "mine_coal",
+                "costs": null,
+                "effect": "inventory",
+                "item": "coal",
+                "parameters": null,
+                "threshold": 5,
+                "timeout_ticks": 600,
+                "verification": null
+              }
+            ]
+          }
+        },
+        "decision_phase": {
+          "assessment_sha256": "0c64ab642efe9fdf3770d8086edef27a45b0050d1fcf6eb1570ab5a4030d6bb3",
+          "confidence_floor": 0.45,
+          "instruction": "The assessments are retained JEV judgments validated under the existing candidate gates, not observed success. Choose one of the qualified supplied candidates or observe. Use the assessments, current facts and scheduling preferences together. Code will execute only your sufficiently confident selected candidate after fresh native checks. No scheduler fallback exists.",
+          "phase": "choice",
+          "protocol": "jev-assess-then-choose-v1"
+        },
+        "decision_protocol": "jev-assess-then-choose-v1",
+        "execution_contract": "These are bounded tool plans, not keyboard commands or full-game strategies. Code filters plans for current resource, inventory, and placement preconditions and checks them again before dispatch. walk_to_coal and walk_to_iron move to an observed patch; mine_coal harvests five coal into inventory; place_burner_drill consumes one drill and one chest on iron; fuel_drill inserts five carried coal. factory_* steps execute the explicit parameters using native recipes, paid inventory transfers, machines, physical connections, and research. Native crafting waits for its real queue; native machines and labs must actually produce or research. Judge the supplied local_objective when present; otherwise judge active_goal. Estimates are not facts or execution permission. Each action needs a fresh observed postcondition before it counts as success.",
+        "facts": {
+          "alerts": [],
+          "craft_queue": [],
+          "drill_fuel": 0,
+          "drill_output_connected": false,
+          "drill_status": "",
+          "factory": {},
+          "game_version": null,
+          "inventory": {
+            "burner-mining-drill": 1,
+            "wooden-chest": 1
+          },
+          "iron_ore_collected": 0,
+          "nearby_resources": {
+            "coal": 12.0,
+            "iron-ore": 25.0
+          },
+          "placed_entities": [],
+          "player_position": [
+            0.0,
+            0.0
+          ],
+          "power_satisfaction": 1.0,
+          "production_rates": null,
+          "researched": null,
+          "session_id": "mock:be072ff1c1b04f30a82db9d2f792ee19",
+          "tick": 0,
+          "victory": null,
+          "victory_source": null,
+          "world_kind": "mock"
+        },
+        "judgment_contract": {
+          "benefit": "ordinal_ranking_with_negative_evidence_check",
+          "eligibility": "explicit_useful_progress_choice",
+          "schema": 2
+        },
+        "shared_plan_materials": {
+          "proof": {
+            "description": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+          }
+        },
+        "validated_assessments": {
+          "coal": {
+            "answers": {
+              "benefit": {
+                "confidence": 1.0,
+                "probabilities": {
+                  "0": 0.0,
+                  "1": 0.0,
+                  "2": 1.0
+                },
+                "score": 2.0,
+                "type": "score"
+              },
+              "disruption": {
+                "confidence": 1.0,
+                "probabilities": {
+                  "0": 1.0,
+                  "1": 0.0,
+                  "2": 0.0
+                },
+                "score": 0.0,
+                "type": "score"
+              },
+              "needs_observation": {
+                "noul": 0.0,
+                "type": "noul"
+              },
+              "useful_progress": {
+                "choice": "useful",
+                "confidence": 0.9,
+                "probabilities": {
+                  "unsupported": 0.0,
+                  "useful": 1.0
+                },
+                "type": "choice"
+              }
+            },
+            "qualified": true,
+            "rejections": []
+          },
+          "walk": {
+            "answers": {
+              "benefit": {
+                "confidence": 1.0,
+                "probabilities": {
+                  "0": 0.0,
+                  "1": 0.0,
+                  "2": 1.0
+                },
+                "score": 2.0,
+                "type": "score"
+              },
+              "disruption": {
+                "confidence": 1.0,
+                "probabilities": {
+                  "0": 1.0,
+                  "1": 0.0,
+                  "2": 0.0
+                },
+                "score": 0.0,
+                "type": "score"
+              },
+              "needs_observation": {
+                "noul": 0.8,
+                "type": "noul"
+              },
+              "useful_progress": {
+                "choice": "useful",
+                "confidence": 0.9,
+                "probabilities": {
+                  "unsupported": 0.0,
+                  "useful": 1.0
+                },
+                "type": "choice"
+              }
+            },
+            "qualified": false,
+            "rejections": [
+              "missing_start_evidence"
+            ]
+          }
+        }
+      }
+    },
+    "outcome": "selected",
+    "phase": "settled",
+    "prepared": {
+      "answer_quantum": 0,
+      "context": {
+        "active_goal": "stockpile_fuel",
+        "candidate_plans": {
+          "coal": {
+            "description": "Gather five coal",
+            "goal": "stockpile_fuel",
+            "id": "coal",
+            "materials": {},
+            "shared_materials_keys": [
+              "proof"
+            ],
+            "steps": [
+              {
+                "action": "mine_coal",
+                "costs": null,
+                "effect": "inventory",
+                "item": "coal",
+                "parameters": null,
+                "threshold": 5,
+                "timeout_ticks": 600,
+                "verification": null
+              }
+            ]
+          },
+          "walk": {
+            "description": "Reach observed coal",
+            "goal": "stockpile_fuel",
+            "id": "walk",
+            "materials": {},
+            "shared_materials_keys": [
+              "proof"
+            ],
+            "steps": [
+              {
+                "action": "walk_to_coal",
+                "costs": null,
+                "effect": "near",
+                "item": "coal",
+                "parameters": null,
+                "threshold": 0.5,
+                "timeout_ticks": 600,
+                "verification": null
+              }
+            ]
+          }
+        },
+        "decision_protocol": "jev-assess-then-choose-v1",
+        "execution_contract": "These are bounded tool plans, not keyboard commands or full-game strategies. Code filters plans for current resource, inventory, and placement preconditions and checks them again before dispatch. walk_to_coal and walk_to_iron move to an observed patch; mine_coal harvests five coal into inventory; place_burner_drill consumes one drill and one chest on iron; fuel_drill inserts five carried coal. factory_* steps execute the explicit parameters using native recipes, paid inventory transfers, machines, physical connections, and research. Native crafting waits for its real queue; native machines and labs must actually produce or research. Judge the supplied local_objective when present; otherwise judge active_goal. Estimates are not facts or execution permission. Each action needs a fresh observed postcondition before it counts as success. Each candidate's shared_materials_keys names material records in shared_plan_materials that also apply to that candidate. Read those records together with its own materials; no material proof is omitted.",
+        "facts": {
+          "alerts": [],
+          "craft_queue": [],
+          "drill_fuel": 0,
+          "drill_output_connected": false,
+          "drill_status": "",
+          "factory": {},
+          "game_version": null,
+          "inventory": {
+            "burner-mining-drill": 1,
+            "wooden-chest": 1
+          },
+          "iron_ore_collected": 0,
+          "nearby_resources": {
+            "coal": 12.0,
+            "iron-ore": 25.0
+          },
+          "placed_entities": [],
+          "player_position": [
+            0.0,
+            0.0
+          ],
+          "power_satisfaction": 1.0,
+          "production_rates": null,
+          "researched": null,
+          "session_id": "mock:be072ff1c1b04f30a82db9d2f792ee19",
+          "tick": 0,
+          "victory": null,
+          "victory_source": null,
+          "world_kind": "mock"
+        },
+        "judgment_contract": {
+          "benefit": "ordinal_ranking_with_negative_evidence_check",
+          "eligibility": "explicit_useful_progress_choice",
+          "schema": 2
+        },
+        "shared_plan_materials": {
+          "proof": {
+            "description": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+          }
+        }
+      },
+      "input_candidate_ids": [
+        "coal",
+        "walk"
+      ],
+      "plans": [
+        {
+          "description": "Gather five coal",
+          "goal": "stockpile_fuel",
+          "id": "coal",
+          "materials": {
+            "proof": {
+              "description": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+            }
+          },
+          "steps": [
+            {
+              "action": "mine_coal",
+              "costs": null,
+              "effect": "inventory",
+              "item": "coal",
+              "parameters": null,
+              "threshold": 5,
+              "timeout_ticks": 600,
+              "verification": null
+            }
+          ]
+        },
+        {
+          "description": "Reach observed coal",
+          "goal": "stockpile_fuel",
+          "id": "walk",
+          "materials": {
+            "proof": {
+              "description": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+            }
+          },
+          "steps": [
+            {
+              "action": "walk_to_coal",
+              "costs": null,
+              "effect": "near",
+              "item": "coal",
+              "parameters": null,
+              "threshold": 0.5,
+              "timeout_ticks": 600,
+              "verification": null
+            }
+          ]
+        }
+      ],
+      "questions": {
+        "candidate": {
+          "criteria": {
+            "coal": "Gather five coal",
+            "observe": "Gather another observation without mutating the factory",
+            "walk": "Reach observed coal"
+          },
+          "instructions": "Choose the best supplied candidate plan for `active_goal` using `facts`, `candidate_evidence` when present, and `history`. Select observe only when evidence needed to start is missing. For a gather candidate, `gather_start_evidence` when present summarizes the current observed resource and fair target; an estimated travel distance is not proof of arrival. Uncertain later crafting, research, or travel outcome is checked after this bounded step and does not by itself require another observation. Compare observe by the specific start fact it could resolve now: when the current gather has an observed resource and fair target and no start fact is missing, repeating the same observation alone does not establish a future travel or crafting outcome. Keep observe available for a genuinely missing or disputed start fact. For a handcraft, `craft_start_evidence` describes current inputs and actor readiness; expected output still needs native verification. Report confidence in choosing the best next action from this observed frontier, not confidence in completing the ultimate goal. Do not assume other questions' answers are available.",
+          "type": "choice"
+        },
+        "coal/benefit": {
+          "criteria": [
+            "The steps do not improve the active goal's required state",
+            "The steps make partial progress but leave a required action unplanned",
+            "The steps supply all actions needed to satisfy the active goal"
+          ],
+          "instructions": "How directly do the steps in `candidate_plans[\"coal\"]` advance `active_goal` given `facts`, current `candidate_evidence`, and `execution_contract`? Do not demand a full-game plan from one bounded local production action. A current `raw_prerequisite` is evidence that gathering supplies an input to the named native recipe, not that the later craft already happened.",
+          "type": "score"
+        },
+        "coal/disruption": {
+          "criteria": [
+            "Only moves, gathers resources, waits, fuels an existing machine, or handcrafts from carried inputs without changing existing entities",
+            "Places new machinery or connectors, such as pipes, poles or belts, without removing any existing entity",
+            "Stops, removes, or rebuilds existing factory infrastructure"
+          ],
+          "instructions": "How disruptive are the steps in `candidate_plans[\"coal\"]` to the existing factory in `facts`, under `execution_contract`?",
+          "type": "score"
+        },
+        "coal/needs_observation": {
+          "instructions": "Is a fact required to start the next step of `candidate_plans[\"coal\"]` missing from `facts`, given `execution_contract`? Consider only resource location, carried materials, and the entities used by that step. Unknown later-game research or victory is not required for gathering an observed raw resource or fueling a drill. For a gather, use current `gather_start_evidence` when present; do not treat the unverified travel outcome as a missing start fact. Future action outcomes will be verified after execution, not assumed now.",
+          "type": "noul"
+        },
+        "coal/useful_progress": {
+          "criteria": {
+            "unsupported": "Useful progress is unsupported or contradicted by current evidence",
+            "useful": "Current evidence supports useful progress toward the supplied objective"
+          },
+          "instructions": "Would the next bounded action in `candidate_plans[\"coal\"]` make useful progress toward `active_goal` if its native receipt and fresh postcondition verify? Judge independently using `facts`, this plan's current `candidate_evidence`, and `execution_contract`; other questions' answers are unavailable. Useful progress includes an evidenced prerequisite or intermediate, not only completing the target. Distinguish whether any useful progress is supported from its magnitude (partial progress versus removing a blocker). Use unsupported for missing, stale, mismatched or contrary dependency evidence. A planner proposal or future unverified result alone is not proof. Report confidence in this usefulness choice, not in completing the game. This judgment does not authorize execution or waive native checks.",
+          "type": "choice"
+        },
+        "walk/benefit": {
+          "criteria": [
+            "The steps do not improve the active goal's required state",
+            "The steps make partial progress but leave a required action unplanned",
+            "The steps supply all actions needed to satisfy the active goal"
+          ],
+          "instructions": "How directly do the steps in `candidate_plans[\"walk\"]` advance `active_goal` given `facts`, current `candidate_evidence`, and `execution_contract`? Do not demand a full-game plan from one bounded local production action. A current `raw_prerequisite` is evidence that gathering supplies an input to the named native recipe, not that the later craft already happened.",
+          "type": "score"
+        },
+        "walk/disruption": {
+          "criteria": [
+            "Only moves, gathers resources, waits, fuels an existing machine, or handcrafts from carried inputs without changing existing entities",
+            "Places new machinery or connectors, such as pipes, poles or belts, without removing any existing entity",
+            "Stops, removes, or rebuilds existing factory infrastructure"
+          ],
+          "instructions": "How disruptive are the steps in `candidate_plans[\"walk\"]` to the existing factory in `facts`, under `execution_contract`?",
+          "type": "score"
+        },
+        "walk/needs_observation": {
+          "instructions": "Is a fact required to start the next step of `candidate_plans[\"walk\"]` missing from `facts`, given `execution_contract`? Consider only resource location, carried materials, and the entities used by that step. Unknown later-game research or victory is not required for gathering an observed raw resource or fueling a drill. For a gather, use current `gather_start_evidence` when present; do not treat the unverified travel outcome as a missing start fact. Future action outcomes will be verified after execution, not assumed now.",
+          "type": "noul"
+        },
+        "walk/useful_progress": {
+          "criteria": {
+            "unsupported": "Useful progress is unsupported or contradicted by current evidence",
+            "useful": "Current evidence supports useful progress toward the supplied objective"
+          },
+          "instructions": "Would the next bounded action in `candidate_plans[\"walk\"]` make useful progress toward `active_goal` if its native receipt and fresh postcondition verify? Judge independently using `facts`, this plan's current `candidate_evidence`, and `execution_contract`; other questions' answers are unavailable. Useful progress includes an evidenced prerequisite or intermediate, not only completing the target. Distinguish whether any useful progress is supported from its magnitude (partial progress versus removing a blocker). Use unsupported for missing, stale, mismatched or contrary dependency evidence. A planner proposal or future unverified result alone is not proof. Report confidence in this usefulness choice, not in completing the game. This judgment does not authorize execution or waive native checks.",
+          "type": "choice"
+        }
+      }
+    },
+    "prepared_sha256": "13c50522511759df4b13038af1b9b74c3bdd272b992f7a21c8a08862e5f6472f",
+    "protocol": "jev-assess-then-choose-v1",
+    "provider": null,
+    "schema": 1
+  },
+  "version": 2
+}

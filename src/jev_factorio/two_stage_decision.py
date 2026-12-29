@@ -20,6 +20,7 @@ from .provider_health import ProviderBlocked
 from .skills import Plan
 
 PROTOCOL = "jev-assess-then-choose-v1"
+RECORD_SCHEMA = 2
 NATIVE_PROJECTION = "boiler-fluid-presence-v1"
 NON_LAUNCH_PROJECTION = "boiler-fluid-presence-non-launch-fish-v2"
 MAX_RECORD_BYTES = 1_048_576
@@ -102,7 +103,7 @@ def native_digest(snapshot, projection=None):
 def prepare(*, binding, context, questions, offered, input_candidate_ids,
             answer_quantum=0):
     record = {
-        "schema": 1, "protocol": PROTOCOL, "binding": deepcopy(binding),
+        "schema": RECORD_SCHEMA, "protocol": PROTOCOL, "binding": deepcopy(binding),
         "prepared": {"context": deepcopy(context), "questions": deepcopy(questions),
                      "plans": [json.loads(encoded(p.to_dict())) for p in offered],
                      "input_candidate_ids": list(input_candidate_ids),
@@ -130,6 +131,36 @@ def assessment_request(record):
     return context, deepcopy(questions)
 
 
+def _rebuild_state(record, *, remaining=None):
+    """Undo wire factoring before rechecking evidence and compacting the new batch."""
+    from .blocked_persistence import _selection_semantic_evidence
+
+    context = record["prepared"]["context"]
+    if record["schema"] == 1:
+        # Legacy batches reused the whole wire context, even after dropping a peer.
+        return context
+    state = context.copy()
+    # These projections must be derived again, including when choice drops a peer.
+    for key in ("candidate_plans", "shared_plan_materials", "execution_contract",
+                "judgment_contract"):
+        state.pop(key, None)
+    if "shared_recipes" in state:
+        shared = state.pop("shared_recipes")
+        # Recipe references occur in native facts as well as candidate rows.
+        state = _selection_semantic_evidence({
+            "candidate_evidence": state, "shared_recipes": shared})
+    comparison = state.pop("shared_parent_comparison", None)
+    if comparison is not None and remaining is not None and len(remaining) == 1:
+        target = state["candidate_evidence"][remaining[0].id]["local_target"]
+        state["local_objective"] = {
+            **state["local_objective"], "kind": "ready_production",
+            "primary_target": deepcopy(target),
+            "instruction": "Judge the remaining branch against its local target. "
+                           "Starting it does not establish parent completion.",
+        }
+    return state
+
+
 def choice_request(record):
     prepared, binding = record["prepared"], record["binding"]
     plans = [Plan.from_dict(p) for p in prepared["plans"]]
@@ -140,7 +171,8 @@ def choice_request(record):
     # Do not silently prune an approved candidate to produce an easier choice.
     # Build the complete qualified set, then bound the actual choice-only wire.
     context, questions, offered = question_batch(
-        prepared["context"], qualified, max_bytes=MAX_RECORD_BYTES,
+        _rebuild_state(record, remaining=qualified), qualified,
+        max_bytes=MAX_RECORD_BYTES,
         max_candidates=len(qualified), assessed_purpose_plans=plans)
     if len(offered) != len(qualified):
         raise ValueError("Qualified choice cannot preserve every approved candidate")
@@ -176,7 +208,8 @@ def choice_request(record):
         "use the explicitly supplied validated assessments.")
     result = {"state": context, "questions": {"candidate": question}}
     _bound(result, binding["max_request_bytes"])
-    return result
+    # Plan steps are tuples in memory but lists after checkpoint recovery.
+    return json.loads(json.dumps(result, ensure_ascii=False, allow_nan=False))
 
 
 def _bound(request, limit):
@@ -191,7 +224,7 @@ def validate(record, session_id, target):
     keys = {"schema", "protocol", "binding", "prepared", "prepared_sha256",
             "phase", "assessment", "choice_request", "choice", "outcome", "provider"}
     if (not isinstance(record, dict) or set(record) != keys
-            or type(record["schema"]) is not int or record["schema"] != 1
+            or type(record["schema"]) is not int or record["schema"] not in (1, RECORD_SCHEMA)
             or record["protocol"] != PROTOCOL or record["phase"] not in _PHASES
             or len(encoded(record)) > MAX_RECORD_BYTES):
         raise ValueError("Invalid two-stage decision record")
@@ -231,7 +264,7 @@ def validate(record, session_id, target):
             or not set(ids) <= set(inputs)):
         raise ValueError("Invalid two-stage offered candidates")
     context, questions, offered = question_batch(
-        prepared["context"], plans, max_bytes=binding["max_request_bytes"],
+        _rebuild_state(record), plans, max_bytes=binding["max_request_bytes"],
         max_candidates=len(plans))
     if (len(offered) != len(plans) or encoded(context) != encoded(prepared["context"])
             or encoded(questions) != encoded(prepared["questions"])):
