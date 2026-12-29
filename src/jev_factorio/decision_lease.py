@@ -219,12 +219,24 @@ class ProviderDecisionLease:
 
     def recover_result(self, record: DecisionRecord | None = None):
         """Replay the exact unconsumed response for this lease's WAL request."""
+        saved = self.wal.recover_response(self.identity, self.wal_request)
+        return self._result_from_receipt(saved, record)
+
+    def validate_consumed_response(self, record: DecisionRecord, validate) -> None:
+        """Validate an exact consumed receipt without making it replayable."""
+        if type(record) is not DecisionRecord:
+            raise ValueError("A consumed decision receipt is required")
+        saved = self.inspect()
+        if saved.state != "consumed" or saved.result is None:
+            raise ValueError("Decision WAL does not contain a consumed response")
+        validate(self._result_from_receipt(saved, record))
+
+    def _result_from_receipt(self, saved: DecisionRecord, record: DecisionRecord | None):
         from .async_provider import RequestIdentity, make_result
 
         wal_request = self.wal_request
-        saved = self.wal.recover_response(self.identity, wal_request)
-        if saved.state != RESPONSE_RECEIVED or saved.result is None:
-            raise ValueError("Decision WAL does not contain an unconsumed response")
+        if saved.result is None:
+            raise ValueError("Decision WAL does not contain a response")
         # Python equality equates some distinct JSON values, such as True and 1.
         if record is not None and (
                 type(record) is not DecisionRecord

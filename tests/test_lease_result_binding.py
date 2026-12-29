@@ -183,3 +183,32 @@ def test_exact_response_replays_with_and_without_record_before_and_after_reopen(
     assert reopened_lease.recover_result(record) == result
     assert reopened_lease.recover_result(reopened_lease.inspect()) == result
     assert _snapshot(reopened_wal, requests, reopened_provider) == before
+
+@pytest.mark.parametrize("change", ["stale", "relabeled", "nested", "request", "missing"])
+def test_consumed_receipt_validation_requires_exact_current_binding(saved_responses, change):
+    wal, requests, _, save = saved_responses
+    provider, lease, result = asyncio.run(save("first", 1))
+    response = lease.inspect()
+    consumed = wal.consume_response(lease.identity, lease.wal_request, response.result_sha256)
+    before = _snapshot(wal, requests, provider)
+    checked = []
+    assert lease.validate_consumed_response(consumed, lambda value: checked.append(value)) is None
+    assert checked == [result]
+    if change == "stale":
+        supplied = response
+    elif change == "relabeled":
+        supplied = replace(consumed, state="response_received")
+    elif change == "nested":
+        usage = MappingProxyType({"details": MappingProxyType({"input_tokens": True})})
+        supplied = replace(consumed, result=MappingProxyType({**consumed.result, "usage": usage}))
+    elif change == "request":
+        supplied = consumed
+        lease = provider.prepare_decision_lease(
+            wal, {"tick": 2}, QUESTIONS, identity=lease.request_identity)
+    else:
+        supplied = None
+    checked.clear()
+    with pytest.raises((ValueError, ProviderDecisionWALError)):
+        lease.validate_consumed_response(supplied, lambda value: checked.append(value))
+    assert not checked
+    assert _snapshot(wal, requests, provider) == before

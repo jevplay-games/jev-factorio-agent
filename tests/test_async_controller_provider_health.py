@@ -21,7 +21,7 @@ class SaveThenInterrupt(AsyncMockJevClient):
         raise asyncio.CancelledError
 
 
-def test_consumed_response_repairs_interrupted_health_commit_and_ack_is_idempotent(tmp_path):
+def test_consumed_response_repairs_interrupted_health_commit_and_ack_is_idempotent(tmp_path, monkeypatch):
     safety = tmp_path / "safety"
     safety.mkdir(mode=0o700)
     wal = ProviderDecisionWAL.initialize(safety / "provider-decisions.json")
@@ -50,6 +50,10 @@ def test_consumed_response_repairs_interrupted_health_commit_and_ack_is_idempote
         circuit.acknowledge_decision_consumed(lease)
 
     wal.consume_response(lease.identity, lease.wal_request, response.result_sha256)
+    def forbid_replay(*args, **kwargs):
+        raise AssertionError("Consumed answers must not be replayed")
+
+    monkeypatch.setattr(type(lease), "recover_result", forbid_replay)
     circuit.acknowledge_decision_consumed(lease)
     recovered = dict(circuit.state)
     assert recovered["in_flight"] is None
