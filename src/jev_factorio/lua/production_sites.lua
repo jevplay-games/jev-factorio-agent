@@ -281,6 +281,7 @@ campaign.production_input_offer=function(role)
         sites.reasons[role]="reserved_input_obstructed";return true,nil
     end end
     return true,{source=role,source_unit=site.source_unit,source_position=point(site.position),entity=site.entity,
-        item=site.item,ore=site.ore,output_layout=output.layout,layout="input:"..site.source_unit..":joint",
+        item=site.item,ore=site.ore,output_layout=output.layout,
+        layout="input:"..site.source_unit..":joint:belts:"..(#site.input_steps-2),
         steps=site.input_steps,parts={},belt_count=site.belt_count,reserve_belts=0}
 end

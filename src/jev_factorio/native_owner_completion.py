@@ -7,7 +7,8 @@ from . import coal_supply, input_routes, mining_outposts, output_buffers, solid_
 from .acceptance_io import load_json
 from .connector_checkpoint import route_paid_coverage
 from .memory import CampaignMemory, load_checkpoint_bytes
-from .planning.goals import goal_order
+from .planning.goals import GOALS, goal_order
+from .state import GameSnapshot
 from .supervisor import Supervisor
 
 
@@ -15,18 +16,29 @@ class CompletionRefused(RuntimeError):
     """Completion is not established; the owner must stop and reconcile."""
 
 
-def _input_built(parts: dict) -> bool:
-    # Input commitments omit the step list. Construction proceeds from the
-    # inserter through descending belt numbers and pays the drill last.
-    belts = len(parts) - 2
-    return (1 <= belts <= input_routes.MAX_BELTS
-            and parts.keys() == {'inserter', 'drill', *(f'belt:{i}' for i in range(1, belts + 1))})
-
-
 def _check_layout_unit(layout: str, kind: str, source_unit: int) -> None:
     # Joint and older layouts all start with the kind and furnace unit.
     if layout.split(':', 2)[:2] != [kind, str(source_unit)]:
         raise CompletionRefused(f"Retained {kind} layout belongs to another furnace")
+
+
+def _check_input(source: str, unit: int, layout: str, parts: dict,
+                 memory: CampaignMemory, observation: GameSnapshot | None) -> None:
+    _check_layout_unit(layout, 'input', unit)
+    expected = input_routes.layout_parts(layout, unit)
+    if expected is None:
+        if (observation is None or observation.world_kind != 'fle'
+                or observation.session_id != memory.session_id
+                or type(observation.tick) is not int or observation.tick < memory.last_tick):
+            raise CompletionRefused("Legacy input layout requires a current native observation")
+        row = input_routes.sources(observation).get(source)
+        if (not row or row['source_unit'] != unit or row['layout'] != layout
+                or row['state'] != 'ready' or row['parts'] != parts
+                or not input_routes.current(row, observation)):
+            raise CompletionRefused("Legacy input layout or receipts differ from native evidence")
+        expected = [step['part'] for step in row['steps']]
+    if parts.keys() != set(expected):
+        raise CompletionRefused("Input receipts do not cover the planned layout")
 
 
 def _bounds_overlap(first, second) -> bool:
@@ -170,7 +182,7 @@ def _check_connector_cells(routes, endpoint_and_part_units, occupied, endpoints)
                 raise CompletionRefused("Connector routes disagree on a shared cell")
 
 
-def _check_construction(memory: CampaignMemory) -> None:
+def _check_construction(memory: CampaignMemory, input_observation: GameSnapshot | None) -> None:
     # Funding ends at the first paid component, even between one-step plans.
     solid = getattr(memory, 'solid_commitments', {})
     if any(solid_routes.remaining(saved) for saved in solid.values()):
@@ -205,8 +217,7 @@ def _check_construction(memory: CampaignMemory) -> None:
     if any(saved['parts'].keys() != output_buffers.PARTS.keys() for saved in outputs.values()):
         raise CompletionRefused("Output buffer construction remains unfinished")
     for source, saved in inputs.items():
-        if not _input_built(saved['parts']):
-            raise CompletionRefused("Input route construction remains unfinished")
+        _check_input(source, saved['source_unit'], saved['layout'], saved['parts'], memory, input_observation)
         if source in successors.ROLES:
             if source not in projects:
                 raise CompletionRefused("Growth input lacks a successor project")
@@ -222,11 +233,12 @@ def _check_construction(memory: CampaignMemory) -> None:
         receipt = memory.successor_receipts.get(source)
         if (project['status'] != 'qualified' or not receipt
                 or not project['source_unit']
-                or not _input_built(receipt['input'])
+                or not receipt['input_layout']
                 or receipt['output'].keys() != output_buffers.PARTS.keys()):
             raise CompletionRefused("Successor project remains unresolved")
-        for kind in ('input', 'output'):
-            _check_layout_unit(receipt[kind + '_layout'], kind, project['source_unit'])
+        _check_input(source, project['source_unit'], receipt['input_layout'], receipt['input'],
+                     memory, input_observation)
+        _check_layout_unit(receipt['output_layout'], 'output', project['source_unit'])
         if source in inputs and inputs[source] != {
             'source_unit': project['source_unit'], 'layout': receipt['input_layout'],
             'parts': receipt['input'],
@@ -243,11 +255,12 @@ def _check_construction(memory: CampaignMemory) -> None:
 
 
 def check_completion(checkpoint_path: Path, decision_bytes: bytes,
-                     session_id: str, target: str) -> None:
+                     session_id: str, target: str, *, input_observation: GameSnapshot | None = None) -> None:
     """Admit only the unchanged, typed, completed capture with no durable work.
 
     The caller must retain its writer lock and other source, attachment and
-    cutoff checks throughout the decision and reporting boundary.
+    cutoff checks throughout the decision and reporting boundary. Legacy input
+    layouts require an independent observation from that verified native world.
     """
     memory = None
     try:
@@ -261,15 +274,19 @@ def check_completion(checkpoint_path: Path, decision_bytes: bytes,
                                        checkpoint_path=path)
         if memory.status != "completed":
             raise CompletionRefused("Checkpoint is not completed")
-        if any(goal not in memory.completed_goals for goal in goal_order(memory.target)):
+        order = goal_order(memory.target)
+        ticks = memory.completed_goals
+        if any(goal not in ticks for goal in order):
             raise CompletionRefused("Checkpoint lacks the target milestone or a prerequisite")
+        if any(ticks[parent] > ticks[goal] for goal in order for parent in GOALS[goal].prerequisites):
+            raise CompletionRefused("Checkpoint records a milestone before its prerequisite")
         # Even a terminal disposition can precede provider acknowledgment.
         if memory.async_decision is not None:
             raise CompletionRefused("Async decision still requires reconciliation")
         if any(getattr(memory, field, None) is not None for field in
                ("coal_funding", "solid_funding", "capital_investment")):
             raise CompletionRefused("Project funding or investment remains live")
-        _check_construction(memory)
+        _check_construction(memory, input_observation)
         if Supervisor.has_unresolved_work(checkpoint, path):
             raise CompletionRefused("Checkpoint has unresolved work")
         if path.read_bytes() != decision_bytes:

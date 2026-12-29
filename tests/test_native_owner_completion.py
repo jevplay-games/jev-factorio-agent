@@ -9,7 +9,9 @@ from jev_factorio.controller import HierarchicalLoop
 from jev_factorio.memory import CampaignMemory, load_checkpoint_bytes
 from jev_factorio.native_owner_completion import CompletionRefused, check_completion
 from jev_factorio.planning.goals import goal_order
+from jev_factorio.state import GameSnapshot
 from jev_factorio.supervisor import atomic_json
+from input_routes_fixtures import SOURCE, fixture as input_fixture, full as full_input
 from test_acceptance_regression_gates import GROWTH, successor_boundary as _synthetic_successor_boundary
 from test_cross_family_paid_identity import (
     _input_memory as _synthetic_input_memory, _output_owner as _synthetic_output_owner,
@@ -20,8 +22,8 @@ from test_supervisor_two_stage_obligations498 import (
 from test_two_stage_controller import LiveClient
 
 
-def check(path, raw, value):
-    return check_completion(path, raw, value['session_id'], value['target'])
+def check(path, raw, value, *, input_observation=None):
+    return check_completion(path, raw, value['session_id'], value['target'], input_observation=input_observation)
 
 
 def save(path, value):
@@ -29,15 +31,15 @@ def save(path, value):
     return path.read_bytes()
 
 
-def unchanged(path, raw, value, *, allowed):
+def unchanged(path, raw, value, *, allowed, input_observation=None):
     receipt = path.parent / 'receipt.json'
     receipt.write_bytes(b'original receipt')
     for _ in range(2):
         if allowed:
-            check(path, raw, value)
+            check(path, raw, value, input_observation=input_observation)
         else:
             with pytest.raises(CompletionRefused):
-                check(path, raw, value)
+                check(path, raw, value, input_observation=input_observation)
         assert path.read_bytes() == raw
         assert receipt.read_bytes() == b'original receipt'
 
@@ -67,6 +69,7 @@ def input_with_output():
     memory = _synthetic_input_memory()
     for source, route in memory.input_commitments.items():
         unit = route['source_unit']
+        route['layout'] += ':belts:3'
         memory.output_commitments.update(_output_owner(
             source=source, source_unit=unit, unit_start=20, receipt_prefix='iron-output'))
         set_native_roles(route['parts'], memory.output_commitments[source]['parts'], unit)
@@ -76,6 +79,9 @@ def input_with_output():
 def successor_checkpoint():
     value, _ = _synthetic_successor_boundary()
     receipt = value['successor_receipts'][GROWTH]
+    receipt['input_layout'] += ':belts:3'
+    for section in ('use', 'qualification'):
+        receipt[section]['input_layout'] = receipt['input_layout']
     set_native_roles(receipt['input'], receipt['output'], value['successor_projects'][GROWTH]['source_unit'])
     return value
 
@@ -116,6 +122,22 @@ def test_controller_recorded_target_and_prerequisites(tmp_path, monkeypatch):
         raw = save(path, missing)
         load_checkpoint_bytes(raw, missing['session_id'], missing['target'], checkpoint_path=path)
         unchanged(path, raw, missing, allowed=False)
+
+
+@pytest.mark.parametrize('ticks, allowed', [
+    ((100, 150, 200), True),
+    ((200, 200, 200), True),
+    ((150, 100, 200), False),
+    ((100, 200, 150), False),
+])
+def test_milestone_ticks_follow_prerequisites(tmp_path, ticks, allowed):
+    value = asdict(CampaignMemory('session', 'rocket_launch', last_tick=200))
+    complete_fixture(value)
+    value['completed_goals'] = dict(zip(goal_order(value['target']), ticks))
+    path = tmp_path / 'checkpoint.json'
+    raw = save(path, value)
+    load_checkpoint_bytes(raw, value['session_id'], value['target'], checkpoint_path=path)
+    unchanged(path, raw, value, allowed=allowed)
 
 
 def test_idle_and_status_identity_and_bad_bytes(tmp_path):
@@ -375,15 +397,24 @@ def test_funding_hold_between_verified_actions_and_release(tmp_path, kind):
 
 
 @pytest.mark.parametrize('kind, missing', [
-    ('input', 'drill'), ('input', 'belt:2'), ('output', 'inserter'), ('outpost', 'drill'),
-    ('successor_input', 'drill'), ('successor_output', 'inserter'),
+    ('input', 'drill'), ('input', 'belt:2'), ('input', 'belt:3'),
+    ('output', 'inserter'), ('outpost', 'drill'),
+    ('successor_input', 'drill'), ('successor_input', 'belt:3'),
+    ('successor_output', 'inserter'), ('successor_mirror', 'belt:3'),
 ])
 def test_retained_construction_receipts(tmp_path, kind, missing):
     from test_cross_family_paid_identity import _outpost_memory
 
     if kind.startswith('successor_'):
         value = successor_checkpoint()
-        parts = value['successor_receipts'][GROWTH][kind.removeprefix('successor_')]
+        receipt = value['successor_receipts'][GROWTH]
+        if kind == 'successor_mirror':
+            parts = receipt['input']
+            value['input_commitments'][GROWTH] = {
+                'layout': receipt['input_layout'], 'source_unit': 17, 'parts': parts,
+            }
+        else:
+            parts = receipt[kind.removeprefix('successor_')]
     else:
         memory = _outpost_memory() if kind == 'outpost' else input_with_output()
         if kind == 'output':
@@ -397,6 +428,61 @@ def test_retained_construction_receipts(tmp_path, kind, missing):
     raw = save(path, value)
     load_checkpoint_bytes(raw, value['session_id'], value['target'], checkpoint_path=path)
     unchanged(path, raw, value, allowed=False)
+
+
+@pytest.mark.parametrize('successor', [False, True])
+def test_legacy_input_needs_independent_layout_evidence(tmp_path, successor):
+    if successor:
+        value, record = _synthetic_successor_boundary()
+        observation = GameSnapshot(**record['after_state'])
+        source = GROWTH
+        receipt = value['successor_receipts'][source]
+        layout = 'input:17:joint'
+        receipt['input_layout'] = layout
+        for section in ('use', 'qualification'):
+            receipt[section]['input_layout'] = layout
+        parts = receipt['input']
+        set_native_roles(parts, receipt['output'], 17)
+    else:
+        memory = input_with_output()
+        state = full_input(input_fixture())
+        observation = GameSnapshot(tick=state.tick, session_id=state.session_id, factory=state.factory)
+        source = SOURCE
+        route = memory.input_commitments[source]
+        layout = route['layout'] = route['layout'].removesuffix(':belts:3')
+        value = asdict(memory)
+        parts = value['input_commitments'][source]['parts']
+
+    observation.world_kind = 'fle'
+    row = observation.factory['input_routes']['sources'][source]
+    row['layout'] = layout
+    entities = observation.factory['entities']
+    for key, paid in row['parts'].items():
+        role = f'input:17:{key}'
+        entities[role] = entities.pop(paid['role'])
+        paid['role'] = role
+
+    complete_fixture(value)
+    path = tmp_path / 'checkpoint.json'
+    raw = save(path, value)
+    unchanged(path, raw, value, allowed=False)
+    unchanged(path, raw, value, allowed=True, input_observation=observation)
+    for unrelated in (replace(observation, world_kind='mock'), replace(observation, session_id='other')):
+        unchanged(path, raw, value, allowed=False, input_observation=unrelated)
+    stale = deepcopy(observation)
+    stale.tick -= 1
+    stale.factory['input_routes']['tick'] = stale.tick
+    unchanged(path, raw, value, allowed=False, input_observation=stale)
+    row['layout'] = 'input:17:2'
+    unchanged(path, raw, value, allowed=False, input_observation=observation)
+    row['layout'] = layout
+    replaced_entity = deepcopy(observation)
+    replaced_entity.factory['entities']['input:17:belt:3']['unit_number'] += 1000
+    unchanged(path, raw, value, allowed=False, input_observation=replaced_entity)
+    del parts['belt:3']
+    raw = save(path, value)
+    load_checkpoint_bytes(raw, value['session_id'], value['target'], checkpoint_path=path)
+    unchanged(path, raw, value, allowed=False, input_observation=observation)
 
 
 @pytest.mark.parametrize('unit, allowed', [(17, True), (3000, False)])
@@ -505,7 +591,7 @@ def test_successor_predecessor_matches_recipe_route(tmp_path, family, unit, allo
     value['output_commitments'] = _output_owner(source='recipe:iron-plate', source_unit=unit)
     if family == 'input':
         route = input_with_output().input_commitments['recipe:iron-plate']
-        route.update(source_unit=unit, layout=f'input:{unit}:1')
+        route.update(source_unit=unit, layout=f'input:{unit}:1:belts:3')
         for number, (part, paid) in enumerate(route['parts'].items(), 4000):
             paid.update(unit_number=number, role=f'input:{unit}:{part}', receipt=f'old:{part}')
         value['input_commitments']['recipe:iron-plate'] = route
@@ -735,13 +821,13 @@ def test_successor_project_holds_and_qualified_receipts(tmp_path, status):
 
 
 @pytest.mark.parametrize('input_layout, output_layout, allowed', [
-    ('input:17:joint', 'output:17:joint', True),
-    ('input:999:joint', 'output:17:joint', False),
-    ('input:17:joint', 'output:999:joint', False),
-    ('input:17:1', 'output:17', True),
-    ('input:17:1', 'output:17:1:0:4', True),
-    ('input:999:1', 'output:17:1:0:4', False),
-    ('input:17:1', 'output:999:1:0:4', False),
+    ('input:17:joint:belts:3', 'output:17:joint', True),
+    ('input:999:joint:belts:3', 'output:17:joint', False),
+    ('input:17:joint:belts:3', 'output:999:joint', False),
+    ('input:17:1:belts:3', 'output:17', True),
+    ('input:17:1:belts:3', 'output:17:1:0:4', True),
+    ('input:999:1:belts:3', 'output:17:1:0:4', False),
+    ('input:17:1:belts:3', 'output:999:1:0:4', False),
 ])
 def test_successor_layouts_match_furnace(tmp_path, input_layout, output_layout, allowed):
     value = successor_checkpoint()
@@ -779,7 +865,7 @@ def test_successors_must_qualify_in_sequence(tmp_path, copper_first, second_star
     projects[copper] = dict(projects[GROWTH], anchor='cell-site:copper:8:0',
                             source_unit=27, predecessor_unit=501)
     receipt = receipts[copper] = deepcopy(receipts[GROWTH])
-    receipt.update(input_layout='input:27:1', output_layout='output:27')
+    receipt.update(input_layout='input:27:1:belts:3', output_layout='output:27')
     set_native_roles(receipt['input'], receipt['output'], 27)
     for side in ('input', 'output'):
         for part in receipt[side].values():
@@ -913,7 +999,7 @@ def test_growth_input_matches_project(tmp_path, change):
     route = {'layout': receipt['input_layout'], 'source_unit': 17, 'parts': dict(receipt['input'])}
     value['input_commitments'][GROWTH] = route
     if change == 'layout':
-        route['layout'] = 'input:17:2'
+        route['layout'] = 'input:17:2:belts:3'
     elif change == 'unit':
         route['source_unit'] = 999999
     elif change == 'parts':

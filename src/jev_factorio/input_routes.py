@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import re
 
 COMMAND = "factory_input_build"
 FIELDS = {"source", "layout", "part", "receipt", "reserve_belts"}
@@ -11,6 +12,7 @@ ORES = {"recipe:iron-plate": "iron-ore", "recipe:copper-plate": "copper-ore",
 MAX_BELTS = 64
 PARTS = {"inserter": "burner-inserter", "drill": "burner-mining-drill",
          **{f"belt:{i}": "transport-belt" for i in range(1, MAX_BELTS + 1)}}
+_COUNTED_LAYOUT = re.compile(r"input:([1-9][0-9]*):(?:joint|[1-9][0-9]*):belts:([1-9][0-9]?)")
 
 
 def _text(value) -> bool:
@@ -19,6 +21,20 @@ def _text(value) -> bool:
 
 def _integer(value, low=0, high=2**53 - 1) -> bool:
     return type(value) is int and low <= value <= high
+
+
+def _construction_order(belts: int) -> list[str]:
+    return ["inserter", *(f"belt:{i}" for i in range(belts, 0, -1)), "drill"]
+
+
+def layout_parts(layout: str, source_unit: int) -> list[str] | None:
+    """Decode the original construction order carried by a new native layout ID."""
+    if not layout.startswith("input:") or layout.count(":") <= 2:
+        return None
+    match = _COUNTED_LAYOUT.fullmatch(layout)
+    if not match or match[1] != str(source_unit) or int(match[2]) > MAX_BELTS:
+        raise ValueError("Invalid counted input layout")
+    return _construction_order(int(match[2]))
 
 
 def validate(parameters: dict) -> None:
@@ -53,8 +69,8 @@ def sources(snapshot) -> dict:
                 or not isinstance(row.get("flow"), dict)):
             raise ValueError("Invalid input-route row")
         steps = row["steps"]
-        expected = ["inserter", *[f"belt:{i}" for i in range(len(steps)-2, 0, -1)], "drill"]
-        if [step.get("part") for step in steps if isinstance(step, dict)] != expected:
+        expected = layout_parts(row["layout"], row["source_unit"]) or _construction_order(len(steps) - 2)
+        if [step.get("part") if isinstance(step, dict) else None for step in steps] != expected:
             raise ValueError("Invalid downstream-first construction order")
         positions = set()
         for step in steps:

@@ -26,7 +26,9 @@ lock through validation and the report: the read-only preflight checks the file
 before and after validation but cannot prevent changes by an uncooperative
 writer. It authenticates archive evidence relative to the real checkpoint path
 and refuses unfinished inner or outer work. The checkpoint must record
-completion of the expected target and all of its prerequisites.
+completion of the expected target and all of its prerequisites. Each dependent
+milestone must be recorded at or after its prerequisites. Milestones verified
+in the same observation can share a tick.
 Reconciliation must clear any retained `async_decision` pointer before
 completion, even if the recorded disposition is terminal. Coal and solid funding and capital investments must
 be released or reconciled. Funding can clear after the first paid component.
@@ -39,7 +41,15 @@ can draw from a paid wooden chest when the endpoint agrees on role, unit,
 entity type and position. Fuel corridors may serve steel furnaces. A fuel
 target that also serves as an input or output producer, successor or predecessor
 must be a stone furnace. Input and output layouts must identify the furnace
-recorded in the commitment or successor project. An ordinary input route
+recorded in the commitment or successor project. Newly planned native input
+layouts carry the belt count from the original steps. The preflight requires
+every planned belt, the inserter and the drill for both ordinary and successor
+routes. For older layout IDs, pass `input_observation=` with an independently
+obtained `GameSnapshot` from the verified native attachment under the existing
+lock and cutoff checks. Its session must match and its tick must be at or after
+the checkpoint tick. Its ready layout, furnace, paid receipts and entity
+identities must agree with the checkpoint. Stop without reporting completion
+if that evidence is unavailable. An ordinary input route
 requires both paid output-buffer components for the same source and
 furnace unit. Growth routes use their successor receipts for output
 ownership. Each input or output component role must name its furnace
