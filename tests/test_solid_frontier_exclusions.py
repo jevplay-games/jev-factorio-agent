@@ -659,7 +659,7 @@ def _capture_deferral(tmp_path, mode, *, unplaced=False):
         loop.persist_recoverable_blocks = True
         loop.provenance = {'code_revision': SOURCE}
     loop._refresh_goals = lambda observation: None
-    step = replace(gather.steps[0], parameters={'resource': 'iron-ore', 'quantity': 3})
+    step = replace(gather.steps[0], parameters={**gather.steps[0].parameters, 'quantity': 3})
     remaining = replace(gather, steps=(step,))
 
     def candidates(observation):
@@ -977,13 +977,17 @@ def test_capital_continuation_keeps_original_gather_budget(tmp_path):
                                          unit_number=None, products_baseline=None)
     execute = backend.execute
 
+    site = deepcopy(backend.state.factory['fair_resource_targets']['stone'])
+    lost = []
+
     def lose_ack(action, parameters):
-        assert (action, parameters) == ('factory_gather', {'resource': 'stone', 'quantity': 4})
+        lost.append((action, parameters))
         raise TimeoutError()
 
     initial = asdict(loop.memory)
     backend.execute = lose_ack
     rows = [loop.step(), loop.step()]
+    assert lost == [('factory_gather', {'resource': 'stone', 'quantity': 4, 'site': site})]
     backend.state.inventory['stone'] = 1
     rows.append(loop.step())
     receipt = rows[-1]['history'][-2]
@@ -993,7 +997,7 @@ def test_capital_continuation_keeps_original_gather_budget(tmp_path):
     backend.execute = execute
     rows.append(loop.step())
     assert rows[-1]['decision']['plan_id'] == key
-    assert backend.calls[-1] == ('factory_gather', {'resource': 'stone', 'quantity': 3})
+    assert backend.calls[-1] == ('factory_gather', {'resource': 'stone', 'quantity': 3, 'site': site})
     final = asdict(loop.memory)
     assert not funding_history_issues(initial, rows, final)
     record = rows[-1]
@@ -1035,6 +1039,48 @@ def test_ordinary_gather_recompiled_after_rejected_capital_keeps_base_budget(mon
 
     plans, _ = loop._work_candidates(state)
     assert [plan.id for plan in plans] == ([original.id] if failures == 1 else [])
+
+
+@pytest.mark.parametrize('resource', ['coal', 'iron-ore', 'copper-ore', 'stone'])
+def test_legacy_gather_replay_requires_the_recorded_site_and_quantity(tmp_path, resource):
+    from jev_factorio.planning.factory import FactoryPlanner
+    from jev_factorio.solid_funding_evidence import _dispatch_admitted, _gather_identity_matches
+    from test_factory import catalog, snapshot
+    from test_solid_funding_background_terminal import background_loop
+
+    _, backend = background_loop(tmp_path, target='rocket_launch')
+    state = backend.observe()
+    state.nearby_resources[resource] = 4
+    state.inventory[resource] = 1
+    state.factory['fair_resource_targets'][resource] = snapshot(
+        nearby_resources={resource: 4}).factory['fair_resource_targets'][resource]
+    plan = FactoryPlanner(catalog(), state, 'rocket_launch')._need(resource, 4)
+    record = {'state': asdict(state)}
+    legacy = replace(plan.steps[0], parameters={'resource': resource, 'quantity': 3})
+    original = fingerprint(asdict(legacy))
+
+    def replay(step):
+        selected = replace(plan, steps=(step,))
+        return (_gather_identity_matches(record, plan.id, selected, [], state.session_id, recompiled_capital=True),
+                _dispatch_admitted(step, record, plan.id, {}, plan=selected))
+
+    assert replay(plan.steps[0]) == (True, True)
+    assert replay(legacy) == (True, True)
+    assert _dispatch_admitted(legacy, record, plan.id + ':remainder-quantity:3', {})
+    assert not _dispatch_admitted(legacy, record, plan.id + ':remainder-quantity:2', {})
+    assert not _dispatch_admitted(legacy, record, 'missing-site', {})
+    assert not legacy.allowed(state) and fingerprint(asdict(legacy)) == original
+    wrong_quantity = replace(legacy, parameters={'resource': resource, 'quantity': 2})
+    assert replay(wrong_quantity) == (False, False)
+    wrong_site = deepcopy(plan.steps[0])
+    wrong_site.parameters['site']['position']['x'] += 1
+    assert replay(wrong_site) == (False, False)
+    factory = record['state']['factory']
+    factory['inventory_insertable'] = {resource: 2}
+    assert replay(legacy) == (False, False)
+    factory['inventory_insertable'][resource] = 3
+    factory['fair_resource_targets'][resource]['surface_index'] += 1
+    assert replay(legacy) == (False, False)
 
 
 def test_recompiled_gather_replay_current_and_legacy(tmp_path, monkeypatch):

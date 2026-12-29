@@ -7,6 +7,8 @@ from .state import GameSnapshot
 from . import launch_readiness
 from . import output_buffers, input_routes, production_sites, mining_outposts, successors, solid_routes, coal_supply
 
+SITE_BOUND_RESOURCES = ("wood", "coal", "iron-ore", "copper-ore", "stone")
+
 COMMAND_FIELDS = {
     **launch_readiness.COMMANDS,
     coal_supply.COMMAND: coal_supply.FIELDS,
@@ -64,16 +66,25 @@ def canonical_resource_site(site: object, resource: str) -> dict | None:
 
 
 def matches_planned_gather(parameters: dict, factory: dict | None) -> bool:
-    """Check planner fields and tree identity before any execution receipt is added."""
-    if parameters.get("resource") != "wood":
+    """Check planner fields and site identity before any execution receipt is added."""
+    resource = parameters.get("resource")
+    if resource not in SITE_BOUND_RESOURCES:
         return set(parameters) == COMMAND_FIELDS["factory_gather"]
     if (set(parameters) != {"resource", "quantity", "site"}
-            or type(parameters["quantity"]) is not int or parameters["quantity"] != 1):
+            or type(parameters["quantity"]) is not int
+            or not 1 <= parameters["quantity"] <= (1 if resource == "wood" else 200)):
         return False
     targets = factory.get("fair_resource_targets") if isinstance(factory, dict) else None
-    observed = targets.get("wood") if isinstance(targets, dict) else None
-    site = canonical_resource_site(parameters["site"], "wood")
-    return site is not None and site == canonical_resource_site(observed, "wood")
+    observed = targets.get(resource) if isinstance(targets, dict) else None
+    site = canonical_resource_site(parameters["site"], resource)
+    return site is not None and site == canonical_resource_site(observed, resource)
+
+
+def matches_recorded_gather(parameters: dict, factory: dict | None) -> bool:
+    """Reconstruct historical question bytes only; never admit an unbound step."""
+    if parameters.get("resource") != "wood" and set(parameters) == COMMAND_FIELDS["factory_gather"]:
+        return True
+    return matches_planned_gather(parameters, factory)
 
 
 def validate_command(action: str, parameters: dict) -> None:
@@ -98,17 +109,20 @@ def validate_command(action: str, parameters: dict) -> None:
     if action not in COMMAND_FIELDS or not isinstance(parameters, dict):
         raise ValueError("Unknown factory command")
     fields = set(parameters)
-    if action == 'factory_gather' and fields == {'resource', 'quantity', 'receipt'}:
+    if action == 'factory_gather' and 'receipt' in fields:
         if (parameters['resource'] != 'coal'
                 or not isinstance(parameters['receipt'], str)
                 or not 1 <= len(parameters['receipt']) <= 128
                 or not parameters['receipt'].isascii()
                 or not all(33 <= ord(char) <= 126 for char in parameters['receipt'])):
             raise ValueError('Journaled gather requires a bounded coal receipt')
-    elif action == 'factory_gather' and fields == {'resource', 'quantity', 'site'}:
-        if (parameters['resource'] != 'wood' or parameters['quantity'] != 1
-                or canonical_resource_site(parameters['site'], 'wood') is None):
-            raise ValueError('Bound gather requires one wood and a valid native site')
+        fields.remove('receipt')
+    if action == 'factory_gather' and fields == {'resource', 'quantity', 'site'}:
+        resource = parameters['resource']
+        if (resource not in SITE_BOUND_RESOURCES
+                or (resource == 'wood' and parameters['quantity'] != 1)
+                or canonical_resource_site(parameters['site'], resource) is None):
+            raise ValueError('Bound gather requires a matching native site and quantity')
     elif fields != COMMAND_FIELDS[action]:
         raise ValueError("Factory command fields do not match its contract")
     for key, value in parameters.items():
@@ -284,7 +298,9 @@ def allowed(action: str, parameters: dict, snapshot: GameSnapshot) -> bool:
         if not isinstance(headroom, dict):
             return False
         resource = parameters["resource"]
-        if resource == "wood" and not matches_planned_gather(parameters, factory):
+        # Receipt qualification is separate from the original planner fields.
+        planned = {k: v for k, v in parameters.items() if k != "receipt"}
+        if resource in SITE_BOUND_RESOURCES and not matches_planned_gather(planned, factory):
             return False
         if resource in headroom:
             count = headroom[resource]

@@ -451,51 +451,71 @@ def _capital_gather_bound(snapshot, plan_id, marker, investment):
             and _tick(marker['observed_tick']) and marker['observed_tick'] <= snapshot.tick)
 
 
-def _gather_identity_matches(record, plan_id, selected, history, session_id, *,
-                             deferred=False, legacy_background=False, late_capital=False,
-                             recompiled_capital=False):
-    """Recover the base gather before accepting its failure-budget identity."""
-    from .planning.decision_support import _position
+def _observed_gather(snapshot: GameSnapshot, plan_id: str, *, deferred=False) -> tuple[str, Step] | None:
+    """Rebuild the site-bound step and base ID from the same recorded observation."""
     from .planning.factory import FactoryPlanner
-    from .planning.gather_remainder import gather_remainder_plan
-    from .skills import Plan
     from .factory_contract import canonical_resource_site
 
-    snapshot = GameSnapshot(**record['state'])
     prefix, marker, tail = plan_id.rpartition('factory:factory_gather:')
     match = re.match(r'(wood|coal|iron-ore|copper-ore|stone):target:([1-9][0-9]*):site:', tail)
     if not marker or not match or (deferred and prefix):
-        return False
+        return None
     resource, target_text = match.groups()
     target = int(target_text)
     carried = snapshot.inventory.get(resource, 0)
     if (type(carried) is not int or carried < 0
             or not 0 < target - carried <= (1 if resource == 'wood' else 50)):
-        return False
+        return None
     planner = FactoryPlanner.__new__(FactoryPlanner)
     planner.factory = snapshot.factory
     identity = planner._fair_resource_identity(resource, target)
     if identity is None:
+        return None
+    site = canonical_resource_site(snapshot.factory['fair_resource_targets'][resource], resource)
+    if site is None:
+        return None
+    parameters = {'resource': resource, 'quantity': target - carried, 'site': site}
+    return prefix + marker + identity, Step('factory_gather', 'inventory', resource, target, parameters=parameters)
+
+
+def _legacy_site_gather(step: Step) -> bool:
+    # V39 coal, ore and stone steps carried the site in the ID only.
+    return (step.action == 'factory_gather' and set(step.parameters) == {'resource', 'quantity'}
+            and step.parameters['resource'] in ('coal', 'iron-ore', 'copper-ore', 'stone'))
+
+
+def _recorded_gather_matches(recorded: Step, expected: Step) -> bool:
+    parameters = expected.parameters
+    if _legacy_site_gather(recorded):
+        parameters = {'resource': expected.item, 'quantity': parameters['quantity']}
+    return (recorded.action == expected.action and recorded.item == expected.item
+            and recorded.effect == expected.effect and _same(recorded.threshold, expected.threshold)
+            and _same(recorded.parameters, parameters))
+
+
+def _gather_identity_matches(record, plan_id, selected, history, session_id, *,
+                             deferred=False, legacy_background=False, late_capital=False,
+                             recompiled_capital=False):
+    """Recover the base gather before accepting its failure-budget identity."""
+    from .planning.decision_support import _position
+    from .planning.gather_remainder import gather_remainder_plan
+    from .skills import Plan
+
+    snapshot = GameSnapshot(**record['state'])
+    observed = _observed_gather(snapshot, plan_id, deferred=deferred)
+    if observed is None:
         return False
-    site = snapshot.factory['fair_resource_targets'][resource]
-    parameters = {'resource': resource, 'quantity': target - carried}
-    if resource == 'wood':
-        parameters['site'] = canonical_resource_site(site, resource)
-        if parameters['site'] is None:
-            return False
-    step = Step('factory_gather', 'inventory', resource, target, parameters=parameters)
+    base_id, step = observed
+    resource = step.item
     if deferred:
+        site = snapshot.factory['fair_resource_targets'][resource]
         if (not selected.steps or resource == selected.steps[0].item
                 or not step.allowed(snapshot) or step.satisfied(snapshot)
                 or _position(snapshot.player_position) is None or _position(site['position']) is None):
             return False
-    base_id = prefix + marker + identity
     gather = Plan(base_id, selected.goal, 'Gather', (step,))
     if plan_id == selected.id:
-        if (len(selected.steps) != 1 or selected.steps[0].action != step.action
-                or selected.steps[0].item != resource or selected.steps[0].effect != step.effect
-                or not _same(selected.steps[0].threshold, target)
-                or not _same(selected.steps[0].parameters, step.parameters)):
+        if len(selected.steps) != 1 or not _recorded_gather_matches(selected.steps[0], step):
             return False
         gather = replace(selected, id=base_id)
     if late_capital or recompiled_capital:
@@ -1222,6 +1242,18 @@ def _dispatch_admitted(step: Step, record: dict, owner: str, reservations: dict,
             or not _capital_gather_bound(snapshot, plan.id, (plan.materials or {}).get('capital_investment'), investment)
             or not _gather_identity_matches(record, plan.id, plan, [], snapshot.session_id, late_capital=True)):
         return False
+    if _legacy_site_gather(step):
+        # Only this read-only replay may reconstruct a legacy admission. The
+        # original ID must name this site, even outside a capital frontier.
+        observed = _observed_gather(snapshot, owner)
+        if observed is None:
+            return False
+        base_id, expected = observed
+        quantity = expected.parameters['quantity']
+        if (owner not in (base_id, f'{base_id}:remainder-quantity:{quantity}')
+                or not _recorded_gather_matches(step, expected)):
+            return False
+        step = replace(step, parameters=expected.parameters)
     if (job is not None and not job.permits(step) or not step.allowed(snapshot)
             or step.action == 'factory_place' and
                str((step.parameters or {}).get('role', '')).startswith('capacity:')):

@@ -45,7 +45,8 @@ def test_forecast_does_not_inflate_immediate_raw_requirement(have, expected):
     state.inventory['iron-ore'] = have
     planner.focus = ('iron-plate', 20)
     step = planner._need('iron-ore', 20).steps[0]
-    assert step.parameters == {'resource': 'iron-ore', 'quantity': expected}
+    assert step.parameters == {'resource': 'iron-ore', 'quantity': expected,
+                               'site': state.factory['fair_resource_targets']['iron-ore']}
     assert step.threshold == 20 and 'site:' in planner._need('iron-ore', 20).id
     assert planner.raw_targets['iron-ore'] == 300
 

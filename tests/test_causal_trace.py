@@ -358,7 +358,8 @@ def test_request_budget_retains_generated_and_actually_offered_candidates(monkey
 
 def test_factory_execute_parameters_and_verifier_are_unchanged(monkeypatch):
     import jev_factorio.controller as controller
-    parameters = {"resource": "coal", "quantity": 5}
+    site = {"name": "coal", "surface_index": 1, "position": {"x": 1, "y": 2}}
+    parameters = {"resource": "coal", "quantity": 5, "site": site}
     step = Step("factory_gather", "inventory", "coal", 5, parameters=parameters)
     plan = Plan("gather", "stockpile_fuel", "Gather coal", (step,))
     monkeypatch.setattr(controller, "compile_plans", lambda *args: ([plan], ""))
@@ -366,7 +367,8 @@ def test_factory_execute_parameters_and_verifier_are_unchanged(monkeypatch):
     class FactoryBackend(Backend):
         def observe(self):
             snapshot = super().observe()
-            snapshot.factory = {"player_connected": True, "player_bound": True}
+            snapshot.factory = {"player_connected": True, "player_bound": True,
+                                "fair_resource_targets": {"coal": site}}
             return snapshot
 
         def execute(self, action, received):

@@ -13,7 +13,7 @@ from dataclasses import asdict, replace
 
 from .scheduling import (RAW_TICKS_PER_ITEM, SAFETY_TICKS, SERVICE_TICKS,
                          TRAVEL_TICKS_PER_TILE, research_schedule)
-from ..factory_contract import matches_planned_gather
+from ..factory_contract import SITE_BOUND_RESOURCES, matches_planned_gather
 from ..production_sites import sources as production_site_sources
 from ..input_routes import sources as input_route_sources
 from ..mining_outposts import (PARTS as OUTPOST_PARTS,
@@ -2415,7 +2415,7 @@ def _direct_alternative_parent_demand_start_evidence(
             or any(not isinstance(item, str) or not item for item in request_path)
             or request_path[0] != local_item or request_path[-1] != request_resource
             or resource != request_resource or step.item != resource
-            or step.effect != 'inventory' or set(parameters) != {'resource', 'quantity'}
+            or step.effect != 'inventory' or not matches_planned_gather(parameters, snapshot.factory)
             or type(current_inventory) is not int or current_inventory < 0
             or type(quantity) is not int or not 1 <= quantity <= 50
             or type(step.threshold) is not int
@@ -3364,7 +3364,7 @@ def qualified_craft_demand(plan, facts, row):
 
 def _planned_gather_site(factory, parameters):
     resource = parameters.get('resource')
-    if resource == 'wood' and not matches_planned_gather(parameters, factory):
+    if resource in SITE_BOUND_RESOURCES and not matches_planned_gather(parameters, factory):
         return {}
     targets = factory.get('fair_resource_targets')
     site = targets.get(resource) if isinstance(targets, dict) else None
@@ -4325,7 +4325,9 @@ def add_current_raw_bill_evidence(snapshot, catalog, plans, rows):
                 or local.get('ultimate_goal') != plan.goal
                 or type(current) is not int or current < 0
                 or type(step.threshold) is not int or step.threshold <= current
-                or (step.parameters or {}) != {'resource': step.item, 'quantity': step.threshold-current}
+                or not matches_planned_gather(step.parameters or {}, snapshot.factory)
+                or step.parameters.get('resource') != step.item
+                or step.parameters.get('quantity') != step.threshold - current
                 or start.get('observed_tick') != snapshot.tick
                 or start.get('session_id') != snapshot.session_id
                 or start.get('resource_inventory_now') != current

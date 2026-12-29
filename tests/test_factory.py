@@ -1337,7 +1337,8 @@ def test_partial_gather_scopes_only_the_proven_remainder_and_preserves_budgets(t
     ))
     record = controller.step()
     assert record["verified"] is True
-    assert actions == [("factory_gather", {"resource": "iron-ore", "quantity": 1})]
+    assert actions == [("factory_gather", {"resource": "iron-ore", "quantity": 1,
+                                           "site": state.factory["fair_resource_targets"]["iron-ore"]})]
     assert controller.memory.failures == {original.id: 2}
     assert any(event.get("plan") == original.id + ":remainder-quantity:1"
                for event in controller.memory.history if event["kind"] == "plan_committed")
@@ -1370,7 +1371,8 @@ def test_factory_scheduling_modes_scope_the_same_proven_remainder(monkeypatch, s
     plans, blocker = controller._compile_candidates(state)
     assert not blocker
     assert plans[0].id == original.id + ":remainder-quantity:1"
-    assert plans[0].steps[0].parameters == {"resource": "iron-ore", "quantity": 1}
+    assert plans[0].steps[0].parameters == {"resource": "iron-ore", "quantity": 1,
+                                            "site": state.factory["fair_resource_targets"]["iron-ore"]}
 
 
 @pytest.mark.parametrize("change", [

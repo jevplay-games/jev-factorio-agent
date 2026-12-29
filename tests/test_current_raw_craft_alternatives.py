@@ -32,7 +32,8 @@ def test_small_current_deficit_is_independent_and_preserves_craft_inputs(kind):
     assert plans[0].steps[0].action == 'factory_craft'
     assert plans[0].steps[0].costs == {'stone': 5}
     gather = plans[1]
-    assert gather.steps[0].parameters == {'resource': 'copper-ore', 'quantity': 5}
+    assert gather.steps[0].parameters == {'resource': 'copper-ore', 'quantity': 5,
+                                          'site': state.factory['fair_resource_targets']['copper-ore']}
     assert not gather.steps[0].costs
     assert gather.materials['work_intent']['scope'] == 'immediate'
     assert gather.materials['raw_prerequisite']['planner_item_path'] == ['lab', 'copper-plate', 'copper-ore']

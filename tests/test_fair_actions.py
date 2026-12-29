@@ -769,7 +769,7 @@ def test_identity_bound_insert_rejects_replaced_entity_before_payment(fair_runti
     ''')
 
 
-def _bound_wood_runtime(fair_runtime, monkeypatch):
+def _bound_mining_runtime(fair_runtime, monkeypatch, item="wood"):
     """Run the emitted RCON Lua against the installed production fair asset."""
     import json
     import sys
@@ -802,7 +802,12 @@ def _bound_wood_runtime(fair_runtime, monkeypatch):
         resource.unit_number = nil
         surface.find_non_colliding_position = function(_, position) return position end
     ''')
+    if item != "wood":
+        runtime.globals().item = item
+        runtime.execute('resource.name = item; resource.type = "resource"; resource.amount = 100')
     fair = object.__new__(FairActions)
+    fair.backend = types.SimpleNamespace(_gather_epoch={"session_id": "session", "actor_unit": 9})
+    runtime.execute('storage.jev_session_id = "session"')
     commands, walks, mines = [], [], []
 
     def command(script):
@@ -816,8 +821,12 @@ def _bound_wood_runtime(fair_runtime, monkeypatch):
 
     def wait():
         mines.append(True)
-        runtime.execute("quantities.wood = (quantities.wood or 0) + 1; handlers[1]{}")
-        return {"gained": 1}
+        runtime.execute("""
+            local job = storage.fair.job
+            quantities[job.item] = (quantities[job.item] or 0) + job.quantity
+            handlers[1]{}
+        """)
+        return {"gained": runtime.eval("storage.fair.job.quantity")}
 
     monkeypatch.setattr(fair, "command", command)
     monkeypatch.setattr(fair, "move_to", move)
@@ -827,7 +836,7 @@ def _bound_wood_runtime(fair_runtime, monkeypatch):
 
 @pytest.mark.parametrize("control", ["neighbor", "obscured", "missing", "invalid", "surface", "name"])
 def test_bound_wood_rejects_before_walk_or_mine(fair_runtime, monkeypatch, control):
-    fair, Position, commands, walks, mines = _bound_wood_runtime(fair_runtime, monkeypatch)
+    fair, Position, commands, walks, mines = _bound_mining_runtime(fair_runtime, monkeypatch)
     changes = {
         "neighbor": "resource.position.x = 2.5",
         "obscured": "player.update_selected_entity = function() player.selected = {} end",
@@ -848,7 +857,7 @@ def test_bound_wood_rejects_before_walk_or_mine(fair_runtime, monkeypatch, contr
 
 @pytest.mark.parametrize("reachable", [True, False])
 def test_bound_wood_mines_retained_tree(fair_runtime, monkeypatch, reachable):
-    fair, Position, commands, walks, mines = _bound_wood_runtime(fair_runtime, monkeypatch)
+    fair, Position, commands, walks, mines = _bound_mining_runtime(fair_runtime, monkeypatch)
     fair_runtime.globals().reachable = reachable
     assert fair.harvest_bound_wood("tree-01", 1, Position(2, 0), 1) == 1
     assert len(walks) == (0 if reachable else 1)
@@ -858,7 +867,7 @@ def test_bound_wood_mines_retained_tree(fair_runtime, monkeypatch, reachable):
 
 
 def test_bound_wood_rejects_same_site_replacement_during_walk(fair_runtime, monkeypatch):
-    fair, Position, commands, walks, mines = _bound_wood_runtime(fair_runtime, monkeypatch)
+    fair, Position, commands, walks, mines = _bound_mining_runtime(fair_runtime, monkeypatch)
     fair_runtime.execute("reachable = false")
 
     def replace(position):
@@ -880,7 +889,7 @@ def test_bound_wood_rejects_same_site_replacement_during_walk(fair_runtime, monk
 @pytest.mark.parametrize("name,surface,quantity", [("", 1, 1), ("tree-01", 0, 1),
                                                        ("tree-01", True, 1), ("tree-01", 1, 2)])
 def test_bound_wood_invalid_input_has_no_native_command(fair_runtime, monkeypatch, name, surface, quantity):
-    fair, Position, commands, walks, mines = _bound_wood_runtime(fair_runtime, monkeypatch)
+    fair, Position, commands, walks, mines = _bound_mining_runtime(fair_runtime, monkeypatch)
     with pytest.raises(ValueError):
         fair.harvest_bound_wood(name, surface, Position(2, 0), quantity)
     assert not commands and not walks and not mines
@@ -894,7 +903,7 @@ def test_bound_wood_invalid_input_has_no_native_command(fair_runtime, monkeypatc
                    position={x=2,y=0}}''',
 ])
 def test_bound_wood_rechecks_actor_reach_selection_and_identity_after_walk(fair_runtime, monkeypatch, change):
-    fair, Position, commands, walks, mines = _bound_wood_runtime(fair_runtime, monkeypatch)
+    fair, Position, commands, walks, mines = _bound_mining_runtime(fair_runtime, monkeypatch)
     fair_runtime.execute("reachable = false")
 
     def move(position):
@@ -910,10 +919,91 @@ def test_bound_wood_rechecks_actor_reach_selection_and_identity_after_walk(fair_
 
 
 def test_bound_wood_accepts_equivalent_replacement_before_token(fair_runtime, monkeypatch):
-    fair, Position, commands, walks, mines = _bound_wood_runtime(fair_runtime, monkeypatch)
+    fair, Position, commands, walks, mines = _bound_mining_runtime(fair_runtime, monkeypatch)
     fair_runtime.execute('''
         resource = {valid=true,minable=true,name="tree-01",type="tree",surface=surface,
                     position={x=2,y=0}}
     ''')
     assert fair.harvest_bound_wood("tree-01", 1, Position(2, 0), 1) == 1
     assert not walks and mines == [True]
+
+
+def _dispatch_bound_resource(fair, position, item, quantity):
+    from types import SimpleNamespace
+    from jev_factorio.backends.native_factory import NativeFactory
+
+    factory = object.__new__(NativeFactory)
+    factory.backend = SimpleNamespace(_tools=None, _fair=fair, _resources={item: position})
+    return factory.execute("factory_gather", {
+        "resource": item, "quantity": quantity,
+        "site": {"name": item, "surface_index": 1, "position": {"x": 2, "y": 0}},
+    })
+
+
+@pytest.mark.parametrize("item", ["coal", "iron-ore", "copper-ore", "stone"])
+@pytest.mark.parametrize("reachable", [True, False])
+def test_bound_resource_uses_exact_quantity_and_same_site_before_token(fair_runtime, monkeypatch, item, reachable):
+    fair, Position, commands, walks, mines = _bound_mining_runtime(fair_runtime, monkeypatch, item)
+    fair_runtime.globals().reachable = reachable
+    fair_runtime.execute('''
+        resource = {valid=true,minable=true,name=item,type="resource",amount=100,
+                    surface=surface,position={x=2,y=0}}
+    ''')
+    assert _dispatch_bound_resource(fair, Position(2, 0), item, 17) == f"Harvested 17 {item}"
+    assert len(walks) == int(not reachable) and mines == [True]
+    assert len(commands) == 2
+    assert fair_runtime.eval("storage.fair.job.entity == resource and quantities[item] == 17")
+
+
+@pytest.mark.parametrize("change", [
+    "resource.position.x = 2.5", "resource.valid = false", "resource.minable = false",
+    "resource.amount = 0", "surface.index = 2", 'resource.name = "copper-ore"',
+    'resource.type = "tree"', "surface.find_entities_filtered = function() return {} end",
+    "player.update_selected_entity = function() player.selected = {} end",
+    "storage.coal_supply = {resource_reserved = function() return true end}",
+    "player.character = {valid=true,unit_number=10}", "storage.jev_player_index = 2",
+])
+def test_bound_resource_refuses_before_walking_or_mining(fair_runtime, monkeypatch, change):
+    fair, Position, commands, walks, mines = _bound_mining_runtime(fair_runtime, monkeypatch, "iron-ore")
+    fair_runtime.execute("reachable = false; " + change)
+    with pytest.raises(pytest.importorskip("lupa.lua54").LuaError):
+        _dispatch_bound_resource(fair, Position(2, 0), "iron-ore", 5)
+    assert len(commands) == 1 and not walks and not mines
+    assert fair_runtime.eval("storage.fair.job == nil and not quantities[item]")
+    assert fair_runtime.eval("not player.walking_state.walking and not player.mining_state.mining")
+
+
+@pytest.mark.parametrize("change", [
+    'resource = {valid=true,minable=true,name=item,type="resource",amount=100,surface=surface,position={x=2,y=0}}',
+    "resource.position.y = 0.25", "resource.valid = false", "reachable = false",
+    "player.character = {valid=true,unit_number=10}",
+    "player.update_selected_entity = function() player.selected = {} end",
+    "storage.coal_supply = {resource_reserved = function() return true end}",
+])
+def test_bound_stone_rechecks_after_walk(fair_runtime, monkeypatch, change):
+    fair, Position, commands, walks, mines = _bound_mining_runtime(fair_runtime, monkeypatch, "stone")
+    fair_runtime.execute("reachable = false")
+
+    def move(position):
+        walks.append(position)
+        fair_runtime.execute("reachable = true; " + change)
+
+    monkeypatch.setattr(fair, "move_to", move)
+    with pytest.raises(pytest.importorskip("lupa.lua54").LuaError):
+        _dispatch_bound_resource(fair, Position(2, 0), "stone", 5)
+    assert len(walks) == 1 and not mines and len(commands) == 2
+    assert fair_runtime.eval("not player.mining_state.mining and not quantities[item]")
+
+
+def test_depletion_does_not_retarget_bound_ore(fair_runtime, monkeypatch):
+    fair, Position, commands, walks, mines = _bound_mining_runtime(fair_runtime, monkeypatch, "iron-ore")
+
+    def depleted():
+        fair_runtime.execute('quantities[item] = 2; resource.valid = false; handlers[1]{}')
+        raise RuntimeError(fair_runtime.eval('storage.fair.job.error'))
+
+    monkeypatch.setattr(fair, "wait", depleted)
+    with pytest.raises(RuntimeError, match="Resource depleted"):
+        _dispatch_bound_resource(fair, Position(2, 0), "iron-ore", 5)
+    assert len(commands) == 2 and not walks
+    assert fair_runtime.eval("quantities[item] == 2 and not player.mining_state.mining")

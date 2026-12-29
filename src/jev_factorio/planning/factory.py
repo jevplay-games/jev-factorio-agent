@@ -10,12 +10,12 @@ import math
 from copy import deepcopy
 from dataclasses import asdict, replace
 
-from ..factory_contract import canonical_resource_site, connected
+from ..factory_contract import SITE_BOUND_RESOURCES, canonical_resource_site, connected
 from ..skills import Plan, Step, compile_plans
 from ..state import GameSnapshot
 from .catalog import Catalog
 
-RAW_ITEMS = {"coal", "iron-ore", "copper-ore", "stone", "wood"}
+RAW_ITEMS = set(SITE_BOUND_RESOURCES)
 
 
 MAX_RECIPE_UNITS = 2**31 - 1
@@ -126,26 +126,9 @@ class FactoryPlanner:
         """Bind failures to a native resource site, including any replacement there."""
         targets = self.factory.get("fair_resource_targets")
         evidence = targets.get(item) if isinstance(targets, dict) else None
-        if not isinstance(evidence, dict):
+        site = canonical_resource_site(evidence, item)
+        if site is None:
             return None
-        name, surface_index = evidence.get("name"), evidence.get("surface_index")
-        position = evidence.get("position")
-        if (not isinstance(name, str) or not name.strip()
-                or (item != "wood" and name != item)
-                or type(surface_index) is not int or surface_index <= 0
-                or not isinstance(position, dict)):
-            return None
-        coordinates = [position.get(axis) for axis in ("x", "y")]
-        if any(type(value) not in {int, float} or not math.isfinite(value)
-               for value in coordinates):
-            return None
-        site = {
-            "name": name, "surface_index": surface_index,
-            "position": {
-                axis: float(value) if value else 0.0
-                for axis, value in zip(("x", "y"), coordinates)
-            },
-        }
         identity = json.dumps(site, sort_keys=True, separators=(",", ":"), allow_nan=False)
         return f"{item}:target:{target}:site:{identity}"
 
@@ -268,16 +251,15 @@ class FactoryPlanner:
             target = have + quantity
             targets = self.factory.get("fair_resource_targets")
             evidence = targets.get(item) if isinstance(targets, dict) else None
-            site = canonical_resource_site(evidence, item) if item == "wood" else None
-            if item == "wood" and site is None:
+            site = canonical_resource_site(evidence, item)
+            if site is None:
                 return self._explore(item)
             identity = self._fair_resource_identity(item, target)
             if identity is None:
                 return self._explore(item)
             plan = self._plan(
                 "factory_gather", "inventory", item, target,
-                parameters={"resource": item, "quantity": quantity,
-                            **({"site": site} if item == "wood" else {})}, timeout=18000,
+                parameters={"resource": item, "quantity": quantity, "site": site}, timeout=18000,
                 description=f"Gather {quantity} observed {item}; inventory target {target}",
                 identity=identity,
             )

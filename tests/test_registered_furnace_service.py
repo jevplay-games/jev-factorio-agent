@@ -44,7 +44,8 @@ def test_empty_registered_furnace_uses_existing_five_coal_service():
     snapshot, catalog = native()
     planner = ReadyWorkPlanner(catalog, snapshot, 'rocket_launch')
     plan = planner._fuel(ROLE, ('item:steel-plate',))
-    assert plan.steps[0].parameters == {'resource': 'coal', 'quantity': 5}
+    assert plan.steps[0].parameters == {'resource': 'coal', 'quantity': 5,
+                                        'site': snapshot.factory['fair_resource_targets']['coal']}
     assert plan.materials['fuel_service']['consumers'] == [
         {'role': ROLE, 'fuel': 0, 'target': 5, 'deficit': 5, 'insertable': None}]
     assert plan.materials['fuel_service']['reserve'] == 0

@@ -10,11 +10,14 @@ from test_buffer_component_demand import captured, context
 from test_two_stage_decision import Client, SOURCE
 
 
-def frontier():
+def frontier(*, legacy=True):
     snapshot, catalog, loop = captured('native-v39-outpost-objective.json')
     plans, state = context(snapshot, catalog, loop)
     parent = next(p for p in plans if p.steps[0].action == 'factory_outpost_build')
     gather = next(p for p in plans if p.steps[0].item == 'copper-ore')
+    if legacy:
+        # V39 replay predates site-bound ore steps; retain its original request bytes.
+        del gather.steps[0].parameters['site']
     return snapshot, loop, state, parent, gather
 
 

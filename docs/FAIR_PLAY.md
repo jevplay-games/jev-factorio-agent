@@ -8,7 +8,8 @@ shortcuts.
 - Walking uses the original bound LuaPlayer, the engine pathfinder, and
   `walking_state` on actual game ticks. It does not relocate the character.
 - Mining selects the native resource and holds `mining_state`; inventory gains
-  must come from the engine. Depleted targets can be approached and replaced.
+  must come from the engine. Only unbound harvests can switch depleted targets
+  within one request.
   Reachable resources are mined in place; otherwise the walking approach is on
   the actor-facing side rather than beyond the resource. Raw-resource gather
   budgets use the observed surface, prototype, exact position and inventory
@@ -26,7 +27,8 @@ shortcuts.
   selection before walking. After walking, the existing `begin_mine` checks the
   retained LuaEntity, actor, surface, reach, and cursor selection again. A
   replacement after token acquisition is refused even at the same site.
-  Factory dispatch must supply the authorized site to this API; the ordinary
+  Factory ore and stone gathers also retain a single selectable, nondepleted
+  resource at the planned site for the requested batch. The ordinary
   unbound harvest path remains available for existing callers.
 - Bounded exploration can inspect the terrain it already generated to discover
   a candidate resource. That read-only discovery does not select a cursor

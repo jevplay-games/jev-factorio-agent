@@ -238,7 +238,8 @@ def test_native_stocked_furnace_can_gather_ore_for_its_outpost_drill_kit():
     assert plan.steps[0].action == 'factory_gather'
     # The independent drill kit currently needs five plates, so it gathers
     # five paid ore first; it does not pre-gather the outer ten-plate demand.
-    assert plan.steps[0].parameters == {'resource': 'iron-ore', 'quantity': 5}
+    assert plan.steps[0].parameters == {'resource': 'iron-ore', 'quantity': 5,
+                                        'site': state.factory['fair_resource_targets']['iron-ore']}
     assert plan.steps[0].allowed(state)
     assert state == before
 
@@ -253,7 +254,8 @@ def test_native_36_of_50_steam_trigger_prefers_direct_ore_input_over_proposed_ou
     assert state.inventory['iron-ore'] == 3
     assert state.factory['entities']['recipe:iron-plate']['input'] == {}
     assert plan.steps[0].action == 'factory_gather'
-    assert plan.steps[0].parameters == {'resource': 'iron-ore', 'quantity': 11}
+    assert plan.steps[0].parameters == {'resource': 'iron-ore', 'quantity': 11,
+                                        'site': state.factory['fair_resource_targets']['iron-ore']}
     assert 'outpost_kit_prerequisite' not in plan.materials
     trigger = plan.materials['native_research_trigger']
     assert trigger['technology'] == 'steam-power'
@@ -1473,7 +1475,8 @@ def test_native_direct_alternative_retains_current_parent_demand_without_payoff_
     assert len(plans) == 2 and plans[0].id == primary.id
     parent, direct = plans
     assert direct.steps[0].action == 'factory_gather'
-    assert direct.steps[0].parameters == {'resource': 'iron-ore', 'quantity': 41}
+    assert direct.steps[0].parameters == {'resource': 'iron-ore', 'quantity': 41,
+                                          'site': state.factory['fair_resource_targets']['iron-ore']}
     assert direct.materials['local_objective'] == parent.materials['local_objective']
 
     row = candidate_evidence(state, data, plans)[direct.id]

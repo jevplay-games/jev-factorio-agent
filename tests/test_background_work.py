@@ -108,7 +108,8 @@ class ScenarioLoop(BackgroundWorkLoop):
             have = current.inventory.get("iron-ore", 0)
             return [Plan("gather-iron", self.memory.active_goal, "Independent ore", (
                 Step("factory_gather", "inventory", "iron-ore", have + 5,
-                     parameters={"resource": "iron-ore", "quantity": 5}),
+                     parameters={"resource": "iron-ore", "quantity": 5,
+                                 "site": current.factory["fair_resource_targets"]["iron-ore"]}),
             ))], ""
         plan = Plan("craft-science", self.memory.active_goal, "Craft ten science", (
             Step("factory_craft", "inventory", "automation-science-pack", 10,

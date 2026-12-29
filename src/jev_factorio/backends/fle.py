@@ -250,10 +250,13 @@ class FleBackend:
             from ..observation import profile_backend
             with profile_backend(self):
                 native = self._coherent_observer()
-                if native is not None:
-                    return self._observe_coherent(native)
-                return self._observe_legacy()
-        return self._observe_legacy()
+                snapshot = self._observe_coherent(native) if native is not None else self._observe_legacy()
+        else:
+            snapshot = self._observe_legacy()
+        # Publish the actor epoch only after the entire observation was accepted.
+        runtime = snapshot.factory.get("acceptance_runtime", {})
+        self._gather_epoch = {"session_id": snapshot.session_id, "actor_unit": runtime.get("actor_unit")}
+        return snapshot
 
     def _coherent_observer(self) -> ObservedFactory | None:
         from .observed_factory import ObservedFactory

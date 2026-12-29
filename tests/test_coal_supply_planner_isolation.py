@@ -56,7 +56,8 @@ def test_manual_service_gathers_instead_of_selecting_a_forbidden_single_pickup(k
     state = stocked_network(target=target)
     plan = kind(native_catalog(), state, 'iron_smelting')._need('coal', 8)
     assert plan.steps[0].action == 'factory_gather'
-    assert plan.steps[0].parameters == {'resource': 'coal', 'quantity': 8}
+    assert plan.steps[0].parameters == {'resource': 'coal', 'quantity': 8,
+                                        'site': state.factory['fair_resource_targets']['coal']}
 
 
 def test_ready_work_horizon_does_not_treat_dedicated_source_as_paid_general_supply():
@@ -200,7 +201,8 @@ def test_composed_controller_fuels_unserved_demand_without_unlocking_the_network
         record = resumed.step()
         loop = resumed
     assert record['verified'], record
-    assert backend.calls[-1] == ('factory_gather', {'resource': 'coal', 'quantity': 8})
+    assert backend.calls[-1] == ('factory_gather', {
+        'resource': 'coal', 'quantity': 8, 'site': backend.state.factory['fair_resource_targets']['coal']})
     assert len(backend.calls) == count + 1  # No repeated gather after a lost reply.
     assert backend.state.inventory['coal'] == 8
     assert backend.state.factory['entities']['coal:alpha:chest']['output']['coal'] == 20
