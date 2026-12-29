@@ -252,6 +252,13 @@ class ProgressMonitor:
         elif action in {"observe", "verify", "idle", "factory_wait"}:
             activity = "waiting"
         complete = elapsed >= self.window
+        science_stalled = (
+            complete and science_consumed is not None and science_consumed <= 0
+            and all(
+                isinstance(row["research"], str) and row["research"].strip()
+                for row in self.history
+            )
+        )
         self.last_report = {"schema": 1, "window_seconds": self.window,
             "elapsed_seconds": elapsed, "window_complete": complete,
             "scope": "current_process_session_rolling_window", "activity": activity,
@@ -266,7 +273,7 @@ class ProgressMonitor:
             "no_research_progress_alert": complete and bool(research) and not research_progress
                 and research_known,
             "no_material_progress_alert": complete and material is not None and not any(v > 0 for v in material.values()),
-            "no_science_consumption_alert": complete and bool(research) and science_consumed is not None and science_consumed <= 0,
+            "no_science_consumption_alert": science_stalled,
             "counter_epoch_reset": bool(reset), "native_victory": snapshot.victory is True and snapshot.world_kind == "fle"
             and snapshot.victory_source == "native:base-game-rocket-launch"}
         return deepcopy(self.last_report)
