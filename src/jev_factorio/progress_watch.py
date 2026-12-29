@@ -333,15 +333,15 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
     prior = previous if previous.get('session_id') == session_id else {}
     prior_at = prior.get('at')
     valid_prior_at = number(prior_at) and prior_at >= 0
+    clock_regressed = valid_prior_at and now + 2 < prior_at
     prior_tick, prior_stamp = prior.get('progress_tick'), prior.get('last_progress_at')
     # A poll before any verified work writes two explicit nulls.
     empty_watermark = ('progress_tick' in prior and 'last_progress_at' in prior
                        and prior_tick is None and prior_stamp is None)
     prior_tick = prior_tick if progress_tick(prior_tick) else None
     clock_reason = 'monitor clock regressed'
-    # The first rollback can leave a previously observed completion in the
-    # future. Keep it across further rollback polls, but do not credit it yet.
-    # A delayed restart cannot establish when a saved completion was observable.
+    # A rollback can leave retained evidence ahead of the current poll. Keep
+    # the earlier poll as its bound while the clock catches up.
     rollback = prior.get('rollback_at')
     valid_rollback = number(rollback) and rollback >= 0
     reference_at = prior_at if valid_prior_at else None
@@ -367,19 +367,30 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
               'automatic_recovery_allowed': False, 'craft_progress': None,
               'research_progress': None, 'smelting_progress': None}
     prior_status = prior.get('status')
-    since = prior.get('blocked_since')
+    displayed_since = prior.get('blocked_since')
     if prior_status in ('blocked', 'uncertain', 'crafting', 'researching', 'smelting'):
-        valid_episode = valid_prior_at and number(since) and 0 <= since <= min(prior_at, now)
+        valid_display = (valid_prior_at and number(displayed_since)
+                         and 0 <= displayed_since <= prior_at)
     else:
-        valid_episode = since is None and (
+        valid_display = displayed_since is None and (
             'status' not in prior or prior_status in
             ('unknown', 'progressing', 'no_progress', 'stopped', 'completed'))
-    if prior and (not valid_prior_at or invalid_stamp or not valid_episode
+    # Older states stored the episode only in the displayed classification.
+    since = prior.get('accepted_blocked_since', displayed_since)
+    if 'accepted_blocked_since' in prior:
+        valid_episode = since is None or (number(since) and reference_at is not None
+                                         and 0 <= since <= reference_at)
+    else:
+        valid_episode = valid_display and (since is None or since <= now or clock_regressed)
+    if not valid_episode:
+        since = None
+    result['accepted_blocked_since'] = since
+    if prior and (not valid_prior_at or invalid_stamp or not valid_display or not valid_episode
                   or ('rollback_at' in prior and not valid_rollback)
                   or (prior_tick is None and not empty_watermark)
                   or type(rejected) is not bool):
         result['state_error'] = 'Jev warning: invalid stored state'
-    if future_prior_stamp:
+    if future_prior_stamp or (reference_at is not None and now < reference_at):
         result['rollback_at'] = reference_at
     if rejected_stamp:
         result['rejected_progress_time'] = True
@@ -389,7 +400,8 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
     # Rejected polls keep the last accepted native observation time. Older
     # states and accepted polls use the monitor poll time itself.
     native_at = prior.get('native_observed_at', prior_at)
-    valid_native_at = number(native_at) and native_at >= 0
+    valid_native_at = (number(native_at) and reference_at is not None
+                       and 0 <= native_at <= reference_at)
     if 'native_observed_at' in prior and not valid_native_at:
         result['state_error'] = 'Jev warning: invalid stored state'
     invalid_baselines = set()
@@ -406,7 +418,7 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
         if valid_native_at:
             result[key] = baseline
             result['native_observed_at'] = native_at
-    if valid_prior_at and now + 2 < prior_at:
+    if clock_regressed:
         result['reason'] = clock_reason
         return result
     if not isinstance(sample, dict) or sample.get('session_id') != session_id:
@@ -430,15 +442,18 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
         progress_error = 'invalid progress evidence'
     elif prior_tick is not None and tick < prior_tick:
         progress_error = 'verified progress tick regressed'
-    if progress_error:
-        result['reason'] = progress_error
+    repeated_tick = prior_tick == tick and (prior_stamp is not None or rejected_stamp)
+    if progress_error or (repeated_tick and future_prior_stamp):
+        result['reason'] = progress_error or clock_reason
         if terminal:
-            result.update(terminal, probe_error='invalid probe fields')
+            result.update(terminal)
+            if progress_error:
+                result['probe_error'] = 'invalid probe fields'
+            if future_prior_stamp:
+                result['clock_warning'] = clock_reason
         return result
     # A repeated historical tick cannot be made fresh by a rewritten timestamp.
-    if prior_tick == tick and (prior_stamp is not None or rejected_stamp):
-        if future_prior_stamp:
-            return result
+    if repeated_tick:
         stamp = prior_stamp if valid_prior_stamp else None
     result['pending'] = sample.get('pending') is True
     # After a long observer gap, a larger counter only proves work occurred
@@ -478,7 +493,7 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
     elif sample.get('owner_alive') is not True or sample.get('child_alive') is not True:
         result.update(status='stopped', reason='controller process unavailable')
     elif status in ('blocked', 'uncertain'):
-        if not valid_episode or since is None:
+        if since is None or since > now:
             since = now
         result.update(status=status, reason=(reason or status)[:180] if valid_reason
                       else 'invalid controller reason',
@@ -540,6 +555,7 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
             result.pop('rejected_progress_time', None)
         result.update(progress_tick=tick, last_progress_at=stamp,
                       progress_age_seconds=max(0, now - stamp) if stamp is not None else None)
+        result['accepted_blocked_since'] = result['blocked_since']
         result.update(current_native)
     else:
         result['probe_error'] = 'invalid probe fields'
@@ -564,7 +580,9 @@ def banner(state):
                 f" | Foreground waiting: {state['foreground_reason']}")[:240]
     age = state.get('progress_age_seconds')
     suffix = f' | {int(age // 60)}m since progress' if number(age) else ''
-    return ('Jev ' + status.replace('_', ' ') + ': ' + state['reason'] + suffix)[:240]
+    warning = state.get('clock_warning')
+    warning_suffix = f' | Jev warning: {warning}' if warning else ''
+    return ('Jev ' + status.replace('_', ' ') + ': ' + state['reason'] + suffix + warning_suffix)[:240]
 
 
 def monitor_json(raw):
@@ -744,7 +762,8 @@ def run_once(probe, display, state_dir, session_id, *, timeout=10,
                            timeout=timeout, check=True)
         except (OSError, subprocess.SubprocessError) as exc:
             state['display_error'] = type(exc).__name__
-    keys = ('status', 'reason', 'attention', 'state_error', 'probe_error', 'display_error')
+    keys = ('status', 'reason', 'attention', 'state_error', 'probe_error',
+            'display_error', 'clock_warning')
     if any(state.get(k) != previous.get(k) for k in keys):
         append_event(root / 'transitions.jsonl', state)
         print(json.dumps(state, sort_keys=True), flush=True)

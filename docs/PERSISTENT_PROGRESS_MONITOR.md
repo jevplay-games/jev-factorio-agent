@@ -61,8 +61,9 @@ This evidence grants no gameplay retry or research-completion credit.
 Rejected polls preserve the last valid native observations. A gap as long as the
 stall interval starts a new baseline for craft, research and smelting, measured
 from the last accepted observation. A larger counter after that gap cannot prove
-that the work happened recently. The original foreground-wait and completed-action
-timestamps are retained.
+that the work happened recently. Rejected polls preserve the original foreground
+wait and completed-action timestamps. The wait age resumes when an accepted poll
+still shows a wait, and an accepted poll that ends the wait clears its timestamp.
 
 By default, sample every 15 seconds, label heartbeats older than 30 seconds
 unknown, and flag 120 seconds without verified useful progress. Policy waits
@@ -96,9 +97,10 @@ and the observed blocked episode across monitor restarts. Repeated historical
 ticks cannot become fresh because an owner rewrites their timestamp. Missing
 identity, stale heartbeat or a regressed clock is unknown. Invalid or regressed
 verified progress fields also yield unknown unless a fresh probe for the
-expected campaign explicitly reports completion or a service-owner stop. The
-monitor reports that status with a warning and retains the verified progress
-watermark.
+expected campaign explicitly reports completion or a service-owner stop. Once the
+monitor has recorded a clock rollback, a fresh matching terminal probe with a
+repeated tick also retains its terminal status. In both cases the monitor shows
+the warning and retains the verified progress watermark.
 A separate monitor lock prevents two instances sharing the same state directory.
 
 The public `atomic_json()` and `run_once()` library APIs work on Windows and
