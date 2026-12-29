@@ -182,11 +182,12 @@ def safety_dir(checkpoint: Path) -> Path:
     return checkpoint.with_name(checkpoint.name + ".safety")
 
 
-def storage_sample(path: Path) -> dict:
+def storage_sample(path: Path | int) -> dict:
     """Free space available to this user, including inode exhaustion, without writes."""
-    path = Path(path)
-    while not path.exists() and path != path.parent:
-        path = path.parent
+    if not isinstance(path, int):
+        path = Path(path)
+        while not path.exists() and path != path.parent:
+            path = path.parent
     if not hasattr(os, "statvfs"):
         usage = shutil.disk_usage(path)
         return {"free_bytes": usage.free, "total_bytes": usage.total,

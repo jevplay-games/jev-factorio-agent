@@ -70,7 +70,11 @@ def test_real_partial_scan_is_incomparable(samples):
 
 
 @pytest.mark.parametrize("side", [0, 1])
-def test_out_of_range_device_on_unscanned_peer_rejected(tmp_path, side):
+@pytest.mark.parametrize("device", [
+    pytest.param(1 << 32, marks=pytest.mark.skipif(sys.platform != "linux", reason="Linux device encoding")),
+    1 << 64,
+])
+def test_out_of_range_device_on_unscanned_peer_rejected(tmp_path, side, device):
     roots = {name: tmp_path / name for name in ("controller", "other")}
     for path in roots.values():
         path.mkdir()
@@ -88,7 +92,7 @@ def test_out_of_range_device_on_unscanned_peer_rejected(tmp_path, side):
     assert peer["device"] == partial["controller"]["device"]
     assert growth(before, after)["roots"]["controller"]["bytes_per_second"] is None
 
-    peer["device"] = 1 << 64
+    peer["device"] = device
     with pytest.raises(ValueError, match="device"):
         growth(before, after)
 
@@ -97,7 +101,7 @@ def test_largest_stat_device_is_valid(samples):
     _, before, after = samples
     for sample in (before, after):
         for row in sample["roots"].values():
-            row["device"] = (1 << 64) - 1
+            row["device"] = 0xffffffff if sys.platform == "linux" else (1 << 64) - 1
     assert growth(before, after)["roots"]["controller"]["comparable"]
 
 
@@ -620,6 +624,85 @@ def test_parent_after_symlink_uses_scan_time_target(tmp_path, legacy):
             for row in sample["roots"].values():
                 del row["resolved_path"]
     assert all(row["comparable"] for row in growth(before, after)["roots"].values())
+
+
+@pytest.mark.skipif(sys.platform != "linux" or not Path("/proc/self/fd").is_dir(),
+                    reason="Linux procfs directory handles")
+def test_snapshot_rejects_resolved_replacement_for_proc_fd_parent(tmp_path):
+    root = tmp_path / "data"
+    child = root / "child"
+    child.mkdir(parents=True)
+    fd = os.open(child, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        selected = Path(f"/proc/self/fd/{fd}") / ".."
+        assert snapshot({"data": selected})["roots"]["data"]["resolved_path"] == str(root.resolve())
+
+        child.rmdir()
+        root.rmdir()
+        root.mkdir()
+        (root / "replacement").write_bytes(b"x" * 8192)
+        assert not os.path.samestat(selected.stat(), root.stat())
+
+        with pytest.raises(ValueError, match="Inventory root identity"):
+            snapshot({"data": selected})
+    finally:
+        os.close(fd)
+
+
+def test_snapshot_rejects_root_replaced_during_scan(tmp_path):
+    root = tmp_path / "data"
+    root.mkdir()
+    (root / "original").write_text("original")
+    calls = 0
+
+    def clock():
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            root.rename(tmp_path / "moved")
+            root.mkdir()
+            (root / "replacement").write_text("replacement")
+        return 0
+
+    with pytest.raises(ValueError, match="Inventory root identity"):
+        snapshot({"data": root}, clock=clock)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux directory handles")
+def test_snapshot_scans_open_root_during_temporary_replacement(tmp_path, monkeypatch):
+    from jev_factorio import storage_audit
+
+    root = tmp_path / "data"
+    moved = tmp_path / "moved"
+    replacement = tmp_path / "replacement"
+    for path, payload in ((root, "original"), (replacement, "replacement")):
+        (path / "nested").mkdir(parents=True)
+        (path / "nested" / "payload").write_text(payload)
+    selected = root.stat()
+    real_storage_sample = storage_audit.storage_sample
+    replaced = False
+
+    def clock():
+        nonlocal replaced
+        if not replaced:
+            # Replace the path after the snapshot has selected its directory.
+            root.rename(moved)
+            replacement.rename(root)
+            replaced = True
+        return 0
+
+    def sample_filesystem(source):
+        observed = os.fstat(source) if isinstance(source, int) else source.stat()
+        assert os.path.samestat(observed, selected)
+        sample = real_storage_sample(source)
+        root.rename(replacement)
+        moved.rename(root)
+        return sample
+
+    monkeypatch.setattr(storage_audit, "storage_sample", sample_filesystem)
+    row = snapshot({"data": root}, clock=clock)["roots"]["data"]
+    assert replaced and row["complete"]
+    assert row["logical_bytes"] == len("original")
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX path semantics")
