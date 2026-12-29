@@ -260,7 +260,7 @@ def project_record(value: dict) -> dict:
     if isinstance(recovery, dict):
         phase = recovery.get("phase")
         record["persistent_recovery"] = {
-            "phase": phase if phase in {
+            "phase": phase if isinstance(phase, str) and phase in {
                 "waiting_for_changed_game_evidence", "evaluating_changed_game_evidence",
                 "selected_plan_entered_normal_execution", "provider_blocked",
                 "evaluation_outcome_unknown_waiting", "alternatives_exhausted_waiting",
