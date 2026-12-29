@@ -25,9 +25,10 @@ attachment, single-writer lock, identity and cutoff checks in force. Hold the
 lock through validation and the report: the read-only preflight checks the file
 before and after validation but cannot prevent changes by an uncooperative
 writer. It authenticates archive evidence relative to the real checkpoint path
-and refuses unfinished inner or outer work. Reconciliation must clear any
-retained `async_decision` pointer before completion, even if the recorded
-disposition is terminal. Coal and solid funding and capital investments must
+and refuses unfinished inner or outer work. The checkpoint must record
+completion of the expected target and all of its prerequisites.
+Reconciliation must clear any retained `async_decision` pointer before
+completion, even if the recorded disposition is terminal. Coal and solid funding and capital investments must
 be released or reconciled. Funding can clear after the first paid component.
 
 The preflight checks solid routes, coal sources, mining outposts, input routes
@@ -38,7 +39,12 @@ can draw from a paid wooden chest when the endpoint agrees on role, unit,
 entity type and position. Fuel corridors may serve steel furnaces. A fuel
 target that also serves as an input or output producer, successor or predecessor
 must be a stone furnace. Input and output layouts must identify the furnace
-recorded in the commitment or successor project.
+recorded in the commitment or successor project. An ordinary input route
+requires both paid output-buffer components for the same source and
+furnace unit. Growth routes use their successor receipts for output
+ownership. Each input or output component role must name its furnace
+and component. Solid corridor IDs and paid component roles must agree
+with their endpoints, item, destination and component.
 
 Each connector must have distinct endpoints and be complete with no pending
 cell. The preflight checks every receipt with `route_paid_coverage`. Each

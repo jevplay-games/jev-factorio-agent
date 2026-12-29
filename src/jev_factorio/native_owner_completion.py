@@ -7,6 +7,7 @@ from . import coal_supply, input_routes, mining_outposts, output_buffers, solid_
 from .acceptance_io import load_json
 from .connector_checkpoint import route_paid_coverage
 from .memory import CampaignMemory, load_checkpoint_bytes
+from .planning.goals import goal_order
 from .supervisor import Supervisor
 
 
@@ -69,22 +70,30 @@ def _check_route_identities(memory: CampaignMemory) -> None:
             if positions.setdefault(unit, point) != point:
                 raise CompletionRefused("Retained routes disagree on an entity's position")
 
-    def bind_parts(parts: dict, part_names: dict[str, str]) -> None:
+    def bind_parts(parts: dict, kind: str, source_unit: int) -> None:
+        part_names = input_routes.PARTS if kind == 'input' else output_buffers.PARTS
+        output_prefix = {'chest': 'output-chest', 'inserter': 'output-arm'}
         for key, part in parts.items():
-            bind(part['role'], part['unit_number'], part_names[key])
+            role = (f'input:{source_unit}:{key}' if kind == 'input'
+                    else f'{output_prefix[key]}:{source_unit}')
+            if part['role'] != role:
+                raise CompletionRefused(f"Retained {kind} {key} role does not match its furnace and part")
+            bind(role, part['unit_number'], part_names[key])
 
     # Input and output receipts omit the step list, including successor mirrors.
-    for kind, part_names in (('input', input_routes.PARTS), ('output', output_buffers.PARTS)):
+    for kind in ('input', 'output'):
         for source, route in getattr(memory, kind + '_commitments', {}).items():
-            _check_layout_unit(route['layout'], kind, route['source_unit'])
-            bind(source, route['source_unit'], 'stone-furnace')
-            bind_parts(route['parts'], part_names)
+            unit = route['source_unit']
+            _check_layout_unit(route['layout'], kind, unit)
+            bind(source, unit, 'stone-furnace')
+            bind_parts(route['parts'], kind, unit)
     for source, project in getattr(memory, 'successor_projects', {}).items():
-        bind(source, project['source_unit'], 'stone-furnace')
+        unit = project['source_unit']
+        bind(source, unit, 'stone-furnace')
         bind('recipe:' + source.removeprefix('growth:'), project['predecessor_unit'], 'stone-furnace')
         receipt = memory.successor_receipts[source]
-        bind_parts(receipt['input'], input_routes.PARTS)
-        bind_parts(receipt['output'], output_buffers.PARTS)
+        for kind in ('input', 'output'):
+            bind_parts(receipt[kind], kind, unit)
 
     occupied = {}
     epoch = getattr(memory, 'solid_epoch', {})
@@ -168,9 +177,15 @@ def _check_construction(memory: CampaignMemory) -> None:
         raise CompletionRefused("Solid route construction remains unfinished")
     coal = getattr(memory, 'coal_commitments', {})
     targets = getattr(memory, 'coal_targets', ())
-    for route in solid.values():
-        target = route['target']['role']
-        if (target in targets and route['source']['role'] == coal_supply.role(target, 'chest')
+    for route_id, route in solid.items():
+        source_endpoint, target_endpoint = route['source'], route['target']
+        expected_id = (f"solid:{source_endpoint['unit_number']}:{target_endpoint['unit_number']}:"
+                       f"{route['item']}:{target_endpoint['inventory']}")
+        if route_id != expected_id or any(
+                paid['role'] != f'{expected_id}:{part}' for part, paid in route['parts'].items()):
+            raise CompletionRefused("Solid corridor ID or paid role does not match its endpoints and parts")
+        target = target_endpoint['role']
+        if (target in targets and source_endpoint['role'] == coal_supply.role(target, 'chest')
                 and target not in coal):
             raise CompletionRefused("Coal corridor lacks its source bundle")
     for saved in coal.values():
@@ -187,13 +202,18 @@ def _check_construction(memory: CampaignMemory) -> None:
     projects = getattr(memory, 'successor_projects', {})
     inputs = getattr(memory, 'input_commitments', {})
     outputs = getattr(memory, 'output_commitments', {})
+    if any(saved['parts'].keys() != output_buffers.PARTS.keys() for saved in outputs.values()):
+        raise CompletionRefused("Output buffer construction remains unfinished")
     for source, saved in inputs.items():
         if not _input_built(saved['parts']):
             raise CompletionRefused("Input route construction remains unfinished")
-        if source in successors.ROLES and source not in projects:
-            raise CompletionRefused("Growth input lacks a successor project")
-    if any(saved['parts'].keys() != output_buffers.PARTS.keys() for saved in outputs.values()):
-        raise CompletionRefused("Output buffer construction remains unfinished")
+        if source in successors.ROLES:
+            if source not in projects:
+                raise CompletionRefused("Growth input lacks a successor project")
+        else:
+            output = outputs.get(source)
+            if output is None or output['source_unit'] != saved['source_unit']:
+                raise CompletionRefused("Ordinary input lacks an output buffer for the same furnace")
     # Work backwards so both the production window and craft completion
     # are bounded by the next project's start, or by the capture for the last.
     proof_cutoff = memory.last_tick
@@ -241,6 +261,8 @@ def check_completion(checkpoint_path: Path, decision_bytes: bytes,
                                        checkpoint_path=path)
         if memory.status != "completed":
             raise CompletionRefused("Checkpoint is not completed")
+        if any(goal not in memory.completed_goals for goal in goal_order(memory.target)):
+            raise CompletionRefused("Checkpoint lacks the target milestone or a prerequisite")
         # Even a terminal disposition can precede provider acknowledgment.
         if memory.async_decision is not None:
             raise CompletionRefused("Async decision still requires reconciliation")

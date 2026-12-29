@@ -1,12 +1,19 @@
 import asyncio
 import json
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import pytest
 
+from jev_factorio.backends.mock import MockBackend
+from jev_factorio.controller import HierarchicalLoop
 from jev_factorio.memory import CampaignMemory, load_checkpoint_bytes
 from jev_factorio.native_owner_completion import CompletionRefused, check_completion
+from jev_factorio.planning.goals import goal_order
 from jev_factorio.supervisor import atomic_json
+from test_acceptance_regression_gates import GROWTH, successor_boundary as _synthetic_successor_boundary
+from test_cross_family_paid_identity import (
+    _input_memory as _synthetic_input_memory, _output_owner as _synthetic_output_owner,
+)
 from test_supervisor_two_stage_obligations498 import (
     _archive_outer_attempt, _campaign, _checkpoint_at_phase,
 )
@@ -35,9 +42,86 @@ def unchanged(path, raw, value, *, allowed):
         assert receipt.read_bytes() == b'original receipt'
 
 
+def complete_fixture(value):
+    # Supply milestone evidence so obligation tests exercise their own guards.
+    value['last_tick'] = max(0, value['last_tick'])
+    value['completed_goals'] = dict.fromkeys(goal_order(value['target']), value['last_tick'])
+    value['status'] = 'completed'
+
+
+def set_native_roles(inputs, outputs, unit):
+    for part, paid in inputs.items():
+        paid['role'] = f'input:{unit}:{part}'
+    outputs['chest']['role'] = f'output-chest:{unit}'
+    outputs['inserter']['role'] = f'output-arm:{unit}'
+
+
+def _output_owner(**kwargs):
+    owners = _synthetic_output_owner(**kwargs)
+    for owner in owners.values():
+        set_native_roles({}, owner['parts'], owner['source_unit'])
+    return owners
+
+
+def input_with_output():
+    memory = _synthetic_input_memory()
+    for source, route in memory.input_commitments.items():
+        unit = route['source_unit']
+        memory.output_commitments.update(_output_owner(
+            source=source, source_unit=unit, unit_start=20, receipt_prefix='iron-output'))
+        set_native_roles(route['parts'], memory.output_commitments[source]['parts'], unit)
+    return memory
+
+
+def successor_checkpoint():
+    value, _ = _synthetic_successor_boundary()
+    receipt = value['successor_receipts'][GROWTH]
+    set_native_roles(receipt['input'], receipt['output'], value['successor_projects'][GROWTH]['source_unit'])
+    return value
+
+
+def test_controller_recorded_target_and_prerequisites(tmp_path, monkeypatch):
+    path = tmp_path / 'checkpoint.json'
+    backend = MockBackend()
+    backend.inv['coal'] = 5
+    backend.entities = ['burner-mining-drill@iron-ore', 'wooden-chest']
+    backend.fuel, backend.output = 5, 5
+    loop = HierarchicalLoop(backend, target='rocket_launch', policy='deterministic',
+                            checkpoint=str(path), tick_seconds=0)
+    snapshot = loop._observe()
+    loop._refresh_goals(snapshot)
+    loop._save()
+    running = json.loads(path.read_bytes())
+    assert running['status'] == 'running'
+    assert set(running['completed_goals']) == {'stockpile_fuel', 'bootstrap_mining'}
+
+    # Feed the launch observation to the real controller and capture what it saves.
+    monkeypatch.setattr(backend, 'observe', lambda: replace(
+        snapshot, tick=snapshot.tick + 1, victory=True, victory_source='native:base-game-rocket-launch'))
+    loop.step()
+    raw = path.read_bytes()
+    completed = json.loads(raw)
+    assert completed['status'] == 'completed'
+    assert completed['completed_goals']['rocket_launch'] == snapshot.tick + 1
+    unchanged(path, raw, completed, allowed=True)
+
+    # The typed loader accepts a status-only change before the launch.
+    forged = dict(running, status='completed')
+    raw = save(path, forged)
+    load_checkpoint_bytes(raw, forged['session_id'], forged['target'], checkpoint_path=path)
+    unchanged(path, raw, forged, allowed=False)
+    for prerequisite in ('stockpile_fuel', 'bootstrap_mining'):
+        missing = deepcopy(completed)
+        del missing['completed_goals'][prerequisite]
+        raw = save(path, missing)
+        load_checkpoint_bytes(raw, missing['session_id'], missing['target'], checkpoint_path=path)
+        unchanged(path, raw, missing, allowed=False)
+
+
 def test_idle_and_status_identity_and_bad_bytes(tmp_path):
     path = tmp_path / 'checkpoint.json'
-    value = asdict(CampaignMemory('session', 'rocket_launch', status='completed'))
+    value = asdict(CampaignMemory('session', 'rocket_launch'))
+    complete_fixture(value)
     raw = save(path, value)
     unchanged(path, raw, value, allowed=True)
     for session, target in [('wrong', value['target']), ('session', 'wrong')]:
@@ -63,10 +147,8 @@ def test_idle_and_status_identity_and_bad_bytes(tmp_path):
     (b'"source_unit"', b'999'),
 ])
 def test_duplicate_checkpoint_keys(tmp_path, key, hidden):
-    from test_cross_family_paid_identity import _input_memory
-
-    value = asdict(_input_memory())
-    value['status'] = 'completed'
+    value = asdict(input_with_output())
+    complete_fixture(value)
     path = tmp_path / 'checkpoint.json'
     original = save(path, value)
     raw = original.replace(key, key + b':' + hidden + b',' + key, 1)
@@ -85,7 +167,7 @@ def test_async_response_awaiting_reconciliation(tmp_path):
 
     path = tmp_path / 'campaign.json'
     value = json.loads(path.read_bytes())
-    value['status'] = 'completed'
+    complete_fixture(value)
     raw = save(path, value)
     loaded = load_checkpoint_bytes(raw, value['session_id'], value['target'], checkpoint_path=path)
     assert loaded.active_plan is None
@@ -96,7 +178,8 @@ def test_async_response_awaiting_reconciliation(tmp_path):
 @pytest.mark.parametrize('disposition', ['pending', 'no_action'])
 def test_idle_checkpoint_with_retained_async_pointer_and_no_archive(tmp_path, disposition):
     path = tmp_path / 'checkpoint.json'
-    value = asdict(CampaignMemory('session', 'rocket_launch', status='completed'))
+    value = asdict(CampaignMemory('session', 'rocket_launch'))
+    complete_fixture(value)
     value['async_decision'] = {
         'schema': 1, 'archive_id': 'a' * 64, 'archive_sha256': 'b' * 64,
         'request_id': '12345678-1234-4234-8234-123456789abc',
@@ -107,9 +190,9 @@ def test_idle_checkpoint_with_retained_async_pointer_and_no_archive(tmp_path, di
     unchanged(path, raw, value, allowed=False)
 
 
-def test_real_assessment_pending_only_status_changed(tmp_path, monkeypatch):
+def test_real_assessment_pending_blocks_completion(tmp_path, monkeypatch):
     value = _checkpoint_at_phase(tmp_path, monkeypatch, 'assessment_pending')
-    value['status'] = 'completed'
+    complete_fixture(value)
     path = tmp_path / 'checkpoint.json'
     raw = save(path, value)
     loaded = load_checkpoint_bytes(raw, value['session_id'], value['target'], checkpoint_path=path)
@@ -119,7 +202,7 @@ def test_real_assessment_pending_only_status_changed(tmp_path, monkeypatch):
 
 def test_settlement_before_outer_disposition(tmp_path, monkeypatch):
     value = _checkpoint_at_phase(tmp_path, monkeypatch, 'settled')
-    value['status'] = 'completed'
+    complete_fixture(value)
     assert value['blocked_recovery']['attempts'][-1]['outcome'] == 'pending'
     path = tmp_path / 'checkpoint.json'
     raw = save(path, value)
@@ -132,7 +215,7 @@ def test_archived_exact_settlement_and_bad_archive(tmp_path, monkeypatch):
     value = json.loads(path.read_bytes())
     assert value['two_stage_decision']['phase'] == 'settled'
     value = _archive_outer_attempt(value, path, rows=value['blocked_recovery']['attempts'])
-    value['status'] = 'completed'
+    complete_fixture(value)
     raw = save(path, value)
     segment = next(path.parent.glob('checkpoint.json.blocked-recovery*/*'))
     segment_raw = segment.read_bytes()
@@ -153,7 +236,7 @@ def test_archived_exact_settlement_and_bad_archive(tmp_path, monkeypatch):
     count = len(closed)
     unchanged(path, running_raw, value, allowed=False)
     assert len(closed) >= count + 2
-    value['status'] = 'completed'
+    complete_fixture(value)
     raw = save(path, value)
     segment.write_bytes(segment_raw + b' ')
     unchanged(path, raw, value, allowed=False)
@@ -168,17 +251,18 @@ def test_native_pending_and_reservations(tmp_path):
     path = tmp_path / 'checkpoint.json'
     plan = Plan('retained-plan', 'rocket_launch', 'Retained action',
                 (Step('mine_iron', 'inventory', 'iron-ore', 1),))
-    memory = CampaignMemory('session', 'rocket_launch', status='completed',
-                            active_goal='rocket_launch', active_plan=asdict(plan), last_tick=1)
+    memory = CampaignMemory('session', 'rocket_launch', active_goal='rocket_launch', active_plan=asdict(plan), last_tick=1)
     memory.pending = {'started_tick': 1, 'polls': 0, 'action': 'mine_iron', 'dispatch': 'ambiguous'}
     memory.attempt = make_attempt(memory.session_id, memory.target, memory.active_plan, 0, memory.pending)
     value = asdict(memory)
+    complete_fixture(value)
     raw = save(path, value)
     load_checkpoint_bytes(raw, 'session', 'rocket_launch', checkpoint_path=path)
     unchanged(path, raw, value, allowed=False)
     memory.pending = memory.attempt = memory.active_plan = None
     memory.reservations = {'factory:factory_insert:recipe:copper-plate': {'copper-ore': 3}}
     value = asdict(memory)
+    complete_fixture(value)
     raw = save(path, value)
     load_checkpoint_bytes(raw, 'session', 'rocket_launch', checkpoint_path=path)
     unchanged(path, raw, value, allowed=False)
@@ -193,7 +277,7 @@ def test_background_work(tmp_path):
     value = background_checkpoint(supervisor)
     raw = save(path, value)
     load_checkpoint_bytes(raw, 'session', 'rocket_launch', checkpoint_path=path)
-    value['status'] = 'completed'
+    complete_fixture(value)
     raw = save(path, value)
     unchanged(path, raw, value, allowed=False)
 
@@ -202,7 +286,8 @@ def test_changed_during_validation_is_refused(tmp_path, monkeypatch):
     import jev_factorio.native_owner_completion as gate
 
     path = tmp_path / 'checkpoint.json'
-    value = asdict(CampaignMemory('session', 'rocket_launch', status='completed'))
+    value = asdict(CampaignMemory('session', 'rocket_launch'))
+    complete_fixture(value)
     raw = save(path, value)
     original = gate.Supervisor.has_unresolved_work
 
@@ -214,6 +299,7 @@ def test_changed_during_validation_is_refused(tmp_path, monkeypatch):
     monkeypatch.setattr(gate.Supervisor, 'has_unresolved_work', changed)
     with pytest.raises(CompletionRefused):
         check(path, raw, value)
+    assert path.read_bytes() == b'changed'
 
 
 @pytest.mark.parametrize('kind', ['coal', 'solid'])
@@ -232,7 +318,7 @@ def test_funding_hold_between_verified_actions_and_release(tmp_path, kind):
     path = backend.checkpoint
     value = json.loads(path.read_bytes())
     assert not value['reservations']
-    value['status'] = 'completed'
+    complete_fixture(value)
     raw = save(path, value)
     load_checkpoint_bytes(raw, value['session_id'], value['target'], checkpoint_path=path)
     unchanged(path, raw, value, allowed=False)
@@ -256,7 +342,7 @@ def test_funding_hold_between_verified_actions_and_release(tmp_path, kind):
             loop._observe()
         loop.memory.save(path)
         value = json.loads(path.read_bytes())
-        value['status'] = 'completed'
+        complete_fixture(value)
         raw = save(path, value)
         loaded = load_checkpoint_bytes(raw, value['session_id'], value['target'], checkpoint_path=path)
         assert loaded.active_plan is None and loaded.pending is None and not loaded.reservations
@@ -293,19 +379,18 @@ def test_funding_hold_between_verified_actions_and_release(tmp_path, kind):
     ('successor_input', 'drill'), ('successor_output', 'inserter'),
 ])
 def test_retained_construction_receipts(tmp_path, kind, missing):
-    from test_acceptance_regression_gates import successor_boundary, GROWTH
-    from test_cross_family_paid_identity import _input_memory, _output_owner, _outpost_memory
+    from test_cross_family_paid_identity import _outpost_memory
 
     if kind.startswith('successor_'):
-        value, _ = successor_boundary()
+        value = successor_checkpoint()
         parts = value['successor_receipts'][GROWTH][kind.removeprefix('successor_')]
     else:
-        memory = _outpost_memory() if kind == 'outpost' else _input_memory()
+        memory = _outpost_memory() if kind == 'outpost' else input_with_output()
         if kind == 'output':
-            memory.output_commitments = _output_owner()
+            memory.input_commitments.clear()
         value = asdict(memory)
         parts = next(iter(value[kind + '_commitments'].values()))['parts']
-    value['status'] = 'completed'
+    complete_fixture(value)
     path = tmp_path / 'checkpoint.json'
     unchanged(path, save(path, value), value, allowed=True)
     del parts[missing]
@@ -316,24 +401,76 @@ def test_retained_construction_receipts(tmp_path, kind, missing):
 
 @pytest.mark.parametrize('unit, allowed', [(17, True), (3000, False)])
 def test_input_and_output_share_furnace(tmp_path, unit, allowed):
-    from test_cross_family_paid_identity import _input_memory, _output_owner
-
-    memory = _input_memory()
+    memory = input_with_output()
     memory.output_commitments = _output_owner(source='recipe:iron-plate', source_unit=unit)
-    memory.status = 'completed'
     value = asdict(memory)
+    complete_fixture(value)
     path = tmp_path / 'checkpoint.json'
     raw = save(path, value)
     load_checkpoint_bytes(raw, value['session_id'], value['target'], checkpoint_path=path)
     unchanged(path, raw, value, allowed=allowed)
 
 
+@pytest.mark.parametrize('change', ['missing', 'no_extension', 'other_source'])
+def test_ordinary_input_requires_its_output_owner(tmp_path, change):
+    value = asdict(input_with_output())
+    check_retained_owners(tmp_path, value, allowed=True)
+    outputs = value['output_commitments']
+    owner = outputs.pop('recipe:iron-plate')
+    if change == 'no_extension':
+        del value['output_buffers_schema'], value['output_commitments']
+    elif change == 'other_source':
+        outputs['recipe:copper-plate'] = owner
+    check_retained_owners(tmp_path, value, allowed=False)
+
+
+@pytest.mark.parametrize('family, part, wrong_role', [
+    ('input', 'inserter', 'input:29:inserter'),
+    ('input', 'drill', 'input:17:belt:4'),
+    ('input', 'belt:2', 'input:17:belt:4'),
+    ('output', 'chest', 'output-chest:29'),
+    ('output', 'inserter', 'output-arm:29'),
+    ('output', 'inserter', 'output-inserter:17'),
+])
+@pytest.mark.parametrize('successor', [False, True])
+def test_paid_role_matches_furnace_and_component(tmp_path, family, part, wrong_role, successor):
+    if successor:
+        value = successor_checkpoint()
+        parts = value['successor_receipts'][GROWTH][family]
+    else:
+        value = asdict(input_with_output())
+        parts = value[family + '_commitments']['recipe:iron-plate']['parts']
+    check_retained_owners(tmp_path, value, allowed=True)
+    parts[part]['role'] = wrong_role
+    check_retained_owners(tmp_path, value, allowed=False)
+
+
+@pytest.mark.parametrize('change', ['wrong_component', 'wrong_corridor', 'renamed_corridor'])
+def test_solid_paid_role_matches_endpoints_and_component(tmp_path, change):
+    from test_cross_family_paid_identity import _solid_memory
+
+    value = asdict(_solid_memory())
+    check_retained_owners(tmp_path, value, allowed=True)
+    routes = value['solid_commitments']
+    route_id, route = next(iter(routes.items()))
+    wrong_id = route_id.replace('5002', '9002')
+    if change == 'wrong_component':
+        route['parts']['receive']['role'] = f'{route_id}:belt:3'
+    elif change == 'wrong_corridor':
+        route['parts']['receive']['role'] = f'{wrong_id}:receive'
+    else:
+        del routes[route_id]
+        route['route'] = wrong_id
+        routes[wrong_id] = route
+        for key, part in route['parts'].items():
+            part['role'] = f'{wrong_id}:{key}'
+    check_retained_owners(tmp_path, value, allowed=False)
+
+
 @pytest.mark.parametrize('part', ['drill', 'belt:1', 'inserter'])
 def test_successor_input_cannot_reuse_predecessor(tmp_path, part):
-    from test_acceptance_regression_gates import successor_boundary, GROWTH
-
-    value, _ = successor_boundary()
-    value['status'] = 'completed'
+    value = successor_checkpoint()
+    complete_fixture(value)
     predecessor = value['successor_projects'][GROWTH]['predecessor_unit']
     value['successor_receipts'][GROWTH]['input'][part]['unit_number'] = predecessor
     path = tmp_path / 'checkpoint.json'
@@ -343,7 +480,7 @@ def test_successor_input_cannot_reuse_predecessor(tmp_path, part):
 
 
 def check_retained_owners(tmp_path, value, *, allowed):
-    value['status'] = 'completed'
+    complete_fixture(value)
     path = tmp_path / 'checkpoint.json'
     raw = save(path, value)
     # Each capture passes the typed loader on its own.
@@ -353,9 +490,7 @@ def check_retained_owners(tmp_path, value, *, allowed):
 
 @pytest.mark.parametrize('part', [None, 'chest', 'inserter'])
 def test_successor_requires_output_extension(tmp_path, part):
-    from test_acceptance_regression_gates import successor_boundary, GROWTH
-
-    value, _ = successor_boundary()
+    value = successor_checkpoint()
     del value['output_buffers_schema'], value['output_commitments']
     if part:
         predecessor = value['successor_projects'][GROWTH]['predecessor_unit']
@@ -366,29 +501,21 @@ def test_successor_requires_output_extension(tmp_path, part):
 @pytest.mark.parametrize('family', ['input', 'output'])
 @pytest.mark.parametrize('unit, allowed', [(500, True), (3000, False)])
 def test_successor_predecessor_matches_recipe_route(tmp_path, family, unit, allowed):
-    from test_acceptance_regression_gates import successor_boundary
-    from test_cross_family_paid_identity import _input_memory, _output_owner
-
-    value, _ = successor_boundary()
-    if family == 'output':
-        value['output_commitments'] = _output_owner(source='recipe:iron-plate', source_unit=unit)
-    else:
-        route = _input_memory().input_commitments['recipe:iron-plate']
+    value = successor_checkpoint()
+    value['output_commitments'] = _output_owner(source='recipe:iron-plate', source_unit=unit)
+    if family == 'input':
+        route = input_with_output().input_commitments['recipe:iron-plate']
         route.update(source_unit=unit, layout=f'input:{unit}:1')
         for number, (part, paid) in enumerate(route['parts'].items(), 4000):
-            paid.update(unit_number=number, role=f'old:{part}', receipt=f'old:{part}')
+            paid.update(unit_number=number, role=f'input:{unit}:{part}', receipt=f'old:{part}')
         value['input_commitments']['recipe:iron-plate'] = route
     check_retained_owners(tmp_path, value, allowed=allowed)
 
 
-@pytest.mark.parametrize('source_unit, chest_unit, allowed', [
-    (3000, 3100, True), (3000, 17, False), (100, 3100, False), (17, 3100, False),
-])
-def test_cross_role_furnace_identity(tmp_path, source_unit, chest_unit, allowed):
-    from test_cross_family_paid_identity import _input_memory, _output_owner
-
-    memory = _input_memory()  # Iron furnace 17, paid input inserter 100.
-    memory.output_commitments = _output_owner(source_unit=source_unit, unit_start=chest_unit)
+@pytest.mark.parametrize('source_unit, allowed', [(3000, True), (100, False)])
+def test_cross_role_furnace_identity(tmp_path, source_unit, allowed):
+    memory = input_with_output()  # Iron furnace 17, paid input inserter 100.
+    memory.output_commitments.update(_output_owner(source_unit=source_unit))
     check_retained_owners(tmp_path, asdict(memory), allowed=allowed)
 
 
@@ -397,18 +524,13 @@ def test_cross_role_furnace_identity(tmp_path, source_unit, chest_unit, allowed)
 ])
 def test_successor_furnaces_and_parts_are_distinct_from_other_routes(
         tmp_path, source_unit, chest_unit, allowed):
-    from test_acceptance_regression_gates import successor_boundary
-    from test_cross_family_paid_identity import _output_owner
-
-    value, _ = successor_boundary()  # Predecessor 500, paid input inserter 100.
+    value = successor_checkpoint()  # Predecessor 500, paid input inserter 100.
     value['output_commitments'] = _output_owner(source_unit=source_unit, unit_start=chest_unit)
     check_retained_owners(tmp_path, value, allowed=allowed)
 
 
 def test_input_component_cannot_claim_furnace_role(tmp_path):
-    from test_cross_family_paid_identity import _input_memory
-
-    memory = _input_memory()
+    memory = input_with_output()
     route = memory.input_commitments['recipe:iron-plate']
     route['parts']['drill']['role'] = 'recipe:iron-plate'
     check_retained_owners(tmp_path, asdict(memory), allowed=False)
@@ -416,7 +538,7 @@ def test_input_component_cannot_claim_furnace_role(tmp_path):
 
 @pytest.mark.parametrize('family', ['outpost', 'solid', 'source', 'target'])
 def test_non_furnace_components_cannot_claim_furnace_unit(tmp_path, family):
-    from test_cross_family_paid_identity import _outpost_memory, _output_owner, _solid_memory
+    from test_cross_family_paid_identity import _outpost_memory, _solid_memory
 
     if family == 'outpost':
         memory = _outpost_memory()
@@ -432,7 +554,7 @@ def test_non_furnace_components_cannot_claim_furnace_unit(tmp_path, family):
 @pytest.mark.parametrize('side', ['source', 'target'])
 @pytest.mark.parametrize('match', ['neither', 'unit', 'role', 'both'])
 def test_solid_assembler_and_paid_chest(tmp_path, side, match):
-    from test_cross_family_paid_identity import _output_owner, _solid_memory
+    from test_cross_family_paid_identity import _solid_memory
 
     memory = _solid_memory()
     endpoint = next(iter(memory.solid_commitments.values()))[side]
@@ -448,7 +570,7 @@ def test_solid_assembler_and_paid_chest(tmp_path, side, match):
 
 @pytest.mark.parametrize('name', ['wooden-chest', 'steel-chest'])
 def test_solid_source_references_paid_chest(tmp_path, name):
-    from test_cross_family_paid_identity import _output_owner, _solid_memory
+    from test_cross_family_paid_identity import _solid_memory
 
     memory = _solid_memory()
     source = next(iter(memory.solid_commitments.values()))['source']
@@ -465,13 +587,12 @@ def test_solid_source_references_paid_chest(tmp_path, name):
     ('utility:boiler', 11, 100, False), ('utility:boiler', 11, 17, False),
     ('utility:boiler', 17, 200, False), ('utility:boiler', 100, 200, False),
     ('recipe:iron-plate', 11, 200, False), ('recipe:iron-plate', 17, 200, True),
-    ('input:inserter', 11, 200, False), ('input:inserter', 100, 200, True),
+    ('input:17:inserter', 11, 200, False), ('input:17:inserter', 100, 200, True),
     ('utility:boiler', 11, 11, False), ('utility:engine', 12, 200, False),
 ])
 def test_connector_route_references(tmp_path, side, role, unit, cell, allowed):
     from jev_factorio.planning.connection_identity import connection_key
     from test_connector_checkpoint import fixture, reconcile
-    from test_cross_family_paid_identity import _input_memory
 
     owner, snapshot, native = fixture(unit=cell)
     reconcile(owner, snapshot, native, resume=True)
@@ -482,7 +603,7 @@ def test_connector_route_references(tmp_path, side, role, unit, cell, allowed):
     route[side], route[side + '_unit'] = role, unit
     route['id'] = connection_key(route)
     routes[route['id']] = route
-    memory = _input_memory()
+    memory = input_with_output()
     memory.session_id = snapshot.session_id
     memory.connector_ownership = owner.connector_ownership
     check_retained_owners(tmp_path, asdict(memory), allowed=allowed)
@@ -528,20 +649,19 @@ def test_connectors_share_consistent_references(tmp_path, change, allowed):
 @pytest.mark.parametrize('owner', [None, 'input', 'output', 'successor', 'predecessor'])
 @pytest.mark.parametrize('name', ['stone-furnace', 'steel-furnace'])
 def test_fuel_target_furnace_type(tmp_path, owner, name):
-    from test_acceptance_regression_gates import successor_boundary, GROWTH
-    from test_cross_family_paid_identity import _input_memory, _output_owner, _solid_memory
+    from test_cross_family_paid_identity import _solid_memory
 
     role, unit = 'recipe:iron-plate', 17
     value = asdict(_solid_memory())
     if owner in ('successor', 'predecessor'):
-        successor, _ = successor_boundary()
+        successor = successor_checkpoint()
         value.update(successor)
         if owner == 'successor':
             role = GROWTH
         else:
             unit = value['successor_projects'][GROWTH]['predecessor_unit']
     elif owner == 'input':
-        value.update(asdict(_input_memory()))
+        value.update(asdict(input_with_output()))
     elif owner == 'output':
         value['output_commitments'] = _output_owner(source=role, source_unit=unit)
 
@@ -560,7 +680,7 @@ def test_fuel_target_furnace_type(tmp_path, owner, name):
 def test_coal_corridor_furnace_identity(tmp_path, collision):
     from coal_supply_fixtures import full
     from jev_factorio import coal_supply, solid_routes
-    from test_cross_family_paid_identity import _coal_memory_with_shared_solid_endpoint, _output_owner
+    from test_cross_family_paid_identity import _coal_memory_with_shared_solid_endpoint
 
     memory, _ = _coal_memory_with_shared_solid_endpoint()
     state = full()
@@ -589,7 +709,7 @@ def test_capital_hold_and_release(tmp_path):
     assert loop.memory.capital_investment is not None
     value = json.loads(path.read_bytes())
     assert value['active_plan'] is None and value['pending'] is None and not value['reservations']
-    value['status'] = 'completed'
+    complete_fixture(value)
     raw = save(path, value)
     load_checkpoint_bytes(raw, value['session_id'], value['target'], checkpoint_path=path)
     unchanged(path, raw, value, allowed=False)
@@ -598,17 +718,15 @@ def test_capital_hold_and_release(tmp_path):
     assert loop.memory.capital_investment is None
     loop.memory.save(path)
     value = json.loads(path.read_bytes())
-    value['status'] = 'completed'
+    complete_fixture(value)
     raw = save(path, value)
     unchanged(path, raw, value, allowed=True)
 
 
 @pytest.mark.parametrize('status', ['active', 'paused', 'qualified'])
 def test_successor_project_holds_and_qualified_receipts(tmp_path, status):
-    from test_acceptance_regression_gates import successor_boundary, GROWTH
-
-    value, _ = successor_boundary()
-    value['status'] = 'completed'
+    value = successor_checkpoint()
+    complete_fixture(value)
     value['successor_projects'][GROWTH]['status'] = status
     path = tmp_path / 'successor.json'
     raw = save(path, value)
@@ -626,9 +744,7 @@ def test_successor_project_holds_and_qualified_receipts(tmp_path, status):
     ('input:17:1', 'output:999:1:0:4', False),
 ])
 def test_successor_layouts_match_furnace(tmp_path, input_layout, output_layout, allowed):
-    from test_acceptance_regression_gates import successor_boundary, GROWTH
-
-    value, _ = successor_boundary()
+    value = successor_checkpoint()
     receipt = value['successor_receipts'][GROWTH]
     receipt.update(input_layout=input_layout, output_layout=output_layout)
     # All copies of the input layout agree even when they claim another unit.
@@ -640,9 +756,7 @@ def test_successor_layouts_match_furnace(tmp_path, input_layout, output_layout, 
 @pytest.mark.parametrize('family', ['input', 'output'])
 @pytest.mark.parametrize('unit', [17, 999])
 def test_ordinary_layout_matches_furnace(tmp_path, family, unit):
-    from test_cross_family_paid_identity import _input_memory, _output_owner
-
-    memory = _input_memory()
+    memory = input_with_output()
     memory.output_commitments = _output_owner(source='recipe:iron-plate', source_unit=17)
     route = next(iter(getattr(memory, family + '_commitments').values()))
     kind, _, suffix = route['layout'].split(':', 2)
@@ -659,19 +773,17 @@ def test_ordinary_layout_matches_furnace(tmp_path, family, unit):
     (36301, 36301, True),
 ])
 def test_successors_must_qualify_in_sequence(tmp_path, copper_first, second_start, first_completed, allowed):
-    from test_acceptance_regression_gates import successor_boundary, GROWTH
-
-    value, _ = successor_boundary()
+    value = successor_checkpoint()
     projects, receipts = value['successor_projects'], value['successor_receipts']
     copper = 'growth:copper-plate'
     projects[copper] = dict(projects[GROWTH], anchor='cell-site:copper:8:0',
                             source_unit=27, predecessor_unit=501)
     receipt = receipts[copper] = deepcopy(receipts[GROWTH])
     receipt.update(input_layout='input:27:1', output_layout='output:27')
+    set_native_roles(receipt['input'], receipt['output'], 27)
     for side in ('input', 'output'):
         for part in receipt[side].values():
-            part.update(role='copper:' + part['role'], receipt='copper:' + part['receipt'],
-                        unit_number=part['unit_number'] + 1000)
+            part.update(receipt='copper:' + part['receipt'], unit_number=part['unit_number'] + 1000)
     receipt['use'].update(source_unit=27, input_layout=receipt['input_layout'], job_id='copper-job',
                           recipe='copper-cable', quantity=3, outputs={'copper-cable': 6})
     receipt['qualification'].update(source_unit=27, input_layout=receipt['input_layout'],
@@ -726,10 +838,8 @@ def test_successors_must_qualify_in_sequence(tmp_path, copper_first, second_star
     ('project', {'started_tick': 301, 'deadline_tick': 216301}),
 ])
 def test_qualified_successor_requires_consistent_proof(tmp_path, section, changes):
-    from test_acceptance_regression_gates import successor_boundary, GROWTH
-
-    value, _ = successor_boundary()
-    value['status'] = 'completed'
+    value = successor_checkpoint()
+    complete_fixture(value)
     receipt = value['successor_receipts'][GROWTH]
     if section == 'project':
         value['successor_projects'][GROWTH].update(changes)
@@ -797,10 +907,8 @@ def test_shared_poles_need_direct_payment_for_each_cell(tmp_path, change):
 
 @pytest.mark.parametrize('change', ['none', 'layout', 'unit', 'parts', 'missing'])
 def test_growth_input_matches_project(tmp_path, change):
-    from test_acceptance_regression_gates import successor_boundary, GROWTH
-
-    value, _ = successor_boundary()
-    value['status'] = 'completed'
+    value = successor_checkpoint()
+    complete_fixture(value)
     receipt = value['successor_receipts'][GROWTH]
     route = {'layout': receipt['input_layout'], 'source_unit': 17, 'parts': dict(receipt['input'])}
     value['input_commitments'][GROWTH] = route
@@ -809,7 +917,9 @@ def test_growth_input_matches_project(tmp_path, change):
     elif change == 'unit':
         route['source_unit'] = 999999
     elif change == 'parts':
-        route['parts']['belt:2'] = dict(role='extra', unit_number=999999, receipt='extra', paid=1)
+        next_belt = f"belt:{len(route['parts']) - 1}"
+        route['parts'][next_belt] = dict(
+            role=f'input:17:{next_belt}', unit_number=999999, receipt='extra', paid=1)
     elif change == 'missing':
         value['successor_projects'].clear()
         value['successor_receipts'].clear()
@@ -823,10 +933,8 @@ def test_growth_input_matches_project(tmp_path, change):
     (36300, 36359, True), (34500, 36300, True), (34500, 36301, False),
 ])
 def test_successor_cable_yield_and_sampling_limits(tmp_path, progress, completed, allowed):
-    from test_acceptance_regression_gates import successor_boundary, GROWTH
-
-    value, _ = successor_boundary()
-    value['status'] = 'completed'
+    value = successor_checkpoint()
+    complete_fixture(value)
     source = 'growth:copper-plate'
     for field in ('successor_projects', 'successor_receipts'):
         value[field][source] = value[field].pop(GROWTH)
@@ -840,10 +948,8 @@ def test_successor_cable_yield_and_sampling_limits(tmp_path, progress, completed
 
 @pytest.mark.parametrize('gap, allowed', [(1799, False), (1800, True), (1740, True)])
 def test_maximum_gap_must_fit_one_progress_interval(tmp_path, gap, allowed):
-    from test_acceptance_regression_gates import successor_boundary, GROWTH
-
-    value, _ = successor_boundary()
-    value['status'] = 'completed'
+    value = successor_checkpoint()
+    complete_fixture(value)
     proof = value['successor_receipts'][GROWTH]['qualification']
     proof.update(positive_samples=20, max_observation_gap=gap)
     path = tmp_path / 'successor.json'
@@ -851,10 +957,8 @@ def test_maximum_gap_must_fit_one_progress_interval(tmp_path, gap, allowed):
 
 
 def test_maximum_gap_can_occur_only_in_the_tail(tmp_path):
-    from test_acceptance_regression_gates import successor_boundary, GROWTH
-
-    value, _ = successor_boundary()
-    value['status'] = 'completed'
+    value = successor_checkpoint()
+    complete_fixture(value)
     receipt = value['successor_receipts'][GROWTH]
     receipt['use']['completed_tick'] = 38099
     receipt['qualification'].update(positive_samples=600, produced=600,
@@ -1036,10 +1140,10 @@ def test_distinct_solid_endpoint_bounds_do_not_overlap(tmp_path, dy, allowed):
             corner['y'] += dy
     for step in second['steps']:
         step['position']['y'] += dy
-    for part in second['parts'].values():
-        part.update(role=part['role'] + ':second', unit_number=part['unit_number'] + 10,
+    second.update(route='solid:5011:5012:iron-gear-wheel:input', layout='solid-layout:2')
+    for key, part in second['parts'].items():
+        part.update(role=f"{second['route']}:{key}", unit_number=part['unit_number'] + 10,
                     receipt=part['receipt'] + ':second')
-    second.update(route='second-corridor', layout='solid-layout:2')
     memory.solid_commitments[second['route']] = second
     memory.solid_intents.append(dict(memory.solid_intents[0], source=second['source']['role'],
                                      target=second['target']['role']))
@@ -1088,9 +1192,7 @@ def test_connector_avoids_paid_construction(tmp_path, family, part, overlap):
 
 @pytest.mark.parametrize('actor', [100, 17, 999999])
 def test_character_unit_is_distinct_from_other_retained_entities(tmp_path, actor):
-    from test_cross_family_paid_identity import _input_memory
-
-    memory = _input_memory()
+    memory = input_with_output()
     owner = connector_owner()
     owner['session_id'] = memory.session_id
     route = next(iter(owner['routes'].values()))
