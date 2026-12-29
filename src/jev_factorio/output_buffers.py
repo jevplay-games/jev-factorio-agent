@@ -280,12 +280,18 @@ def flow_complete(source: str, layout: str, snapshot) -> bool:
     if (not isinstance(proof, dict) or any(type(proof.get(key)) is not int
                                          or proof[key] < 0 for key in keys)):
         return False
+    # The first sampled tick establishes a baseline; only later 30-tick
+    # intervals can increment positive_samples.
+    available_samples = (proof["last_tick"] - proof["first_tick"]) // 30
     return (proof.get("layout") == layout and type(proof.get("source_unit")) is int
             and proof["source_unit"] == row["source_unit"]
             and proof.get("conservation") is True
             and proof["last_tick"] <= snapshot.tick
             and proof["last_tick"] - proof["first_tick"] >= 120
-            and proof["positive_samples"] >= 3 and proof["received"] >= 3)
+            and proof["positive_samples"] >= 3
+            and proof["positive_samples"] <= proof["received"]
+            and proof["positive_samples"] <= available_samples
+            and proof["received"] >= 3)
 
 
 def permits(action: str, parameters: dict, snapshot) -> bool:
