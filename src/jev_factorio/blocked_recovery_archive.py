@@ -279,8 +279,10 @@ class VerifiedAttemptArchive:
             raise ValueError("Invalid persistent selection state fingerprint")
         self.validate_files()
         cursor = self._connection.execute(
-            "SELECT payload FROM attempts WHERE source_commit=? AND source_sha256=?",
-            (source["commit"], source["source_sha256"]))
+            "SELECT payload FROM attempts "
+            "WHERE source_commit=? AND source_sha256=? AND state_sha256=? "
+            "ORDER BY input_sha256",
+            (source["commit"], source["source_sha256"], state_sha256))
         try:
             rows = []
             for (payload,) in cursor:
@@ -348,8 +350,11 @@ def _new_index() -> VerifiedAttemptArchive:
         connection.execute("PRAGMA mmap_size=0")
         connection.execute("CREATE TABLE attempts ("
                             "source_commit TEXT NOT NULL, source_sha256 TEXT NOT NULL, "
-                            "input_sha256 TEXT NOT NULL, payload TEXT NOT NULL, "
+                            "input_sha256 TEXT NOT NULL, state_sha256 TEXT, "
+                            "payload TEXT NOT NULL, "
                             "PRIMARY KEY(source_commit, source_sha256, input_sha256)) WITHOUT ROWID")
+        connection.execute("CREATE INDEX attempts_selection_state ON attempts "
+                           "(source_commit, source_sha256, state_sha256, input_sha256)")
         connection.execute("CREATE TABLE segments (digest TEXT PRIMARY KEY, metadata TEXT NOT NULL) WITHOUT ROWID")
         return VerifiedAttemptArchive(tempdir, connection, database, None, None)
     except BaseException:
@@ -360,11 +365,14 @@ def _new_index() -> VerifiedAttemptArchive:
 def _index_row(index: VerifiedAttemptArchive, row: dict, session_id: str, last_tick: int) -> None:
     _validate_attempt(row, session_id, last_tick)
     source = row["source_revision"]
+    batch = row.get("selection_batch")
+    state_sha256 = batch.get("state_sha256") if isinstance(batch, dict) else None
     try:
         index._connection.execute(
-            "INSERT INTO attempts VALUES (?, ?, ?, ?)",
+            "INSERT INTO attempts VALUES (?, ?, ?, ?, ?)",
             (source["commit"], source["source_sha256"],
-             row["decision_input_sha256"], _canonical(row).decode("utf-8")))
+             row["decision_input_sha256"], state_sha256,
+             _canonical(row).decode("utf-8")))
     except sqlite3.IntegrityError as error:
         raise ValueError("Duplicate archived persistent blocked-recovery attempt") from error
 
