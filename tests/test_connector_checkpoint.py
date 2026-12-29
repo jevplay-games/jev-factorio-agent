@@ -1,4 +1,5 @@
 """Checkpoint authority for native connector payments is never inferred from topology."""
+from copy import deepcopy
 from types import SimpleNamespace
 import json
 
@@ -20,6 +21,7 @@ RECEIPT = connection_key(PARAMS)
 class Native:
     def __init__(self, row, cells):
         self.row, self.cells = row, cells
+        self.routes = {row['id']: (row, cells)}
         self.calls = []
 
     def command(self, script):
@@ -27,10 +29,10 @@ class Native:
         self.calls.append(script)
         args = script.split('connector_page(', 1)[1].split(')', 1)[0]
         receipt, offset, limit = json.loads('[' + args + ']')
-        assert receipt == RECEIPT
-        return json.dumps({'id': receipt, 'valid': self.row['state'] != 'fault',
-                           'cell_count': len(self.cells), 'offset': offset,
-                           'cells': self.cells[offset - 1:offset - 1 + limit]})
+        row, cells = self.routes[receipt]
+        return json.dumps({'id': receipt, 'valid': row['state'] != 'fault',
+                           'cell_count': len(cells), 'offset': offset,
+                           'cells': cells[offset - 1:offset - 1 + limit]})
 
 
 def fixture(*, paid=True, state='complete', unit=100):
@@ -44,6 +46,10 @@ def fixture(*, paid=True, state='complete', unit=100):
            'cell_count': 1, 'tick': 20}
     native = Native(row, cells)
     snapshot = SimpleNamespace(session_id='test-session', factory={
+        'entities': {PARAMS['source']: {'unit_number': row['source_unit']},
+                     PARAMS['target']: {'unit_number': row['target_unit']}},
+        'acceptance_runtime': {key: row[key] for key in (
+            'session_id', 'actor_unit', 'surface_index', 'force_index')},
         'connector_ownership': {'protocol': 1, 'session_id': 'test-session',
                                 'active': None if state == 'complete' else RECEIPT,
                                 'routes': {RECEIPT: row}}})
@@ -70,6 +76,7 @@ def test_lost_reply_binds_exact_paid_unit_without_repayment():
 
 def test_partial_route_retains_pending_and_blocks_another_payment():
     memory, snapshot, native = fixture(state='building')
+    pending = deepcopy(memory.pending)
     native.row['pending'] = 1
     native.row.pop('owned')  # Lua leaves ownership nil until finish.
     native.row['paid'] = 0
@@ -77,7 +84,84 @@ def test_partial_route_retains_pending_and_blocks_another_payment():
     native.cells[0]['paid'] = 0
     reconcile(memory, snapshot, native, resume=True)
     assert memory.status == 'uncertain'
+    assert memory.reason == 'Connector route needs exact reconciliation'
+    assert memory.pending == pending
+    assert memory.connector_ownership['routes'][RECEIPT]['pending'] == 1
     assert not pending_owned(memory, SimpleNamespace(parameters=PARAMS))
+
+
+@pytest.mark.parametrize(('state', 'active'), [
+    ('building', None),
+    ('building', 'f' * 64),
+    ('complete', RECEIPT),
+    ('complete', 'f' * 64),
+])
+def test_active_receipt_must_match_the_building_route(state, active):
+    memory, snapshot, native = fixture(state=state)
+    before = deepcopy(vars(memory))
+    snapshot.factory['connector_ownership']['active'] = active
+    with pytest.raises(ValueError, match='[Aa]ctive'):
+        reconcile(memory, snapshot, native, resume=True)
+    assert vars(memory) == before
+
+
+@pytest.mark.parametrize('active_is_new', [False, True])
+def test_active_receipt_cannot_cover_two_building_routes(active_is_new):
+    memory, snapshot, native = fixture(state='building')
+    reconcile(memory, snapshot, native, resume=True)
+
+    params = {**PARAMS, 'target': 'utility:other-engine'}
+    receipt = connection_key(params)
+    row = {**native.row, **params, 'id': receipt, 'target_unit': 14}
+    cells = [{**native.cells[0], 'position': {'x': 1.5, 'y': 1.5}, 'unit_number': 101}]
+    native.routes[receipt] = (row, cells)
+    snapshot.factory['entities'][params['target']] = {'unit_number': row['target_unit']}
+    ledger = snapshot.factory['connector_ownership']
+    ledger['routes'][receipt] = row
+    ledger['active'] = receipt if active_is_new else RECEIPT
+    memory.active_plan['steps'][0]['parameters'] = params
+    before = deepcopy(vars(memory))
+
+    with pytest.raises(ValueError, match='[Aa]ctive|building'):
+        reconcile(memory, snapshot, native, resume=True)
+    assert vars(memory) == before
+
+
+def test_completed_route_cannot_return_to_building_with_matching_active_receipt():
+    memory, snapshot, native = fixture()
+    reconcile(memory, snapshot, native, resume=True)
+    before = deepcopy(vars(memory))
+
+    native.row.update(state='building', owned=False)
+    snapshot.factory['connector_ownership']['active'] = RECEIPT
+    with pytest.raises(ValueError, match='[Cc]omplete|regress'):
+        reconcile(memory, snapshot, native, resume=True)
+    assert vars(memory) == before
+    assert pending_owned(memory, SimpleNamespace(parameters=PARAMS))
+
+
+def test_active_route_can_complete_with_its_exact_paid_cells():
+    memory, snapshot, native = fixture(state='building')
+    native.cells.append({'index': 2, 'position': {'x': 1.5, 'y': 1.5},
+                         'unit_number': None, 'paid': 0, 'external': False})
+    native.row['cell_count'] = 2
+    reconcile(memory, snapshot, native, resume=True)
+    step = SimpleNamespace(parameters=PARAMS)
+    assert not pending_owned(memory, step)
+    before = deepcopy(memory.connector_ownership['routes'][RECEIPT])
+    pending = deepcopy(memory.pending)
+
+    native.cells[1].update(unit_number=101, paid=1)
+    native.row.update(state='complete', owned=True, paid=2)
+    snapshot.factory['connector_ownership']['active'] = None
+    reconcile(memory, snapshot, native, resume=True)
+
+    after = memory.connector_ownership['routes'][RECEIPT]
+    assert after['state'] == 'complete'
+    assert after['cells'][0] == before['cells'][0]
+    assert after['cells'][1]['unit_number'] == 101
+    assert pending_owned(memory, step)
+    assert memory.pending == pending
 
 
 def test_old_checkpoint_cannot_adopt_native_route_or_empty_new_protocol():
