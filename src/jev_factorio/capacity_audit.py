@@ -71,10 +71,30 @@ def parse_cpu_max(text: str) -> dict:
             'cpu_equivalents': quota / period if quota is not None else None}
 
 
-def parse_cpu_set(text: str) -> set[int]:
+def _merge_cpu_ranges(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Merge inclusive ranges so expansion work follows the union, not overlap."""
+    merged = []
+    for first, last in sorted(intervals):
+        if merged and first <= merged[-1][1] + 1:
+            previous_first, previous_last = merged[-1]
+            merged[-1] = (previous_first, max(previous_last, last))
+        else:
+            merged.append((first, last))
+    return merged
+
+
+def _expand_cpu_ranges(intervals: list[tuple[int, int]]) -> set[int]:
+    """Expand already-merged ranges; each CPU is visited at most once."""
     result = set()
+    for first, last in intervals:
+        result.update(range(first, last + 1))
+    return result
+
+
+def parse_cpu_set(text: str) -> set[int]:
+    intervals = []
     if not text.strip():
-        return result
+        return set()
     for entry in text.strip().split(','):
         if not re.fullmatch(r'[0-9]{1,5}(?:-[0-9]{1,5})?', entry):
             raise ValueError('Invalid CPU set')
@@ -82,8 +102,8 @@ def parse_cpu_set(text: str) -> set[int]:
         first, last = int(bounds[0]), int(bounds[-1])
         if not 0 <= first <= last <= MAX_CPU:
             raise ValueError('CPU set exceeds audit budget')
-        result.update(range(first, last + 1))
-    return result
+        intervals.append((first, last))
+    return _expand_cpu_ranges(_merge_cpu_ranges(intervals))
 
 
 def _keyed(text: str | None, allowed: set[str]) -> dict:
