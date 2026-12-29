@@ -372,30 +372,37 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
     prior_status = prior.get('status')
     displayed_since = prior.get('blocked_since')
     displayed_wait = prior_status in ('blocked', 'uncertain', 'crafting', 'researching', 'smelting')
+    non_wait_status = prior_status in ('unknown', 'progressing', 'no_progress', 'stopped', 'completed')
+    invalid_native_baseline = 'invalid retained native progress evidence'
+    # Early returns may save a rejection without a probe error. A running poll
+    # that repairs a stored native baseline also displays unknown, but accepts
+    # the current observation and can end a wait.
+    prior_rejected = (prior.get('probe_error') or prior.get('clock_warning')
+                      or (prior_status == 'unknown'
+                          and prior.get('reason') != invalid_native_baseline))
     if displayed_wait:
         valid_display = (valid_prior_at and number(displayed_since)
                          and 0 <= displayed_since <= reference_at)
     else:
-        valid_display = displayed_since is None and (
-            'status' not in prior or prior_status in
-            ('unknown', 'progressing', 'no_progress', 'stopped', 'completed'))
+        valid_display = displayed_since is None and ('status' not in prior or non_wait_status)
     has_episode = 'accepted_blocked_since' in prior
     if has_episode or valid_rollback:
         since = prior.get('accepted_blocked_since')
         valid_episode = has_episode and (since is None or (
             number(since) and reference_at is not None and 0 <= since <= reference_at))
         # A rejected poll can display a wait without accepting its start.
-        if (displayed_wait and valid_display and not prior.get('probe_error')
+        if (displayed_wait and valid_display and not prior_rejected
                 and (not valid_episode or since != displayed_since)):
             since = displayed_since
             valid_episode = False
-        elif not valid_episode:
+        elif not valid_episode or (since is not None and non_wait_status and not prior_rejected):
             since = None
+            valid_episode = False
     else:
         # Older states stored the episode only in the displayed classification.
         since = displayed_since
         valid_episode = valid_display and (since is None or (
-            not prior.get('probe_error') and (since <= now or clock_regressed)))
+            not prior_rejected and (since <= now or clock_regressed)))
         if not valid_episode:
             since = None
     result['accepted_blocked_since'] = since
@@ -411,9 +418,10 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
     native_fields = (('background_craft', 'craft_progress', craft_progress),
                      ('native_research', 'research_progress', research_progress),
                      ('native_smelting', 'smelting_progress', smelting_progress))
-    # Rejected polls keep the last accepted native observation time. Older
-    # states and accepted polls use the monitor poll time itself.
-    native_at = prior.get('native_observed_at', prior_at)
+    # A rejected poll must carry the original time with its retained evidence.
+    # Accepted observations can use the monitor poll time itself.
+    missing_retained_time = prior_rejected and 'native_observed_at' not in prior
+    native_at = prior.get('native_observed_at', None if missing_retained_time else prior_at)
     valid_native_at = (number(native_at) and reference_at is not None
                        and 0 <= native_at <= reference_at)
     if 'native_observed_at' in prior and not valid_native_at:
@@ -422,6 +430,9 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
     for _, key, project in native_fields:
         retained = prior.get(key)
         if retained is None:
+            continue
+        if missing_retained_time:
+            result['state_error'] = 'Jev warning: invalid stored state'
             continue
         try:
             baseline = project(retained, retained, native_at)
@@ -481,7 +492,7 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
         current = sample.get(field)
         try:
             if key in invalid_baselines:
-                raise _InvalidBaseline('invalid retained native progress evidence')
+                raise _InvalidBaseline(invalid_native_baseline)
             current_native[key] = project(current, result[key] if continuous_sample else None,
                                           now, prior_at=native_at)
         except _InvalidBaseline as error:

@@ -61,9 +61,11 @@ This evidence grants no gameplay retry or research-completion credit.
 Rejected polls preserve the last valid native observations. A gap as long as the
 stall interval starts a new baseline for craft, research and smelting, measured
 from the last accepted observation. A larger counter after that gap cannot prove
-that the work happened recently. Rejected polls preserve the original foreground
-wait and completed-action timestamps. The wait age resumes when an accepted poll
-still shows a wait, and an accepted poll that ends the wait clears its timestamp.
+that the work happened recently. If a rejected poll's saved native evidence is
+missing its observation time, the monitor warns and starts a fresh baseline.
+Rejected polls preserve the original foreground wait and completed-action
+timestamps. The wait age resumes when an accepted poll still shows a wait, and
+an accepted poll that ends the wait clears its timestamp.
 
 By default, sample every 15 seconds, label heartbeats older than 30 seconds
 unknown, and flag 120 seconds without verified useful progress. Policy waits

@@ -386,7 +386,7 @@ def test_rollback_survives_changing_probe_errors(poll):
     ({'owner_phase': 'stopped_by_service_owner'}, 'stopped', 'stopped by service owner'),
 ])
 def test_terminal_state_on_repeated_tick_during_rollback(terminal, status, reason, poll):
-    poll(sample(last_progress_at=999))
+    poll(sample(last_progress_at=999, checkpoint_status='blocked'))
     assert poll(b'null', now=990)['reason'] == 'monitor clock regressed'
     probe = sample(at=991, last_progress_at=None, **terminal)
     for changed in ({'at': 960}, {'session_id': 'other'}):
@@ -397,10 +397,12 @@ def test_terminal_state_on_repeated_tick_during_rollback(terminal, status, reaso
     assert state['attention'] and 'monitor clock regressed' in state['banner']
     assert not state['probe_error'] and not state['automatic_recovery_allowed']
     assert (state['progress_tick'], state['last_progress_at'], state['rollback_at']) == (80, 999, 1000)
+    assert state['accepted_blocked_since'] == 1000
 
     recovered = poll({**probe, 'at': 1000}, now=1000)
     assert (recovered['status'], recovered['reason']) == (status, reason)
     assert not recovered['attention'] and 'monitor clock regressed' not in recovered['banner']
+    assert not recovered['state_error'] and recovered['accepted_blocked_since'] is None
     assert (recovered['progress_tick'], recovered['last_progress_at']) == (80, 999)
 
 
@@ -1007,6 +1009,35 @@ def test_block_episode_survives_rejected_polls(rejected_probe, expected, poll):
     assert (restarted['blocked_since'], restarted['blocked_age_seconds']) == (922, 0)
 
 
+@pytest.mark.parametrize('end_fields, status', [
+    ({}, 'no_progress'),
+    ({'progress_tick': 81, 'last_progress_at': NOW}, 'progressing'),
+    ({'child_alive': False}, 'stopped'),
+    ({'checkpoint_status': 'completed'}, 'completed'),
+])
+def test_saved_start_after_accepted_wait_end_warns_and_restarts_wait(
+        end_fields, status, poll, tmp_path, capsys):
+    blocked = sample(at=800, checkpoint_status='blocked', reason='low choice confidence')
+    start = poll(blocked, now=800)['blocked_since']
+    ended = poll(sample(**end_fields))
+    assert ended['status'] == status and not ended['probe_error']
+    assert ended['blocked_since'] is None and ended['accepted_blocked_since'] is None
+    ended['accepted_blocked_since'] = start
+    (tmp_path / 'status.json').write_text(json.dumps(ended))
+    capsys.readouterr()
+
+    blocked.update(progress_tick=ended['progress_tick'], last_progress_at=ended['last_progress_at'])
+    state = poll({**blocked, 'at': NOW + 15}, now=NOW + 15)
+    assert state['status'] == 'blocked' and not state['probe_error']
+    assert state['state_error'] and 'stored state' in state['banner']
+    assert state['blocked_since'] == state['accepted_blocked_since'] == NOW + 15
+    assert state['blocked_age_seconds'] == 0
+    assert_visible_warning(state, tmp_path, capsys)
+
+    resumed = poll({**blocked, 'at': NOW + 30}, now=NOW + 30)
+    assert not resumed['state_error'] and resumed['blocked_age_seconds'] == 15
+
+
 @pytest.mark.parametrize('missing_start', [False, True])
 def test_rejected_block_cannot_start_an_episode(missing_start, poll, tmp_path):
     blocked = sample(at=800, checkpoint_status='blocked', reason='low choice confidence')
@@ -1177,6 +1208,48 @@ def test_invalid_saved_native_observation_time_cannot_credit_advancement(poll, t
     recovered = poll({**blocked, 'at': NOW + 3, 'native_research': {
         **research, 'observed_tick': 42, 'progress': 0.4}}, now=NOW + 3)
     assert recovered['status'] == 'researching' and not recovered['attention']
+
+
+@native_cases
+@pytest.mark.parametrize('rejected_fields', [{'pending': []}, {'at': 800}, {'progress_tick': 79}])
+def test_missing_native_observation_time_after_rejection_warns_and_resets_baseline(
+        field, key, current, movement, rejected_fields, poll, tmp_path, capsys):
+    initial = poll(sample(at=800, **{field: current}), now=800)
+    rejected_probe = sample(at=950, checkpoint_status='blocked')
+    rejected = poll({**rejected_probe, **rejected_fields}, now=950)
+    assert rejected[key] == initial[key]
+    assert rejected.pop('native_observed_at') == 800
+    (tmp_path / 'status.json').write_text(json.dumps(rejected))
+    capsys.readouterr()
+
+    advanced = {**current, **movement, 'observed_tick': 41}
+    blocked = sample(checkpoint_status='blocked', reason='low choice confidence', **{field: advanced})
+    state = poll(blocked)
+    assert state['status'] == 'blocked' and not state['probe_error']
+    assert state['state_error'] and 'stored state' in state['banner']
+    assert state['progress_tick'] == 80 and state['last_progress_at'] == 700
+    retained = state[key]
+    assert retained['observed_tick'] == 41
+    assert retained.get('machines', [retained])[0]['advanced_at'] is None
+    assert_visible_warning(state, tmp_path, capsys)
+
+    resumed = poll({**blocked, 'at': NOW + 1}, now=NOW + 1)
+    assert resumed['status'] == 'blocked' and not resumed['state_error']
+
+
+@pytest.mark.parametrize('legacy_state', [False, True])
+def test_accepted_native_observation_can_use_saved_poll_time(legacy_state, poll, tmp_path):
+    research = {'technology': 'automation', 'force_index': 1, 'observed_tick': 40, 'progress': 0.2}
+    previous = poll(sample(at=950, native_research=research), now=950)
+    assert 'native_observed_at' not in previous
+    if legacy_state:
+        del previous['accepted_blocked_since']
+        (tmp_path / 'status.json').write_text(json.dumps(previous))
+
+    blocked = sample(checkpoint_status='blocked', reason='low choice confidence',
+                     native_research={**research, 'observed_tick': 41, 'progress': 0.3})
+    state = poll(blocked)
+    assert state['status'] == 'researching' and not state['state_error'] and not state['attention']
 
 
 @native_cases
