@@ -493,6 +493,61 @@ def test_baseline_reset_preserves_new_completion(key, field, current, corrupt, p
     assert repeated['last_progress_at'] == 700
 
 
+def test_bad_craft_baseline_preserves_independent_research_advancement(poll, tmp_path):
+    research = {'technology': 'automation', 'force_index': 1,
+                'progress': 0.1, 'observed_tick': 40}
+    previous = poll(sample(background_craft=CRAFT, native_research=research))
+    previous['craft_progress']['finished'] = -1
+    (tmp_path / 'status.json').write_text(json.dumps(previous))
+    advanced = {**research, 'progress': 0.2, 'observed_tick': 41}
+    state = poll(sample(background_craft=CRAFT, native_research=advanced))
+    assert state['state_error'] and state['attention']
+    assert state['craft_progress']['advanced_at'] is None
+    assert state['research_progress']['advanced_at'] == NOW
+    recovered = poll(sample(at=NOW + 1, checkpoint_status='blocked',
+                            reason='low choice confidence', background_craft=CRAFT,
+                            native_research=advanced), now=NOW + 1)
+    assert recovered['status'] == 'researching'
+    assert not recovered['state_error'] and not recovered['attention']
+
+
+@pytest.mark.parametrize('field,key,baseline,replacement', [
+    ('background_craft', 'craft_progress', CRAFT, {**CRAFT, 'receipt': 'craft-2'}),
+    ('native_research', 'research_progress',
+     {'technology': 'automation', 'force_index': 1, 'progress': 0.1, 'observed_tick': 40},
+     {'technology': 'logistics', 'force_index': 1, 'progress': 0.1, 'observed_tick': 40}),
+    ('native_smelting', 'smelting_progress',
+     {'force_index': 1, 'observed_tick': 40, 'machines': [FURNACE]},
+     {'force_index': 1, 'observed_tick': 40, 'machines': [{**FURNACE, 'unit_number': 2}]}),
+])
+@pytest.mark.parametrize('current_kind', ['absent', 'replacement'])
+@pytest.mark.parametrize('bad_stamp', [[], 0, 1100])
+def test_bad_retained_timestamp_warns_before_absence_or_replacement(
+        field, key, baseline, replacement, current_kind, bad_stamp, poll, tmp_path):
+    previous = poll(sample(last_progress_at=999, **{field: baseline}))
+    retained = previous[key]
+    target = retained.get('machines', [retained])[0]
+    target['advanced_at'] = bad_stamp
+    # Zero is only invalid when no earlier progress could have occurred.
+    if bad_stamp == 0:
+        if field == 'background_craft':
+            target['finished'] = 0
+        elif field == 'native_research':
+            target['progress'] = 0
+        else:
+            target['products_finished'] = 0
+    (tmp_path / 'status.json').write_text(json.dumps(previous))
+    current = replacement if current_kind == 'replacement' else None
+    state = poll(sample(last_progress_at=999, **{field: current}))
+    assert state['status'] == 'unknown'
+    assert state['attention'] and 'stored state' in state['banner']
+    clean = state[key]
+    if clean is not None:
+        assert clean.get('machines', [clean])[0]['advanced_at'] is None
+    recovered = poll(sample(at=NOW + 1, last_progress_at=999, **{field: current}), now=NOW + 1)
+    assert recovered['status'] == 'progressing' and not recovered['state_error']
+
+
 @pytest.mark.parametrize('changes,expected', [
     ({'reason': []}, 'unknown'),
     ({'reason': {}, 'checkpoint_status': 'completed'}, 'completed'),

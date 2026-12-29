@@ -388,10 +388,11 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
         current = sample.get(field)
         retained = prior.get(key) if continuous_sample else None
         try:
-            # Validate stored counters separately from changes between polls.
+            # Validate the entire stored record, including its advancement time,
+            # independently of the current observation and its identity.
             if retained is not None:
                 try:
-                    project(retained, None, now)
+                    project(retained, retained, now, prior_at=prior_at)
                 except ValueError as error:
                     raise _InvalidBaseline('invalid retained native progress evidence') from error
             result[key] = project(current, retained, now, prior_at=prior_at)
@@ -487,10 +488,10 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
             result.pop('rejected_progress_time', None)
         result.update(progress_tick=tick, last_progress_at=stamp,
                       progress_age_seconds=max(0, now - stamp) if stamp is not None else None)
-    if not valid_probe or baseline_error:
+    if not valid_probe:
         result.update(craft_progress=None, research_progress=None, smelting_progress=None)
-        if valid_probe:
-            result.update(resets)
+    else:
+        result.update(resets)
     return result
 
 
