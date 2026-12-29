@@ -343,6 +343,14 @@ class AsyncMockJevClient:
             payload_sha256 = request_payload_sha256(snapshot)
         if decision_lease is not None:
             decision_lease.mark_may_have_been_sent()
+            # Durable send admission can consume the remaining budget. Since
+            # the mock evaluator has not run yet, expiry here is still proven
+            # not sent and must be closed through the lease before evaluation.
+            if deadline is not None and deadline <= time.monotonic():
+                error = AsyncProviderDeadlineExceeded(
+                    "provider request deadline expired", identity)
+                decision_lease.record_failure(error, NOT_SENT)
+                raise error
         answers = MockJevClient().evaluate(snapshot["state"], snapshot["questions"])
         if decision_lease is None:
             return make_result(identity, answers, None, self.model, self.model,
