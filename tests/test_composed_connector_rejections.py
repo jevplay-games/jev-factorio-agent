@@ -94,6 +94,42 @@ def test_changed_donor_page_rejected_before_credit(tmp_path):
     evidence(after, expected)
 
 
+def test_completed_route_active_receipt_is_rejected_on_public_resume(tmp_path):
+    loop, before, snapshot = composed(tmp_path)
+    receipt = next(iter(before.connector_ownership['routes']))
+    # A completed route cannot be advertised as the route currently being built.
+    snapshot.factory['connector_ownership']['active'] = receipt
+    path = tmp_path / 'controller.json'
+
+    with pytest.raises(ValueError, match='Invalid active connector route'):
+        loop.step()
+
+    after = restored(path, before)
+    assert after.status == 'uncertain'
+    assert after.attempt['observation_error']['stage'] == 'observe'
+    expected = deepcopy(before)
+    expected.attempt['observation_error'] = after.attempt['observation_error']
+    evidence(after, expected)
+
+
+def test_extension_route_evidence_rejected_through_public_composition(tmp_path):
+    loop, before, snapshot = composed(tmp_path)
+    # A composed extension cannot silently omit an already paid route receipt.
+    receipt = next(iter(before.connector_ownership['routes']))
+    del snapshot.factory['connector_ownership']['routes'][receipt]
+    path = tmp_path / 'controller.json'
+
+    with pytest.raises(ValueError, match='Native connector route disappeared'):
+        loop.step()
+
+    after = restored(path, before)
+    assert after.status == 'uncertain'
+    assert after.attempt['observation_error']['stage'] == 'observe'
+    expected = deepcopy(before)
+    expected.attempt['observation_error'] = after.attempt['observation_error']
+    evidence(after, expected)
+
+
 def test_missing_direct_anchor_reaches_composed_verification(tmp_path, monkeypatch):
     loop, before, _ = composed(tmp_path)
     step = Plan.from_dict(before.active_plan).steps[0]

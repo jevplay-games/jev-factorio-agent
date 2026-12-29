@@ -310,6 +310,64 @@ def _dashboard_record(tick: int, *, amount: int = 3) -> dict:
     }
 
 
+def _batch_wait(tick):
+    record = _dashboard_record(tick)
+    record["decision"] = None
+    record["persistent_recovery"]["phase"] = "alternative_batch_limit_waiting"
+    return record
+
+
+@pytest.mark.parametrize("change", [
+    {"status": "running"}, {"action": "factory_insert"}, {"verified": True},
+    {"model_call": True}, {"model_call": 0}, {"decision": {"model_called": False}},
+    {"persistent_recovery": {"phase": "alternative_batch_limit_waiting", "model_call": True}},
+    {"persistent_recovery": {"phase": "unknown", "model_call": False}},
+    {"session_id": "other"}, {"code_revision": None},
+])
+def test_dashboard_batch_limit_non_wait_or_unbound_record_stays_full(tmp_path, change):
+    path = tmp_path / "events.jsonl"
+    with EventWriter(path) as writer:
+        writer.emit("decision_recorded", 7, record=_batch_wait(1))
+        writer.emit("decision_recorded", 7, record=_batch_wait(2))
+        writer.emit("decision_recorded", 7, record={**_batch_wait(3), **change})
+    wires = [parse_json(line) for line in path.read_bytes().splitlines()]
+    assert MARKER in wires[1]
+    assert wires[2]["data"]["record"]["tick"] == 3
+
+
+def test_dashboard_recovered_batch_limit_is_full_before_observation_wait(tmp_path):
+    from types import SimpleNamespace
+    from jev_factorio.dashboard import attach
+
+    # A restart can report the limit without making a new model call. The
+    # controller's one-shot wait flag distinguishes the subsequent observation.
+    loop = SimpleNamespace(backend=None, jev=None, target="rocket_launch", policy="jev",
+                           _observe=None, _refresh_goals=None, _save=None,
+                           _verify_pending=None, step=None, _record=lambda row: row)
+    path = tmp_path / "events.jsonl"
+    with EventWriter(path) as writer:
+        attach(loop, writer)
+        for tick, compact in [(1, True), (2, False), (3, True)]:
+            loop._compact_next_record = compact
+            row = _batch_wait(tick)
+            row["state"]["inventory"] = {f"fixture-item-{i}": i for i in range(100)}
+            loop._record(row)
+
+    raw = path.read_bytes()
+    wires = [parse_json(line) for line in raw.splitlines()]
+    assert wires[2]["data"]["record"]["tick"] == 2
+    assert wires[3][MARKER]["anchor_tick"] == 2
+    assert wires[3][MARKER]["record_tick"] == 3
+    monitor = Monitor(path)
+    monitor.poll()
+    snapshot = monitor.snapshot()
+    assert snapshot["source"]["reconstruction_status"] == "ok"
+    assert snapshot["view"]["tick"] == snapshot["view"]["state"]["tick"] == 3
+    assert snapshot["view"]["persistent_recovery"]["phase"] == "alternative_batch_limit_waiting"
+    with pytest.raises(ValueError, match="anchor"):
+        decode_jsonl(raw.splitlines(keepends=True)[3], "dashboard")
+
+
 def test_dashboard_oversized_decision_truncates_and_continues(tmp_path):
     path = tmp_path / "events.jsonl"
     with EventWriter(path) as writer:
