@@ -76,6 +76,8 @@ def test_proc_stat_uses_only_validated_per_cpu_rows_for_cpu_ids():
 @pytest.mark.parametrize('rows', [
     # Zero-padded aliases must not count as two distinct processor IDs.
     'cpu1 1 2 3 4 5 6 7 8\ncpu01 1 2 3 4 5 6 7 8\n',
+    'cpu01 1 2 3 4 5 6 7 8\n',
+    'cpu00 1 2 3 4 5 6 7 8\n',
     # A malformed per-CPU counter invalidates topology inference.
     'cpu0 1 2 3 4 5 6 7 nope\n',
     # An incomplete per-CPU accounting row is not evidence of a CPU ID.

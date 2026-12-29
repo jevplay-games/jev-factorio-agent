@@ -213,14 +213,15 @@ def test_membership_continuity_without_process_identity_never_claims_pid_reuse_c
     assert report['target_binding']['pid_reuse_checked'] is False
 
 
-def test_verified_stable_process_identity_is_distinct_from_membership_only(tmp_path):
+def test_matching_process_tokens_are_bounded_evidence_not_reuse_protection(tmp_path):
     proc, cg, leaf, pid = _numeric_process_fixture(tmp_path)
     before = audit.read_sample(proc_root=proc, cgroup_root=cg, pid=pid)
     after = audit.read_sample(proc_root=proc, cgroup_root=cg, pid=pid)
     report = audit.compare_samples(before, after)
     assert report['target_binding']['state'] == 'observed_stable'
-    assert report['target_binding']['process_state'] == 'verified_stable'
-    assert report['target_binding']['pid_reuse_checked'] is True
+    # A replacement within the same clock tick could have this same token.
+    assert report['target_binding']['process_state'] == 'observed_match'
+    assert report['target_binding']['pid_reuse_checked'] is False
     assert pid not in json.dumps(report)
     assert '1234' not in json.dumps(report)
 
@@ -247,10 +248,29 @@ def test_process_replacement_without_group_change_is_reported_without_identity_d
     assert during['target_binding']['state'] == 'observed_stable'
     assert during['target_binding']['process_identity'] == 'replaced'
     assert report['target_binding']['process_state'] == 'replaced'
-    assert report['target_binding']['pid_reuse_checked'] is True
+    assert report['target_binding']['pid_reuse_checked'] is False
     assert report['capacity']['affinity_cpu_count'] is None
     serialized = json.dumps(report)
     assert pid not in serialized
     assert '1234' not in serialized
     assert '5678' not in serialized
     assert str(tmp_path) not in serialized
+
+
+@pytest.mark.parametrize('mutate', [
+    lambda s: s.replace('(fixture process ) name)', 'fixture process ) name)', 1),
+    lambda s: s.replace('(fixture process ) name)', 'junk (fixture process ) name)', 1),
+    lambda s: s.replace(' S ', ' BAD ', 1),
+    lambda s: s.replace(' S 4 ', ' S invalid ', 1),
+    lambda s: s.replace(' 9 10 ', ' -9 10 ', 1),
+    lambda s: s.replace(' 16 17 ', ' 16 nope ', 1),
+])
+def test_malformed_process_stat_cannot_establish_identity(tmp_path, mutate):
+    proc, cg, leaf, pid = _numeric_process_fixture(tmp_path)
+    (proc/pid/'stat').write_text(mutate(_proc_stat(pid, 1234)))
+    before = audit.read_sample(proc_root=proc, cgroup_root=cg, pid=pid)
+    after = audit.read_sample(proc_root=proc, cgroup_root=cg, pid=pid)
+    report = audit.compare_samples(before, after)
+    assert before['target_binding']['process_identity'] == 'unavailable'
+    assert report['target_binding']['process_state'] == 'unavailable'
+    assert report['target_binding']['pid_reuse_checked'] is False

@@ -106,8 +106,7 @@ def parse_proc_stat(text: str) -> dict:
         raise ValueError('Missing aggregate CPU accounting')
     values = [_integer(value) for value in rows[0]]
     # CPU IDs are useful only when every per-CPU row is structurally sound.
-    # Normalize decimal IDs before duplicate detection so cpu0/cpu00 is an
-    # ambiguous alias rather than evidence for two advertised CPUs.
+    # Only canonical decimal IDs can establish advertised CPUs.
     cpu_ids = []
     cpu_rows_valid = True
     for line in lines:
@@ -123,7 +122,7 @@ def parse_proc_stat(text: str) -> dict:
                 raise ValueError('Incomplete per-CPU accounting row')
             [_integer(value) for value in parts[1:]]
             cpu_id = int(match.group(1))
-            if cpu_id > MAX_CPU:
+            if match.group(1) != str(cpu_id) or cpu_id > MAX_CPU:
                 raise ValueError('CPU ID exceeds audit budget')
             cpu_ids.append(cpu_id)
         except ValueError:
@@ -143,17 +142,24 @@ def _process_identity(text: str | None, expected_pid: str) -> tuple[int, int] | 
     """Read only PID and start ticks from proc stat; never retain command text."""
     if text is None:
         return None
-    # comm is parenthesized and may itself contain spaces or parentheses.
-    close = text.rfind(')')
-    if close < 0:
+    # comm may contain whitespace, newlines and parentheses. The last closing
+    # parenthesis precedes the state; numeric fields cannot contain one.
+    match = re.fullmatch(r'([1-9][0-9]{0,9}) \((.*)\) (.*)', text.rstrip('\n'), re.DOTALL)
+    if match is None:
         return None
-    head = text[:text.find(' ')]
-    tail = text[close + 1:].split()
-    if not re.fullmatch(r'[1-9][0-9]{0,9}', head) or len(tail) < 20:
+    head, _, fields = match.groups()
+    tail = fields.split()
+    if len(tail) < 20 or tail[0] not in set('RSDZTWtXxKWP I'.replace(' ', '')):
         return None
     if expected_pid != 'self' and head != expected_pid:
         return None
     try:
+        # Fields 4-8 and 16-21 are signed; 9-15 and 22 are unsigned.
+        for value in tail[1:6] + tail[13:19]:
+            if not re.fullmatch(r'-?[0-9]{1,20}', value):
+                raise ValueError('Invalid signed stat field')
+        for value in tail[6:13]:
+            _integer(value)
         start_ticks = _integer(tail[19])
         pid_number = _integer(head, positive=True)
     except ValueError:
@@ -165,10 +171,10 @@ def _sample_process_identity(first, last) -> dict:
     if first is None or last is None:
         state = 'unavailable'
     elif first == last:
-        state = 'verified_stable'
+        state = 'observed_match'
     else:
         state = 'replaced'
-    return {'state': state, 'token': last if state == 'verified_stable' else None}
+    return {'state': state, 'token': last if state == 'observed_match' else None}
 
 
 def _pressure(text: str, *, reject_unknown=False) -> dict:
@@ -393,9 +399,9 @@ def _binding_report(sample: dict) -> dict:
     return {
         'state': state if state in ('observed_stable', 'changed', 'unknown', 'explicit_unbound') else 'unknown',
         'selection': selection if selection in ('automatic', 'explicit_leaf') else 'legacy',
-        'process_state': process_state if process_state in ('verified_stable', 'replaced') else 'unavailable',
+        'process_state': process_state if process_state in ('observed_match', 'replaced') else 'unavailable',
         'process_token': process_token,
-        'pid_reuse_checked': process_state in ('verified_stable', 'replaced'),
+        'pid_reuse_checked': False,
         'semantics': 'two_membership_reads_not_atomic_no_PID_reuse_check'
                     if raw else 'legacy_target_binding_unverified'}
 
@@ -404,14 +410,14 @@ def _process_identity_across_samples(before: dict, after: dict, boot_same) -> tu
     first, last = before.get('process_token'), after.get('process_token')
     first_state, last_state = before.get('process_state'), after.get('process_state')
     if 'replaced' in (first_state, last_state):
-        return 'replaced', True
-    if first_state != 'verified_stable' or last_state != 'verified_stable':
+        return 'replaced', False
+    if first_state != 'observed_match' or last_state != 'observed_match':
         return 'unavailable', False
     if boot_same is False:
-        return 'replaced', True
+        return 'replaced', False
     if boot_same is None or first is None or last is None:
         return 'unavailable', False
-    return ('verified_stable', True) if first == last else ('replaced', True)
+    return ('observed_match', False) if first == last else ('replaced', False)
 
 
 def _interval_binding(before: dict, after: dict, boot_same) -> dict:
