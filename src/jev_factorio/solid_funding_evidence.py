@@ -649,7 +649,8 @@ def _ordinary_frontier_matches(record: dict, definition: dict, budgets: dict,
                                             or diagnostics.get('independent_research_gather_ids')))
                               and plan_id.startswith('factory:factory_gather:')
                               and ':remainder-quantity:' not in plan_id)
-        if ((late_capital or ':remainder-quantity:' in plan_id or plan_id in partial_bases or plan_id in deferred)
+        if ((late_capital or recompiled_capital or ':remainder-quantity:' in plan_id
+             or plan_id in partial_bases or plan_id in deferred)
                 and not _gather_identity_matches(record, plan_id, selected, history, session_id,
                                                  deferred=plan_id in deferred,
                                                  legacy_background=background_active,

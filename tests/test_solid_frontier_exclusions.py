@@ -1077,6 +1077,46 @@ def test_recompiled_gather_replay_current_and_legacy(tmp_path, monkeypatch):
     assert funding_history_issues(initial, [record], final)
 
 
+@pytest.mark.parametrize('schema', [1, 2])
+def test_recompiled_unselected_gather_without_receipt_binds_site(tmp_path, monkeypatch, schema):
+    from jev_factorio.planning import capital
+    from jev_factorio.planning.ready_work import ReadyWorkPlanner
+    from test_capital_investments import offer, scenario
+    from test_factory import snapshot
+    from test_solid_funding_background_terminal import background_loop
+
+    catalog, world = scenario()
+    stale = offer(catalog, world)
+    loop, backend = background_loop(tmp_path, target='rocket_launch')
+    loop.catalog = catalog
+    backend.state.factory['research'] = ''
+    backend.state.nearby_resources['stone'] = 4
+    backend.state.factory['fair_resource_targets']['stone'] = snapshot().factory['fair_resource_targets']['stone']
+    gather = ReadyWorkPlanner(catalog, backend.state, loop.target)._need('stone', 4)
+    craft = Plan('ordinary-gears', 'rocket_launch', 'Ordinary production', (
+        Step('factory_craft', 'inventory', 'iron-gear-wheel', 1,
+             costs={'iron-plate': 2}, parameters={'recipe': 'iron-gear-wheel', 'batches': 1}),))
+    loop.memory.failures[stale.materials[capital.MARKER]['spec']['key']] = 2
+    monkeypatch.setattr(ReadyWorkPlanner, 'candidates', lambda self: [gather, craft])
+    loop._compile_candidates = lambda state: ([stale], '')
+    loop._fallback_plan = lambda plans: next(p for p in plans if p.id == craft.id)
+    initial = asdict(loop.memory)
+    record = loop.step()
+    final = asdict(loop.memory)
+    d = record['planning_diagnostics']
+    assert record['decision']['plan_id'] == craft.id
+    assert d['capital_recompiled_gather_ids'] == [gather.id]
+    assert not any(e['kind'] == 'gather_partial_progress' for e in record['history'])
+    if schema == 1:
+        d['schema'] = 1
+        del d['capital_recompiled_gather_ids']
+    assert not funding_history_issues(initial, [record], final)
+
+    # The observed site changed while the alternative's captured ID did not.
+    record['state']['factory']['fair_resource_targets']['stone']['position']['x'] += 1
+    assert 'solid_funding_ordinary_frontier_unproven' in funding_history_issues(initial, [record], final)
+
+
 @pytest.mark.parametrize('mode', ['running', 'complete_on_dispatch', 'research_wait', 'research_probe'])
 @pytest.mark.parametrize('legacy', [False, True])
 def test_background_partial_gather_identity(tmp_path, monkeypatch, mode, legacy):
