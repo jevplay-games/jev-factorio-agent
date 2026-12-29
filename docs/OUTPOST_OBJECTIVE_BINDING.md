@@ -21,17 +21,22 @@ JEV gate or claim an outpost's future payback.
 
 ## Repair
 
-Objective binding version 4 recognizes the existing typed, same-tick parent
-demand proof and verifies the retained parent document against the marker's
-purpose. The planner's original scope and executable steps stay intact.
+Objective binding version 4 introduced verification of the retained parent
+document against the typed, same-tick demand proof. Version 6 uses the same
+current-parent check for model-facing evidence, the local target and the
+progress instructions. It rechecks the retained parent after each candidate
+count or byte trim. If the check fails, the request keeps the executable gather
+step and its independently observed start facts. The evidence copy omits the
+parent-demand witness, dependent target and recipe path, promoted immediate
+scope, parent-demand reason and current raw-material bill.
 
-During two-stage choice, an assessed parent that JEV rejected can remain in
-`local_objective_parent_plans` as demand evidence. It is absent from
-`candidate_plans` and the choice criteria. This prevents the approved manual
-alternative losing its purpose when the rejected investment is filtered out.
-The full evidence counts toward the request byte limit. An unassessed parent
-removed by initial candidate or byte trimming cannot qualify the alternative.
-Saved version 2/3 decisions reconstruct their original requests.
+During two-stage choice, a matching assessed parent that JEV rejected can
+remain in `local_objective_parent_plans` as demand evidence for the manual
+alternative. `candidate_plans` and the choice criteria list only eligible
+plans.
+The full evidence counts toward the request byte limit. Saved decisions through
+binding version 5 reconstruct their original assessment and choice requests
+byte for byte.
 
 ## Efficient diagnosis and recovery
 
@@ -42,8 +47,8 @@ Saved version 2/3 decisions reconstruct their original requests.
 2. Replay the composed planner and request builder offline. The captured fixture
    `native-v39-outpost-objective.json` records the accepted snapshot and relevant
    planner state without provider credentials or gameplay calls.
-3. Test assessment and filtered choice, stale/malformed evidence, changed parent
-   purpose, initial request trimming, byte bounds, and legacy durable requests.
+3. Test both model packets with stale evidence, mismatched parent purpose,
+   candidate count and byte limits, and settled checkpoint replay.
 4. Deploy using the existing single-owner changed-source handoff. Preserve the
    exact stopped checkpoint, session, failures, attempts, receipts, and native
    ownership. Resume only a settled hold with no unresolved action or job.
@@ -53,5 +58,6 @@ Saved version 2/3 decisions reconstruct their original requests.
    identified window for the new controller. Issue #495 remains open until
    an actual 24-hour run meets its acceptance criteria.
 
-Offline tests establish packet correctness, not model agreement or multi-day
-gameplay reliability. Production continuation must be verified separately.
+Offline tests cover packet contents and checkpoint replay. Production
+continuation requires a separate live run to verify model choice and useful
+native progress.
