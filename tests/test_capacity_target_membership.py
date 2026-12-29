@@ -226,6 +226,33 @@ def test_matching_process_tokens_are_bounded_evidence_not_reuse_protection(tmp_p
     assert '1234' not in json.dumps(report)
 
 
+@pytest.mark.parametrize('missing_boot', ['before', 'after', 'both'])
+@pytest.mark.parametrize('change', ['start_time', 'pid', 'none'])
+def test_endpoint_identity_with_missing_boot(tmp_path, missing_boot, change):
+    proc, cg, leaf, pid = _numeric_process_fixture(tmp_path)
+    stat = proc/'stat'
+    original_stat = stat.read_text()
+    if missing_boot in ('before', 'both'):
+        stat.write_text(original_stat.replace('btime 123\n', ''))
+    before = audit.read_sample(proc_root=proc, cgroup_root=cg, pid=pid)
+    stat.write_text(original_stat if missing_boot == 'before' else original_stat.replace('btime 123\n', ''))
+    if change == 'start_time':
+        (proc/pid/'stat').write_text(_proc_stat(pid, 5678))
+    elif change == 'pid':
+        new_pid = '4343'
+        (proc/pid).rename(proc/new_pid)
+        pid = new_pid
+        (proc/pid/'stat').write_text(_proc_stat(pid, 1234))
+    after = audit.read_sample(proc_root=proc, cgroup_root=cg, pid=pid)
+    report = audit.compare_samples(before, after)
+    assert before['target_binding']['process_identity'] == 'observed_match'
+    assert after['target_binding']['process_identity'] == 'observed_match'
+    assert before['target_binding']['state'] == after['target_binding']['state'] == 'observed_stable'
+    assert report['target_binding']['process_state'] == ('unavailable' if change == 'none' else 'replaced')
+    assert report['capacity']['affinity_cpu_count'] == (4 if change == 'none' else None)
+    assert report['target_binding']['pid_reuse_checked'] is False
+
+
 def test_process_replacement_without_group_change_is_reported_without_identity_details(tmp_path, monkeypatch):
     proc, cg, leaf, pid = _numeric_process_fixture(tmp_path)
     before = audit.read_sample(proc_root=proc, cgroup_root=cg, pid=pid)

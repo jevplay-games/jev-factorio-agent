@@ -413,11 +413,11 @@ def _process_identity_across_samples(before: dict, after: dict, boot_same) -> tu
         return 'replaced', False
     if first_state != 'observed_match' or last_state != 'observed_match':
         return 'unavailable', False
-    if boot_same is False:
+    if boot_same is False or (first is not None and last is not None and first != last):
         return 'replaced', False
     if boot_same is None or first is None or last is None:
         return 'unavailable', False
-    return ('observed_match', False) if first == last else ('replaced', False)
+    return 'observed_match', False
 
 
 def _interval_binding(before: dict, after: dict, boot_same) -> dict:

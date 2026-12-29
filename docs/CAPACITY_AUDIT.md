@@ -218,8 +218,9 @@ claims. Matching membership reads alone establish only `observed_stable` cgroup
 membership; they do not establish PID reuse protection. Matching PID and start
 ticks at both sample boundaries are bounded evidence only: a replacement within
 one clock tick can have the same token. Changed tokens show replacement even
-if cgroup membership is unchanged. Missing, malformed or unavailable process
-metadata leaves identity unavailable. The report's `process_state` distinguishes
+if cgroup membership is unchanged or boot evidence is missing. Matching tokens
+require a known matching boot to report an observed match. Missing, malformed or
+unavailable process metadata leaves identity unavailable. The report's `process_state` distinguishes
 `observed_match`, `replaced` and `unavailable`; `pid_reuse_checked` remains false
 because these reads cannot rule out reuse. They do not prove a single-tick
 snapshot, stable quota/affinity throughout the interval, or absence of an unseen
