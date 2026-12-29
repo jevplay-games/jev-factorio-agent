@@ -33,25 +33,49 @@ def _check_overlap(paths: list[Path]) -> None:
         raise ValueError("Overlapping inventory roots would double count growth")
 
 
-def _verify_root(path: Path, resolved: Path, info: os.stat_result) -> None:
+def _verify_root(path: Path, resolved: Path, info: os.stat_result, fd: int | None = None) -> None:
     message = f"Inventory root identity could not be verified for {path}"
     try:
         if not (os.path.samestat(info, path.lstat())
-                and os.path.samestat(info, resolved.lstat())):
+                and os.path.samestat(info, resolved.lstat())
+                and (fd is None or os.path.samestat(info, os.fstat(fd)))):
             raise ValueError(message)
     except OSError as error:
         raise ValueError(message) from error
 
 
 @contextmanager
+def _open_root(path: Path, resolved: Path, info: os.stat_result):
+    fd = None
+    with ExitStack() as handles:
+        if sys.platform == "linux":
+            flags = os.O_DIRECTORY | os.O_NOFOLLOW
+            try:
+                fd = os.open(path, os.O_RDONLY | flags)
+            except OSError:
+                # Keep filesystem sampling tied to the root even when opening
+                # it for reading fails. Listing an O_PATH handle is a scan error.
+                try:
+                    fd = os.open(path, os.O_PATH | flags)
+                except OSError:
+                    _verify_root(path, resolved, info)
+                    raise
+            handles.callback(os.close, fd)
+        _verify_root(path, resolved, info, fd)
+        yield path if fd is None else fd
+        _verify_root(path, resolved, info)
+
+
+@contextmanager
 def _scan_directory(source: int | Path, directory: Path, expected: os.stat_result):
     with ExitStack() as handles:
         if isinstance(source, int):
-            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                         dir_fd=source)
-            handles.callback(os.close, fd)
-            current = os.fstat(fd)
-            target = fd
+            target = source
+            if directory != Path("."):
+                target = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                 dir_fd=source)
+                handles.callback(os.close, target)
+            current = os.fstat(target)
         else:
             current = directory.lstat()
             target = directory
@@ -60,98 +84,95 @@ def _scan_directory(source: int | Path, directory: Path, expected: os.stat_resul
         yield handles.enter_context(os.scandir(target))
 
 
-def _scan_roots(roots, remaining, seconds, clock, started):
+def _scan_roots(roots, remaining, seconds, clock):
     seen = {}
     rows = {}
     shared = {name: set() for name in roots}
-    for name, (path, resolved, source, root_info) in sorted(roots.items()):
+    started = None
+    for name, (path, resolved, root_info) in sorted(roots.items()):
         device = root_info.st_dev
         row = {"path": str(path), "resolved_path": str(resolved),
                "device": device, "allocated_bytes": 0,
                "logical_bytes": 0, "entries": 0, "complete": True,
                "errors": 0, "cross_filesystem_skips": 0}
-        pending = [(Path(".") if isinstance(source, int) else path, root_info)]
-        while pending:
-            if remaining <= 0 or clock() - started >= seconds:
-                row["complete"] = False
-                break
-            directory, expected = pending.pop()
-            try:
-                with _scan_directory(source, directory, expected) as entries:
-                    for entry in entries:
-                        if remaining <= 0 or clock() - started >= seconds:
-                            row["complete"] = False
-                            break
-                        remaining -= 1
-                        row["entries"] += 1
-                        try:
-                            info = entry.stat(follow_symlinks=False)
-                            if info.st_dev != device:
-                                row["cross_filesystem_skips"] += 1
-                                continue
-                            identity = info.st_dev, info.st_ino
-                            if identity in seen:
-                                owner = seen[identity]
-                                if stat.S_ISREG(info.st_mode) and owner != name:
-                                    shared[owner].add(name)
-                                    shared[name].add(owner)
-                                continue
-                            seen[identity] = name
-                            if stat.S_ISREG(info.st_mode):
-                                row["logical_bytes"] += info.st_size
-                                row["allocated_bytes"] += getattr(info, "st_blocks", 0) * _STAT_BLOCK_BYTES
-                            elif stat.S_ISDIR(info.st_mode):
-                                pending.append((directory / entry.name, info))
-                        except OSError:
-                            row["errors"] += 1
-                            row["complete"] = False
-            except OSError:
-                row["errors"] += 1
-                row["complete"] = False
-        row["filesystem"] = storage_sample(source)
+        with _open_root(path, resolved, root_info) as source:
+            if started is None:
+                started = clock()
+            pending = [(Path(".") if isinstance(source, int) else path, root_info)]
+            while pending:
+                if remaining <= 0 or clock() - started >= seconds:
+                    row["complete"] = False
+                    break
+                directory, expected = pending.pop()
+                try:
+                    with _scan_directory(source, directory, expected) as entries:
+                        for entry in entries:
+                            if remaining <= 0 or clock() - started >= seconds:
+                                row["complete"] = False
+                                break
+                            remaining -= 1
+                            row["entries"] += 1
+                            try:
+                                info = entry.stat(follow_symlinks=False)
+                                if info.st_dev != device:
+                                    row["cross_filesystem_skips"] += 1
+                                    continue
+                                identity = info.st_dev, info.st_ino
+                                if identity in seen:
+                                    owner = seen[identity]
+                                    if stat.S_ISREG(info.st_mode) and owner != name:
+                                        shared[owner].add(name)
+                                        shared[name].add(owner)
+                                    continue
+                                seen[identity] = name
+                                if stat.S_ISREG(info.st_mode):
+                                    row["logical_bytes"] += info.st_size
+                                    row["allocated_bytes"] += (
+                                        getattr(info, "st_blocks", 0) * _STAT_BLOCK_BYTES
+                                    )
+                                elif stat.S_ISDIR(info.st_mode):
+                                    pending.append((directory / entry.name, info))
+                            except OSError:
+                                row["errors"] += 1
+                                row["complete"] = False
+                except OSError:
+                    row["errors"] += 1
+                    row["complete"] = False
+            row["filesystem"] = storage_sample(source)
         rows[name] = row
     for name, row in rows.items():
         row["shared_roots"] = sorted(shared[name])
-    return rows
+    return rows, started
 
 
 def snapshot(roots: dict[str, Path], *, maximum_entries: int = 200000,
              seconds: float = 15, clock=time.monotonic) -> dict:
     if not roots or maximum_entries < 1 or not 0 < seconds <= 3600:
         raise ValueError("Positive bounded scan parameters and named roots required")
-    with ExitStack() as handles:
-        opened = {}
-        for name, supplied in roots.items():
-            path = Path(supplied).absolute()
-            source: int | Path = path
-            try:
-                if sys.platform == "linux":
-                    # O_PATH identifies the root even if reading it later fails.
-                    source = os.open(path, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
-                    handles.callback(os.close, source)
-                    info = os.fstat(source)
-                else:
-                    info = path.lstat()
-            except (FileNotFoundError, NotADirectoryError) as error:
-                raise ValueError("Inventory roots must be existing, non-symlink directories") from error
-            if not stat.S_ISDIR(info.st_mode):
-                raise ValueError("Inventory roots must be existing, non-symlink directories")
-            resolved = path.resolve()
-            _verify_root(path, resolved, info)
-            opened[name] = path, resolved, source, info
-        _check_overlap([resolved for _, resolved, _, _ in opened.values()])
-        started = clock()
-        rows = _scan_roots(opened, maximum_entries, seconds, clock, started)
-        cpu = {}
-        for name, file in (("cpu_pressure", "/proc/pressure/cpu"), ("load_average", "/proc/loadavg")):
-            try:
-                cpu[name] = Path(file).read_text()[:1024].strip()
-            except OSError:
-                cpu[name] = None
-        at = time.time()
-        scan_seconds = clock() - started
-        for path, resolved, _, info in opened.values():
-            _verify_root(path, resolved, info)
+    selected = {}
+    for name, supplied in roots.items():
+        path = Path(supplied).absolute()
+        try:
+            info = path.lstat()
+        except (FileNotFoundError, NotADirectoryError) as error:
+            raise ValueError("Inventory roots must be existing, non-symlink directories") from error
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError("Inventory roots must be existing, non-symlink directories")
+        resolved = path.resolve()
+        _verify_root(path, resolved, info)
+        selected[name] = path, resolved, info
+    _check_overlap([resolved for _, resolved, _ in selected.values()])
+    rows, started = _scan_roots(selected, maximum_entries, seconds, clock)
+    cpu = {}
+    for name, file in (("cpu_pressure", "/proc/pressure/cpu"), ("load_average", "/proc/loadavg")):
+        try:
+            cpu[name] = Path(file).read_text()[:1024].strip()
+        except OSError:
+            cpu[name] = None
+    at = time.time()
+    scan_seconds = clock() - started
+    for path, resolved, info in selected.values():
+        _verify_root(path, resolved, info)
     return {"schema": 1, "at": at, "scan_seconds": scan_seconds,
             "complete": all(row["complete"] for row in rows.values()),
             "roots": rows, "cpu": cpu}

@@ -669,6 +669,68 @@ def test_snapshot_rejects_root_replaced_during_scan(tmp_path):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux directory handles")
+def test_snapshot_many_empty_roots_under_descriptor_limit(tmp_path):
+    import resource
+
+    roots = {str(index): tmp_path / str(index) for index in range(40)}
+    for root in roots.values():
+        root.mkdir()
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft != resource.RLIM_INFINITY and soft < 32:
+        pytest.skip("Test needs a soft descriptor limit of at least 32")
+    resource.setrlimit(resource.RLIMIT_NOFILE, (32, hard))
+    try:
+        report = snapshot(roots, maximum_entries=1)
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+    assert report["complete"]
+    assert set(report["roots"]) == set(roots)
+    assert all(row["complete"] and row["entries"] == 0 and row["errors"] == 0
+               for row in report["roots"].values())
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux directory permissions")
+@pytest.mark.parametrize("mode, populated, entries, errors", [
+    pytest.param(0o400, False, 0, 0, id="readable-empty"),
+    pytest.param(0o400, True, 1, 1, id="readable-with-inaccessible-entry"),
+    pytest.param(0o000, False, 0, 1, id="unreadable"),
+])
+def test_snapshot_root_listing_permissions(tmp_path, mode, populated, entries, errors):
+    limited = tmp_path / "limited"
+    limited.mkdir()
+    if populated:
+        (limited / "payload").write_text("payload")
+    data = tmp_path / "data"
+    data.mkdir()
+    payload = data / "payload"
+    payload.write_bytes(b"a" * 8192)
+    roots = {"limited": limited, "data": data}
+
+    limited.chmod(mode)
+    try:
+        if os.access(limited, os.X_OK) or (mode == 0 and os.access(limited, os.R_OK)):
+            pytest.skip("Test requires enforcement of directory permission bits")
+        before = snapshot(roots)
+        payload.write_bytes(b"b" * 16384)
+        after = snapshot(roots)
+    finally:
+        limited.chmod(0o700)
+    after["at"] = before["at"] + 1
+    for report in (before, after):
+        row = report["roots"]["limited"]
+        assert row["entries"] == entries
+        assert row["errors"] == errors
+        assert row["complete"] == (errors == 0)
+        assert row["device"] == report["roots"]["data"]["device"]
+    result = growth(before, after)["roots"]["data"]
+    assert result["comparable"] == (errors == 0)
+    if errors == 0:
+        assert result["bytes_per_second"] == (
+            after["roots"]["data"]["allocated_bytes"] - before["roots"]["data"]["allocated_bytes"]
+        )
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux directory handles")
 def test_snapshot_scans_open_root_during_temporary_replacement(tmp_path, monkeypatch):
     from jev_factorio import storage_audit
 
