@@ -12,6 +12,26 @@ from ..iteration_timing import decode_native
 from .native_current_attachment import current_connector_snapshot_command
 
 
+def _same_json_value(left, right) -> bool:
+    """Compare decoded JSON without coercing bool, int, or float values."""
+    pending = [(left, right)]
+    while pending:
+        left, right = pending.pop()
+        if type(left) is not type(right):
+            return False
+        if isinstance(left, dict):
+            if left.keys() != right.keys():
+                return False
+            pending.extend((left[key], right[key]) for key in left)
+        elif isinstance(left, list):
+            if len(left) != len(right):
+                return False
+            pending.extend(zip(left, right))
+        elif left != right:
+            return False
+    return True
+
+
 def qualify_completed_connectors(client, result, checkpoint_binding, *, completed_craft=None,
                                  background_craft=None, output_commitments=None):
     saved = deepcopy(validate_binding(checkpoint_binding, result['session_id']))
@@ -86,8 +106,9 @@ def qualify_completed_connectors(client, result, checkpoint_binding, *, complete
         if current != expected:
             raise RuntimeError('Completed connector paid cells differ from checkpoint')
     after = read()
-    if (after['tick'] < before['tick'] or after['connector_ownership']['routes']
-            != before['connector_ownership']['routes']
+    if (after['tick'] < before['tick']
+            or not _same_json_value(before['connector_ownership']['routes'],
+                                    after['connector_ownership']['routes'])
             or after['settled_factory'] != before['settled_factory']
             or after['completed_craft'] != before['completed_craft']
             or after.get('completed_craft_recipe') != before.get('completed_craft_recipe')
