@@ -206,3 +206,58 @@ def test_terminal_state_keeps_precedence(phase, checkpoint_status, expected, pol
     assert state['attention'] is False
     assert state['automatic_recovery_allowed'] is False
     assert RAW_MARKER not in json.dumps(state)
+
+
+@pytest.mark.parametrize('status', ['blocked', 'uncertain', 'completed'])
+@pytest.mark.parametrize('field', ['background_craft', 'native_research', 'native_smelting'])
+def test_checkpoint_precedence_cannot_advance_invalid_watermark(status, field, poll):
+    poll(sample())
+    state = poll(sample(checkpoint_status=status, reason='waiting', progress_tick=81,
+                        last_progress_at=NOW, **{field: {}}))
+    assert state['status'] == status
+    assert state['progress_tick'] == 80
+    assert state['last_progress_at'] == 700
+    assert poll(sample())['status'] == 'no_progress'
+
+
+def test_rollback_survives_changing_probe_errors(poll):
+    poll(sample(last_progress_at=999))
+    assert poll(b'null', now=990)['reason'] == 'monitor clock regressed'
+    invalid = poll(sample(at=991, last_progress_at=999), now=991)
+    assert invalid['reason'] == 'invalid progress evidence'
+    failed = poll(b'null', now=992)
+    assert failed['last_progress_at'] == 999
+    repeated = poll(sample(at=1120, last_progress_at=1120), now=1120)
+    assert repeated['status'] == 'no_progress'
+    assert repeated['last_progress_at'] == 999
+
+
+@pytest.mark.parametrize('stored', [b'["RAW_ADAPTER_PAYLOAD"]', b'{"a":1,"a":2}'])
+def test_rejected_history_warns_once_despite_recent_progress(stored, poll, tmp_path, capsys):
+    (tmp_path / 'status.json').write_bytes(stored)
+    recent = sample(last_progress_at=NOW)
+    state = poll(recent)
+    assert state['probe_error'] is None
+    assert 'stored state' in state['banner']
+    assert len(state['banner']) <= 240
+    assert_visible_warning(state, tmp_path, capsys)
+    recovered = poll(recent)
+    assert recovered['status'] == 'progressing'
+    assert not recovered['attention'] and not recovered['banner']
+
+
+@pytest.mark.parametrize('source', ['probe', 'stored'])
+@pytest.mark.parametrize('levels', [64, 65])
+@pytest.mark.parametrize('leaf', [b'', b'0'])
+def test_container_limit_includes_root(source, levels, leaf, poll, tmp_path):
+    recent = sample(last_progress_at=NOW)
+    arrays = b'[' * (levels - 1) + leaf + b']' * (levels - 1)
+    raw = json.dumps(recent).encode()[:-1] + b',"extra":' + arrays + b'}'
+    if source == 'stored':
+        (tmp_path / 'status.json').write_bytes(raw)
+        state = poll(recent)
+    else:
+        state = poll(raw)
+    assert state['attention'] is (levels > 64)
+    assert bool(state['banner']) is (levels > 64)
+    assert bool(state['probe_error']) is (source == 'probe' and levels > 64)

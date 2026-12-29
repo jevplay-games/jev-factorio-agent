@@ -295,9 +295,10 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
     # The first rollback can leave a previously observed completion in the
     # future. Keep it across further rollback polls, but do not credit it yet.
     reference_at = max(now, prior_at) if valid_prior_at else now
-    retained_rollback = prior.get('status') == 'unknown' and prior.get('reason') == clock_reason
-    valid_prior_stamp = number(prior_stamp) and prior_stamp >= 0 and (
-        prior_stamp <= reference_at + 2 or retained_rollback)
+    rollback_at = prior.get('rollback_at')
+    if number(rollback_at):
+        reference_at = max(reference_at, rollback_at)
+    valid_prior_stamp = number(prior_stamp) and 0 <= prior_stamp <= reference_at + 2
     future_prior_stamp = valid_prior_stamp and prior_stamp > now + 2
     result = {'schema': 1, 'at': now, 'session_id': session_id,
               'status': 'unknown', 'attention': True,
@@ -308,6 +309,8 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
               'blocked_age_seconds': None, 'pending': False,
               'automatic_recovery_allowed': False, 'craft_progress': None,
               'research_progress': None, 'smelting_progress': None}
+    if future_prior_stamp:
+        result['rollback_at'] = reference_at
     if valid_prior_at and now + 2 < prior_at:
         result['reason'] = clock_reason
         return result
@@ -427,7 +430,9 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
     # Newly learned receipts may be historical, so retain their supplied
     # completion time. An invalid probe cannot replace the last usable watermark.
     if (result['status'] != 'unknown' and status is not None
+            and not (craft_error or research_error or smelting_error)
             and (status not in ('blocked', 'uncertain') or valid_reason)):
+        result.pop('rollback_at', None)
         result.update(progress_tick=tick, last_progress_at=stamp,
                       progress_age_seconds=max(0, now - stamp) if stamp is not None else None)
     else:
@@ -479,15 +484,15 @@ def monitor_json(raw):
     except RecursionError:
         raise ValueError('monitor JSON nesting exceeds bound') from None
     # Some JSON decoders accept nesting beyond Python's recursion limit.
-    pending = [(value, 0)]
+    pending = [(value, 1)]
     while pending:
         item, depth = pending.pop()
+        if not isinstance(item, (dict, list)):
+            continue
         if depth > 64:
             raise ValueError('monitor JSON nesting exceeds bound')
-        if isinstance(item, dict):
-            pending.extend((child, depth + 1) for child in item.values())
-        elif isinstance(item, list):
-            pending.extend((child, depth + 1) for child in item)
+        children = item.values() if isinstance(item, dict) else item
+        pending.extend((child, depth + 1) for child in children)
     return value
 
 
@@ -591,10 +596,16 @@ def probe_output(probe, timeout):
 def run_once(probe, display, state_dir, session_id, *, timeout=10,
              heartbeat_seconds=30, stall_seconds=120):
     root = Path(state_dir)
-    try: previous = read_json(root / 'status.json')
-    except (OSError, ValueError): previous = {}
-    if not isinstance(previous, dict):
+    state_error = None
+    try:
+        previous = read_json(root / 'status.json')
+        if not isinstance(previous, dict):
+            raise ValueError('stored state requires a JSON object')
+    except FileNotFoundError:
         previous = {}
+    except (OSError, ValueError):
+        previous = {}
+        state_error = 'Jev warning: could not load stored state'
     error = None
     try:
         sample = monitor_json(probe_output(probe, timeout))
@@ -605,7 +616,11 @@ def run_once(probe, display, state_dir, session_id, *, timeout=10,
     state = classify(sample, previous, time.time(), session_id,
                      heartbeat_seconds=heartbeat_seconds, stall_seconds=stall_seconds)
     state['probe_error'] = error
+    state['state_error'] = state_error
     state['banner'] = banner(state)
+    if state_error:
+        state['attention'] = True
+        state['banner'] = ' | '.join(filter(None, (state_error, state['banner'])))[:240]
     state['display_error'] = None
     if display:
         try:
@@ -614,7 +629,7 @@ def run_once(probe, display, state_dir, session_id, *, timeout=10,
                            timeout=timeout, check=True)
         except (OSError, subprocess.SubprocessError) as exc:
             state['display_error'] = type(exc).__name__
-    keys = ('status', 'reason', 'attention', 'probe_error', 'display_error')
+    keys = ('status', 'reason', 'attention', 'state_error', 'probe_error', 'display_error')
     if any(state.get(k) != previous.get(k) for k in keys):
         append_event(root / 'transitions.jsonl', state)
         print(json.dumps(state, sort_keys=True), flush=True)
