@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Any, BinaryIO, Iterable, Iterator
 
 MARKER = "_jev_lossless_wait_record"
+BATCH_LIMIT_WAIT = "alternative_batch_limit_waiting"
 VERSION = 1
 MAX_REFERENCE_ROWS = 12
 MAX_REFERENCE_BYTES = 512 * 1024
@@ -575,11 +576,17 @@ def persistent_wait(row: dict, channel: str) -> bool:
     if not isinstance(record, dict) or record.get("model_call") is not False:
         return False
     recovery = record.get("persistent_recovery")
-    return (record.get("status") == "blocked" and isinstance(recovery, dict)
-            and recovery.get("phase") in {
-                "waiting_for_changed_game_evidence", "evaluation_outcome_unknown_waiting",
-                "alternatives_exhausted_waiting", "idle_wait_exhausted",
-            })
+    if record.get("status") != "blocked" or not isinstance(recovery, dict):
+        return False
+    if channel == "dashboard" and recovery.get("phase") == BATCH_LIMIT_WAIT:
+        # The terminal evaluation shares this phase with later observations.
+        return (row.get("kind") == "decision_recorded" and record.get("action") == "observe"
+                and recovery.get("model_call") is False and record.get("decision") is None
+                and record.get("verified", False) is False)
+    return recovery.get("phase") in {
+        "waiting_for_changed_game_evidence", "evaluation_outcome_unknown_waiting",
+        "alternatives_exhausted_waiting", "idle_wait_exhausted",
+    }
 
 
 def decode_jsonl(raw: bytes, channel: str, *, require_final_newline: bool = True,

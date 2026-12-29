@@ -27,7 +27,7 @@ from urllib.parse import urlsplit
 
 from . import dashboard_mission, research_catalog
 from .wait_record_codec import (
-    Decoder as WaitRecordDecoder, Encoder as WaitRecordEncoder,
+    BATCH_LIMIT_WAIT, Decoder as WaitRecordDecoder, Encoder as WaitRecordEncoder,
     decision_anchor_candidate, encode_line as encode_wait_line,
     parse_json as parse_wait_json, persistent_wait,
 )
@@ -264,7 +264,7 @@ def project_record(value: dict) -> dict:
                 "waiting_for_changed_game_evidence", "evaluating_changed_game_evidence",
                 "selected_plan_entered_normal_execution", "provider_blocked",
                 "evaluation_outcome_unknown_waiting", "alternatives_exhausted_waiting",
-                "idle_wait_exhausted",
+                BATCH_LIMIT_WAIT, "idle_wait_exhausted",
             } else "unknown",
             "reason": recovery.get("reason") if isinstance(recovery.get("reason"), str) else None,
             "next_observation_seconds": (
@@ -328,7 +328,7 @@ class EventWriter:
         self.secrets = secret_values()
         self._wait_record_encoder = WaitRecordEncoder("dashboard")
 
-    def emit(self, kind: str, stage: int, **data: Any) -> None:
+    def emit(self, kind: str, stage: int, *, _force_full: bool = False, **data: Any) -> None:
         with self.lock:
             if self.disabled or self.fd is None:
                 return
@@ -341,7 +341,8 @@ class EventWriter:
                 prepared = None
                 if kind == "decision_recorded":
                     prepared = self._wait_record_encoder.prepare(
-                        event, wait=persistent_wait(event, "dashboard"), anchor_candidate=True)
+                        event, wait=not _force_full and persistent_wait(event, "dashboard"),
+                        anchor_candidate=True)
                 if prepared is not None and prepared.is_delta:
                     encoded = encode_wait_line(prepared)
                 else:
@@ -694,9 +695,21 @@ def attach(loop: Any, writer: EventWriter) -> None:
         return measured("verification", 7, original, snapshot)
 
     def record(original, *args, **kwargs):
+        # _record consumes this flag. A recovered first batch-limit evaluation
+        # can have no fresh model call, but must still be written in full.
+        try:
+            compact = loop._compact_next_record is True
+        except Exception:
+            compact = False
         result = original(*args, **kwargs)
         try:
-            emit("decision_recorded", 7, record=project_record(result))
+            projected = project_record(result)
+            recovery = projected.get("persistent_recovery")
+            if (not compact and isinstance(recovery, dict)
+                    and recovery.get("phase") == BATCH_LIMIT_WAIT):
+                emit("decision_recorded", 7, record=projected, _force_full=True)
+            else:
+                emit("decision_recorded", 7, record=projected)
         except Exception:
             pass
         return result

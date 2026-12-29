@@ -172,6 +172,11 @@ is checked against its canonical digest before readers use it. Boolean, integer,
 point values retain their JSON types; changed ticks, receipts, evidence, and decisions are never
 silently reused from an older row.
 
+Both logs keep the first `alternative_batch_limit_waiting` evaluation in full, even if recovery
+reports the batch limit without a new model call. Later blocked, observation-only waits can use
+lossless deltas. The dashboard preserves this phase rather than reporting it as `unknown` or
+as exhaustion of all alternatives.
+
 An anchor is scoped to the gameplay session, process, source revision, or dashboard run and
 session. Readers reject missing, mismatched, malformed, or tampered anchors. The writer emits a
 new full anchor at least every 12 rows or 512 KiB of intervening stream data, and whenever the
