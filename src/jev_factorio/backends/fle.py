@@ -301,6 +301,19 @@ class FleBackend:
     def _observe_legacy(self) -> GameSnapshot:
         from fle.env import Prototype
 
+        prior_resources = self._resources
+        prior_drill = self._drill
+        try:
+            return self._observe_legacy_read(Prototype)
+        except BaseException:
+            # The legacy helpers publish these references incrementally. Keep the
+            # last accepted observation intact if any later read or validation
+            # rejects this attempt.
+            self._resources = prior_resources
+            self._drill = prior_drill
+            raise
+
+    def _observe_legacy_read(self, Prototype) -> GameSnapshot:
         native_controls = self._fair.call("observe")
         tools = self._tools
         raw = self._instance.rcon_client.send_command(
