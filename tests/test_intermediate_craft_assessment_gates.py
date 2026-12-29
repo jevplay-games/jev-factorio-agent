@@ -18,8 +18,10 @@ def prepared_batch():
         gear, id=gear.id + ':alternative', description='Alternative gear batch',
         steps=(replace(step, parameters={**step.parameters, 'receipt': 'other-test'}),))
     state = deepcopy(state)
-    state['candidate_evidence'][alternative.id] = deepcopy(state['candidate_evidence'][gear.id])
-    state['candidate_evidence'][alternative.id]['craft_dependency'] = None
+    alternate_row = deepcopy(state['candidate_evidence'][gear.id])
+    alternate_row['craft_recipe_demand']['native_step']['parameters']['receipt'] = 'other-test'
+    alternate_row['craft_dependency'] = None
+    state['candidate_evidence'][alternative.id] = alternate_row
     state['decision_protocol'] = protocol.PROTOCOL
     plans = [gear, alternative]
     context, questions, offered = question_batch(state, plans, max_bytes=262144)
@@ -80,9 +82,10 @@ def test_assessment_guidance_and_filtered_choice(reject_gear):
     assessment = client.requests[0]
     assert assessment['state']['decision_phase']['phase'] == 'assessment'
     assert 'candidate' not in assessment['questions']
-    guidance = '`craft_dependency` links its intermediate product'
+    guidance = 'craft_recipe_demand'
     assert guidance in assessment['questions'][gear.id + '/useful_progress']['instructions']
     assert guidance not in assessment['questions'][alternative.id + '/useful_progress']['instructions']
+    assert '`craft_dependency` links' not in assessment['questions'][alternative.id + '/useful_progress']['instructions']
     assert assessment['state']['candidate_evidence'][alternative.id]['craft_dependency'] is None
 
     choice = client.requests[1]

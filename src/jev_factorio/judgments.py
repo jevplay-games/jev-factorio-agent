@@ -1682,16 +1682,6 @@ def question_batch(state: dict, plans: list[Plan], max_bytes: int = 32000,
         if "candidate_evidence" in context:
             context["candidate_evidence"] = {p.id: state["candidate_evidence"][p.id]
                                              for p in selected if p.id in state["candidate_evidence"]}
-            # A cross-candidate comparison must not survive removal of its peer
-            # by the request budget. Copy only the changed row, not input state.
-            for key, row in list(context['candidate_evidence'].items()):
-                overlap = row.get('independent_gather_overlap')
-                if isinstance(overlap, dict) and any(
-                        overlap.get(name) not in context['candidate_plans']
-                        for name in ('craft_plan_id', 'gather_plan_id')):
-                    context['candidate_evidence'][key] = {
-                        name: value for name, value in row.items()
-                        if name != 'independent_gather_overlap'}
         if "deterministic_ranking" in context:
             context["deterministic_ranking"] = [key for key in state["deterministic_ranking"]
                                                 if key in context["candidate_plans"]]
@@ -1699,7 +1689,10 @@ def question_batch(state: dict, plans: list[Plan], max_bytes: int = 32000,
         facts = state.get('facts')
         tick = facts.get('tick') if isinstance(facts, dict) else None
         from copy import deepcopy
-        from .planning.decision_support import candidate_target_objective
+        from .planning.decision_support import (
+            candidate_target_objective, current_craft_gathers, intermediate_craft_job,
+            qualified_craft_demand, qualified_intermediate_craft_job,
+        )
         local = context.get('local_objective')
         source_local = local if isinstance(local, dict) else {}
         had_candidate_targets = isinstance(source_local.get('candidate_targets'), dict)
@@ -1816,6 +1809,19 @@ def question_batch(state: dict, plans: list[Plan], max_bytes: int = 32000,
         primary = local.get('primary_target') if isinstance(local, dict) else None
         target = primary.get('item') if isinstance(primary, dict) else None
         shared_primary, shared_target = primary, target
+        # Only requests predating both fields may reconstruct legacy hints.
+        craft_binding = contract.get('intermediate_craft_binding') if isinstance(contract, dict) else None
+        strict_craft_binding = (
+            (isinstance(contract, dict) and 'intermediate_craft_binding' in contract)
+            or any('intermediate_craft_actor' in row for row in evidence.values()))
+        current_binding = current_contract and type(craft_binding) is int and craft_binding == 1
+        current_gathers, current_overlaps = set(), {}
+        if current_binding:
+            from .state import GameSnapshot
+            snapshot = GameSnapshot(**{key: facts.get(key) for key in (
+                'tick', 'session_id', 'world_kind', 'factory', 'inventory', 'nearby_resources')})
+            current_gathers, current_overlaps = current_craft_gathers(snapshot, selected, evidence)
+
         def observed_gather(row):
             start = row.get('gather_start_evidence')
             if not isinstance(start, dict):
@@ -1829,7 +1835,8 @@ def question_batch(state: dict, plans: list[Plan], max_bytes: int = 32000,
             and row['raw_prerequisite'].get('observed_tick') == tick
             and isinstance(row['raw_prerequisite'].get('planner_item_path'), list)
             and row['raw_prerequisite']['planner_item_path'][:1] == [target]
-            for row in evidence.values())
+            and (not strict_craft_binding or key in current_gathers)
+            for key, row in evidence.items())
         unlinked_lookahead = any(
             row.get('work_scope') == 'lookahead' and observed_gather(row)
             and row.get('raw_prerequisite') is None
@@ -1860,6 +1867,24 @@ def question_batch(state: dict, plans: list[Plan], max_bytes: int = 32000,
             "yet verified. Do not treat lack of a recursive craft path alone as "
             "evidence that this bill-linked craft is useless."
             if current_prerequisite and bill_craft else "")
+        bound_craft_ids = {plan.id for plan in selected if strict_craft_binding and (
+            intermediate_craft_job(plan)
+            or 'intermediate_craft_actor' in (evidence.get(plan.id) or {}))}
+        qualified_bound_crafts = set()
+        qualified_machine_crafts = set()
+        if current_binding:
+            for plan in selected:
+                if plan.id not in bound_craft_ids:
+                    continue
+                craft_target = (candidate_targets.get(plan.id, {}).get('item')
+                                if candidate_target_mode else target)
+                row = evidence.get(plan.id, {})
+                if qualified_intermediate_craft_job(plan, facts, row, craft_target):
+                    qualified_bound_crafts.add(plan.id)
+                elif (isinstance(row.get('machine_construction_prerequisite'), dict)
+                      and qualified_intermediate_craft_job(
+                          plan, facts, row, craft_target, construction=True)):
+                    qualified_machine_crafts.add(plan.id)
         craft_choice_hint = ""
         if len(selected) == 1 and type(tick) is int and isinstance(target, str) and target:
             plan = selected[0]
@@ -1871,7 +1896,8 @@ def question_batch(state: dict, plans: list[Plan], max_bytes: int = 32000,
                 path = dependency.get('planner_item_path') if isinstance(dependency, dict) else None
                 expected = (start.get('expected_products_after_native_verification')
                             if isinstance(start, dict) else None)
-                if (step.action == 'factory_craft_job'
+                if ((plan.id not in bound_craft_ids or plan.id in qualified_bound_crafts)
+                        and step.action == 'factory_craft_job'
                         and isinstance(step.item, str) and step.item
                         and isinstance(step.parameters, dict)
                         and isinstance(step.parameters.get('receipt'), str)
@@ -2049,7 +2075,8 @@ def question_batch(state: dict, plans: list[Plan], max_bytes: int = 32000,
             gather_step = plan.steps[0] if len(plan.steps) == 1 else None
             gather_parameters = gather_step.parameters if gather_step is not None else None
             qualified_raw_gather = (
-                gather_step is not None
+                (not strict_craft_binding or plan.id in current_gathers)
+                and gather_step is not None
                 and gather_step.action == 'factory_gather'
                 and gather_step.effect == 'inventory'
                 and gather_step.costs in (None, {})
@@ -2474,7 +2501,7 @@ def question_batch(state: dict, plans: list[Plan], max_bytes: int = 32000,
             expected_craft_products = (
                 craft_start.get('expected_products_after_native_verification')
                 if isinstance(craft_start, dict) else None)
-            qualified_intermediate_craft = (
+            current_craft_path = (
                 craft_step is not None
                 and craft_step.action in {'factory_craft', 'factory_craft_job'}
                 and isinstance(target, str) and bool(target)
@@ -2495,6 +2522,8 @@ def question_batch(state: dict, plans: list[Plan], max_bytes: int = 32000,
                 and craft_dependency.get('current_craft_product') == craft_step.item
                 and isinstance(craft_path, list) and len(craft_path) >= 2
                 and craft_path[0] == target and craft_path[-1] == craft_step.item)
+            qualified_intermediate_craft = current_craft_path and (
+                plan.id not in bound_craft_ids or plan.id in qualified_bound_crafts)
             craft_hint = (
                 " `craft_start_evidence` shows the current actor, queue, recipe, "
                 "and carried ingredients needed to start this handcraft; "
@@ -2582,7 +2611,10 @@ def question_batch(state: dict, plans: list[Plan], max_bytes: int = 32000,
             construction_start = placement_start if qualified_placement else craft_start
             construction_path = ([*placement_path, placement_step.parameters.get('name')]
                                  if qualified_placement else craft_path)
-            if (isinstance(construction, dict) and (qualified_placement or qualified_intermediate_craft)
+            construction_craft = current_craft_path and (
+                plan.id not in bound_craft_ids or plan.id in qualified_machine_crafts)
+            current_construction = (
+                    isinstance(construction, dict) and (qualified_placement or construction_craft)
                     and type(construction.get('schema')) is int and construction['schema'] == 1
                     and type(construction.get('observed_tick')) is int
                     and construction['observed_tick'] == tick
@@ -2600,7 +2632,28 @@ def question_batch(state: dict, plans: list[Plan], max_bytes: int = 32000,
                         facts.get('inventory', {}).get(construction.get('machine_item'), 0)
                     and construction.get('basis') ==
                         'current_catalog_input_edges_and_observed_missing_machine'
-                    and construction.get('craft_placement_fuel_and_production_require_native_verification') is True):
+                    and construction.get('craft_placement_fuel_and_production_require_native_verification') is True)
+            # Only compare retained peers with same-tick evidence. A stale
+            # gather does not invalidate the craft's own construction proof.
+            overlap = row.get('independent_gather_overlap')
+            if isinstance(overlap, dict) or (strict_craft_binding and 'independent_gather_overlap' in row):
+                if strict_craft_binding:
+                    current_pair = (plan.id in current_overlaps and
+                                    json.dumps(overlap, sort_keys=True) ==
+                                    json.dumps(current_overlaps[plan.id], sort_keys=True))
+                else:
+                    # Unversioned requests only pruned comparisons with missing peers.
+                    current_pair = all(overlap.get(name) in context['candidate_plans']
+                                       for name in ('craft_plan_id', 'gather_plan_id'))
+                qualified_craft = (
+                    plan.id not in bound_craft_ids or plan.id in qualified_bound_crafts
+                    or (plan.id in qualified_machine_crafts and current_construction)
+                    or (row.get('work_scope') == 'lookahead'
+                        and isinstance(row.get('shared_bill_craft'), dict)))
+                if not current_pair or not qualified_craft:
+                    evidence[plan.id] = {name: value for name, value in row.items()
+                                         if name != 'independent_gather_overlap'}
+            if current_construction:
                 construction_hint = (
                     ' `machine_construction_prerequisite` validates the local target path '
                     'with native recipe-input edges and a distinct missing-production-machine '
@@ -2619,6 +2672,15 @@ def question_batch(state: dict, plans: list[Plan], max_bytes: int = 32000,
                     'construction step using its own start facts; future production '
                     'verification remains separate.'
                 )
+                if plan.id in qualified_machine_crafts:
+                    craft_hint = (
+                        ' Preparing the missing producer is level-1 partial progress from '
+                        'this current planner-linked intermediate craft. The craft and '
+                        'later production still need fresh native receipt and precondition checks.')
+                    if len(selected) == 1:
+                        questions['candidate']['instructions'] += (
+                            ' Prefer this bounded craft over observe unless current facts '
+                            'contradict its start conditions or the missing producer need.')
             qualified_utility_lab = _qualified_utility_lab_dependency(
                 plan, row, plan_local, tick)
             utility_lab_hint = (
@@ -3248,8 +3310,8 @@ def question_batch(state: dict, plans: list[Plan], max_bytes: int = 32000,
                     'start evidence. Missing, stale, mismatched or contrary current ownership, inputs, '
                     'fuel or recipe dependencies means unsupported. Later output/full completion remain '
                     'unverified; this judgment waives no native checks.')
-            from .planning.decision_support import qualified_craft_demand
-            if qualified_craft_demand(plan, facts, row):
+            if (plan.id in qualified_bound_crafts if plan.id in bound_craft_ids
+                    else qualified_craft_demand(plan, facts, row)):
                 questions[plan.id + '/useful_progress']['instructions'] = (
                     f'For {pointer}, inspect craft_recipe_demand and the independent '
                     'facts.factory.recipe_dependency_catalog. Native recipe quantities, '
@@ -3264,7 +3326,11 @@ def question_batch(state: dict, plans: list[Plan], max_bytes: int = 32000,
                     'current carried stock. Missing, stale, mismatched or contrary current '
                     'recipe, inventory or actor facts mean unsupported. Future receipt and '
                     'downstream output absence alone are not contrary start evidence. '
-                    'Judge independently; execution and completion still require native checks.')
+                    'Judge independently; execution and completion still require native checks.'
+                    + (' Match `craft_start_evidence` to the current actor, empty queue and '
+                       'receipt protocol. This does not establish crafted inventory, target '
+                       'completion or a removed blocker.'
+                       if plan.id in qualified_bound_crafts else ''))
             if _qualified_output_pickup_chain(plan, facts, row):
                 questions[plan.id + '/useful_progress']['instructions'] = (
                     f'For {pointer}, read output_pickup_start_evidence, its '

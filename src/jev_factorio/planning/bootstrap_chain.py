@@ -117,7 +117,10 @@ def validate_dependency_chain(facts, local, path, witness, raw_required):
 
 def catalog_projection(snapshot, catalog, plans):
     """Independent current Catalog subset; never copied from candidate witnesses."""
+    from .decision_support import intermediate_craft_job
+
     recipes = {}; hand = {}; stacks = {}; machines = {}; route_state = None
+    craft_technologies = {}
     path_recipes = {}
     def path_recipe(product):
         if product not in path_recipes:
@@ -155,19 +158,43 @@ def catalog_projection(snapshot, catalog, plans):
                 route_state = {'protocol': snapshot.factory['input_routes']['protocol'],
                     'session_id': snapshot.session_id, 'tick': snapshot.tick,
                     'sources': {source: deepcopy(observed_routes[source])}}
-        marker = ((plan.materials or {}).get('bootstrap_output_pickup')
-                  or (plan.materials or {}).get('recipe_input_transfer')
-                  or (plan.materials or {}).get('output_pickup')
-                  or (plan.materials or {}).get('craft_dependency'))
+        materials = plan.materials or {}
+        craft = materials.get('craft_dependency')
+        marker = (materials.get('bootstrap_output_pickup') or materials.get('recipe_input_transfer')
+                  or materials.get('output_pickup') or craft)
         if not isinstance(marker, dict):continue
         path = marker.get('planner_item_path')
         if not isinstance(path, list):continue
-        if 'craft_dependency' in (plan.materials or {}):
+        if marker is craft:
+            if (not 1 <= len(path) <= 32 or any(not isinstance(item, str) or not item for item in path)
+                    or not isinstance(craft.get('recipe'), str)):
+                continue
+            try:
+                branch_recipes = [path_recipe(product) for product in path[:-1]]
+            except ValueError:
+                # An unresolvable craft path must not break projection for its peers.
+                continue
+        else:
+            branch_recipes = [path_recipe(product) for product in path[:-1]]
+        if 'craft_dependency' in materials:
             craft_recipe = catalog.recipes.get(marker.get('recipe'))
             if craft_recipe is not None:
                 recipes[craft_recipe['name']] = deepcopy(craft_recipe)
                 category = craft_recipe['category']
                 hand[category] = bool(catalog.hand_categories.get(category))
+                if marker is craft and intermediate_craft_job(plan):
+                    # A producer along the path can be a construction prerequisite,
+                    # not an ingredient of its output recipe.
+                    for item in path[1:]:
+                        if item in catalog.machines:
+                            machines[item] = deepcopy(catalog.machines[item])
+                    for recipe in [*branch_recipes, craft_recipe]:
+                        if recipe.get('enabled') is False:
+                            for technology in catalog.unlocks(recipe['name']):
+                                effects = craft_technologies.setdefault(technology, {'effects': []})['effects']
+                                effect = {'type': 'unlock-recipe', 'recipe': recipe['name']}
+                                if effect not in effects:
+                                    effects.append(effect)
         if 'output_pickup' in (plan.materials or {}):
             role = marker.get('source_role', '')
             if role.startswith('output-chest:'):
@@ -185,8 +212,7 @@ def catalog_projection(snapshot, catalog, plans):
             machine = snapshot.factory.get('entities', {}).get(marker.get('source_role'), {})
             name = machine.get('name')
             if name in catalog.machines:machines[name] = deepcopy(catalog.machines[name])
-        for product in path[:-1]:
-            recipe = path_recipe(product)
+        for recipe in branch_recipes:
             recipes[recipe['name']] = recipe
             hand[recipe['category']] = bool(catalog.hand_categories.get(recipe['category']))
             if not hand[recipe['category']]:
@@ -194,4 +220,5 @@ def catalog_projection(snapshot, catalog, plans):
                     stacks[entry['name']] = catalog.stack_sizes.get(entry['name'], 200)
     return {'schema': 1, 'tick': snapshot.tick, 'session_id': snapshot.session_id,
         'version': catalog.version, 'recipes': recipes, 'hand_categories': hand, 'stack_sizes': stacks,
+        **({'craft_path_technologies': craft_technologies} if craft_technologies else {}),
         **({'machines': machines} if machines else {}), **({'comparison_input_route': route_state} if route_state else {})}
