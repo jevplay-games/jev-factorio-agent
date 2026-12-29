@@ -1,0 +1,185 @@
+"""Only the exact current WAL response may be replayed through a lease."""
+
+import asyncio
+from copy import deepcopy
+from dataclasses import replace
+import json
+from types import MappingProxyType
+from uuid import uuid4
+
+import httpx
+import pytest
+
+from jev_factorio.async_provider import RequestIdentity
+from jev_factorio.jev_client import AsyncJevClient
+from jev_factorio.provider_decision_wal import (
+    ProviderDecisionWAL,
+    ProviderDecisionWALError,
+    WALIdentityConflict,
+    WALResponseConsumed,
+)
+from jev_factorio.provider_health import ProviderCircuit
+
+
+QUESTIONS = {"ready": {"type": "choice", "criteria": {"yes": "ready", "no": "not ready"}}}
+
+
+@pytest.fixture
+def saved_responses(tmp_path):
+    wal = ProviderDecisionWAL.initialize(tmp_path / "decisions.json")
+    requests = []
+
+    def reply(request):
+        state = json.loads(request.content)["state"]
+        requests.append(state)
+        choice = "yes" if state["tick"] == 1 else "no"
+        return httpx.Response(
+            200,
+            json={
+                "answers": {
+                    "ready": {
+                        "type": "choice",
+                        "choice": choice,
+                        "probabilities": {"yes": float(choice == "yes"), "no": float(choice == "no")},
+                        "confidence": 1.0,
+                    },
+                },
+                "usage": {"details": {"input_tokens": 1}},
+                "model": "test-resolved",
+            },
+        )
+
+    def circuit(actor):
+        client = AsyncJevClient(
+            api_key="offline", model="test-model", transport=httpx.MockTransport(reply),
+        )
+        return ProviderCircuit(client, tmp_path / f"{actor}-health.json")
+
+    async def save(actor, tick):
+        provider = circuit(actor)
+        identity = RequestIdentity(
+            session_id="session", actor_id=actor, observation_id="observation",
+            decision_id=f"decision-{actor}", request_id=str(uuid4()),
+        )
+        state = {"tick": tick}
+        lease = provider.prepare_decision_lease(wal, state, QUESTIONS, identity=identity)
+        try:
+            result = await provider.evaluate_async(
+                state, QUESTIONS, identity=identity, decision_lease=lease,
+            )
+        finally:
+            await provider.client.aclose()
+        return provider, lease, result
+
+    return wal, requests, circuit, save
+
+
+def _snapshot(wal, requests, *providers):
+    def file_state(path):
+        metadata = path.stat()
+        return path.read_bytes(), metadata.st_ino, metadata.st_mtime_ns
+
+    # WAL history determines the observation request budget. The health
+    # sidecars and in-memory states also retain attempts and probe budgets.
+    return (
+        file_state(wal.path),
+        deepcopy(requests),
+        [(file_state(provider.path), deepcopy(provider.state)) for provider in providers],
+    )
+
+
+def test_saved_responses_cannot_be_swapped_between_same_model_leases(saved_responses):
+    wal, requests, _, save = saved_responses
+    first, first_lease, _ = asyncio.run(save("first", 1))
+    second, second_lease, _ = asyncio.run(save("second", 2))
+    first_record = first_lease.inspect()
+    second_record = second_lease.inspect()
+    assert first_lease.model_id == second_lease.model_id
+    assert first_record.result != second_record.result
+    before = _snapshot(wal, requests, first, second)
+
+    for lease, wrong_record in ((first_lease, second_record), (second_lease, first_record)):
+        with pytest.raises((ValueError, ProviderDecisionWALError)):
+            lease.recover_result(wrong_record)
+        assert _snapshot(wal, requests, first, second) == before
+
+
+def test_saved_response_cannot_be_replayed_for_a_changed_request(saved_responses):
+    wal, requests, _, save = saved_responses
+    provider, lease, _ = asyncio.run(save("first", 1))
+    record = lease.inspect()
+    changed_lease = provider.prepare_decision_lease(
+        wal, {"tick": 2}, QUESTIONS, identity=lease.request_identity,
+    )
+    assert changed_lease.identity == lease.identity
+    assert changed_lease.request_sha256 != lease.request_sha256
+    before = _snapshot(wal, requests, provider)
+
+    for supplied in (None, record):
+        with pytest.raises(WALIdentityConflict):
+            changed_lease.recover_result(supplied)
+        assert _snapshot(wal, requests, provider) == before
+
+
+@pytest.mark.parametrize("supplied_view", ["omitted", "stale", "relabeled"])
+def test_saved_response_is_refused_after_consumption(saved_responses, supplied_view):
+    wal, requests, _, save = saved_responses
+    provider, lease, _ = asyncio.run(save("first", 1))
+    record = lease.inspect()
+    consumed = wal.consume_response(lease.identity, lease.wal_request, record.result_sha256)
+    assert consumed.state == "consumed"
+    before = _snapshot(wal, requests, provider)
+    supplied = {
+        "omitted": None,
+        "stale": record,
+        "relabeled": replace(consumed, state="response_received"),
+    }[supplied_view]
+
+    with pytest.raises(WALResponseConsumed):
+        lease.recover_result(supplied)
+    assert _snapshot(wal, requests, provider) == before
+
+
+@pytest.mark.parametrize("change", ["answer", "usage", "usage_type", "request_digest", "result_digest"])
+def test_altered_saved_record_is_refused(saved_responses, change):
+    wal, requests, _, save = saved_responses
+    provider, lease, _ = asyncio.run(save("first", 1))
+    record = lease.inspect()
+    if change == "answer":
+        answer = MappingProxyType({**record.result["answers"]["ready"], "confidence": 0.5})
+        answers = MappingProxyType({"ready": answer})
+        changed_record = replace(record, result=MappingProxyType({**record.result, "answers": answers}))
+    elif change in {"usage", "usage_type"}:
+        # bool and int compare equal in Python despite being distinct JSON.
+        tokens = True if change == "usage_type" else 2
+        usage = MappingProxyType({"details": MappingProxyType({"input_tokens": tokens})})
+        changed_record = replace(record, result=MappingProxyType({**record.result, "usage": usage}))
+    else:
+        field = "request_sha256" if change == "request_digest" else "result_sha256"
+        changed_record = replace(record, **{field: "0" * 64})
+    before = _snapshot(wal, requests, provider)
+
+    with pytest.raises((ValueError, ProviderDecisionWALError)):
+        lease.recover_result(changed_record)
+    assert _snapshot(wal, requests, provider) == before
+
+
+def test_exact_response_replays_with_and_without_record_before_and_after_reopen(saved_responses):
+    wal, requests, circuit, save = saved_responses
+    provider, lease, result = asyncio.run(save("first", 1))
+    record = lease.inspect()
+    before = _snapshot(wal, requests, provider)
+
+    assert lease.recover_result() == result
+    assert lease.recover_result(record) == result
+    assert _snapshot(wal, requests, provider) == before
+
+    reopened_wal = ProviderDecisionWAL(wal.path)
+    reopened_provider = circuit("first")
+    reopened_lease = reopened_provider.prepare_decision_lease(
+        reopened_wal, {"tick": 1}, QUESTIONS, identity=result.identity,
+    )
+    assert reopened_lease.recover_result() == result
+    assert reopened_lease.recover_result(record) == result
+    assert reopened_lease.recover_result(reopened_lease.inspect()) == result
+    assert _snapshot(reopened_wal, requests, reopened_provider) == before

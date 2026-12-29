@@ -16,6 +16,7 @@ from typing import Any
 
 from .provider_health import _retry_after_seconds
 from .provider_decision_wal import (
+    MAX_RESULT_BYTES,
     MAY_HAVE_BEEN_SENT,
     NOT_SENT,
     RESPONSE_RECEIVED,
@@ -217,16 +218,39 @@ class ProviderDecisionLease:
         return self.wal.save_response(self.identity, self.wal_request, value)
 
     def recover_result(self, record: DecisionRecord | None = None):
-        from .async_provider import make_result
+        """Replay the exact unconsumed response for this lease's WAL request."""
+        from .async_provider import RequestIdentity, make_result
 
-        saved = self.wal.recover_response(self.identity, self.wal_request) if record is None else record
-        if saved.state != "response_received" or saved.result is None:
+        wal_request = self.wal_request
+        saved = self.wal.recover_response(self.identity, wal_request)
+        if saved.state != RESPONSE_RECEIVED or saved.result is None:
             raise ValueError("Decision WAL does not contain an unconsumed response")
+        # Python equality equates some distinct JSON values, such as True and 1.
+        if record is not None and (
+                type(record) is not DecisionRecord
+                or record != saved
+                or canonical_sha256(_thaw(record.result), max_bytes=MAX_RESULT_BYTES)
+                != saved.result_sha256):
+            raise ValueError("Supplied decision record differs from the current WAL response")
+
+        request_identity = RequestIdentity(
+            session_id=saved.identity.session_id,
+            actor_id=saved.identity.actor_id,
+            observation_id=saved.identity.observation_id,
+            decision_id=saved.identity.decision_id,
+            request_id=saved.identity.request_id,
+        )
+        payload_sha256 = wal_request.get("provider_payload_sha256")
+        if (saved.request_sha256 != self.request_sha256
+                or request_identity != self.request_identity
+                or type(payload_sha256) is not str
+                or payload_sha256 != self.request_payload_sha256):
+            raise ValueError("Decision lease differs from the durable WAL request binding")
         result = _thaw(saved.result)
         return make_result(
             self.request_identity,
             result["answers"], result["usage"], result["requested_model"],
-            result["resolved_model"], self.request_payload_sha256,
+            result["resolved_model"], payload_sha256,
         )
 
     def record_failure(self, error: BaseException, phase: str) -> DecisionRecord:
