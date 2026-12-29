@@ -270,6 +270,23 @@ def test_coal_funding_prevents_starting_a_competing_successor(tmp_path):
     assert not loop.memory.successor_projects and not backend.calls
 
 
+@pytest.mark.parametrize('recipe, quantity, valid', [
+    ('electronic-circuit', 3, True),
+    ('electronic-circuit', 4, False),
+    ('automation-science-pack', 3, False),
+    ('logistic-science-pack', 3, False),
+])
+def test_live_iron_claim_requires_direct_plate_debit(recipe, quantity, valid):
+    state, row = flowing_state()
+    qualify(state, row)
+    row['use'].update(recipe=recipe, quantity=quantity, outputs={recipe: 3})
+    if valid:
+        assert successors.qualified(GROWTH, state)
+    else:
+        with pytest.raises(ValueError, match='craft witness'):
+            successors.sources(state)
+
+
 def test_successor_frontier_preserves_alias_blocker(tmp_path):
     state = empty_state()
     entities = state.factory['entities']

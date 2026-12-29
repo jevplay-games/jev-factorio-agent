@@ -47,6 +47,8 @@ def _output_owner(*, source="recipe:copper-plate", source_unit=3000,
     _, _, row = output_fixture(True)
     row["source"] = source
     row["source_unit"] = source_unit
+    geometry = row["layout"].split(":", 2)[2]
+    row["layout"] = f"output:{source_unit}:{geometry}"
     owner = {key: deepcopy(row[key]) for key in ("source_unit", "layout", "parts")}
     for offset, (part, paid) in enumerate(owner["parts"].items()):
         paid.update(role=f"ordinary:{source}:{part}", unit_number=unit_start + offset,

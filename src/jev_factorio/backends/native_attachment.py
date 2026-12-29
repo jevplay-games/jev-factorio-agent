@@ -42,6 +42,23 @@ PINNED_ASSETS = {
 # Reviewed revisions: the historical file is kept solely for source
 # qualification, never installed over a running closure.
 SOLID_ROUTES_CURRENT_SHA256 = '52c0d7e3a9b9761ea7b436d74ce2d3a8c80c1cc2b843a9af1927d2adb97a2020'
+# Reviewed direct-install revisions. The current bytes must also match the
+# reviewed digest before either revision may be reused.
+_DIRECT_ROUTE_REVISIONS = {
+    'input_routes': ('cbd7326dbda47b8dd9c0eb10782e190dd8c9cc06923d1dab7df5c30607ba2c54',
+                     '7a52bb219b6ffa6d52fbd5264232e65c1b64cb5c88a3b7241fa5067b9f8f865b'),
+    'production_sites': ('f215c67e4febf4e77c620e79d1dfd2ce91dae6dd5c1a386a27d1e805ca0dde2b',
+                         'ded2ccb433b98a50d56a973050efd650f5a7aa5db0c803d0d71ee05e1e70ae3b'),
+}
+
+
+def _direct_route_source_matches(name, digest):
+    previous, current = _DIRECT_ROUTE_REVISIONS[name]
+    source = _asset_source(name)
+    return (digest in (previous, current) and source.is_file()
+            and hashlib.sha256(source.read_bytes()).hexdigest() == current)
+
+
 OPTIONAL_ASSETS = {'coal_manual_journal_v1', 'coal_manual_cycle_v2',
                    'connector_observer_bridge_v1', BOOTSTRAP_MODULE}
 
@@ -964,6 +981,10 @@ def readback(client, *, receipt_path=None, connector_witness_path=None,
                      or result['connector_observer_bridge_qualified'] is not True)):
             raise RuntimeError('Connector ownership observer bridge requires reconciliation')
         for name, expected in native['assets'].items():
+            if profile is False and name in _DIRECT_ROUTE_REVISIONS:
+                if not _direct_route_source_matches(name, expected):
+                    raise RuntimeError('Native Lua source differs from installed manifest')
+                continue
             if name == 'solid_routes':
                 if not _solid_source_matches(expected):
                     raise RuntimeError('Native Lua source differs from installed manifest')
@@ -1031,6 +1052,10 @@ def require_asset(attachment, name):
     profile = manifest.get('profile') if isinstance(manifest, dict) else False
     expected = (manifest['assets'].get(name) if isinstance(manifest, dict)
                 else PINNED_ASSETS.get(name))
+    if isinstance(manifest, dict) and profile is False and name in _DIRECT_ROUTE_REVISIONS:
+        if not _direct_route_source_matches(name, expected):
+            raise RuntimeError('Native Lua source differs from the verified installed revision')
+        return True
     if name == 'solid_routes':
         if not _solid_source_matches(expected):
             raise RuntimeError('Native Lua source differs from the verified installed revision')

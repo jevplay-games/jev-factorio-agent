@@ -124,6 +124,7 @@ def test_paid_furnace_adopts_preflight_output_and_input_geometry(runtime):
         game.tick=game.tick+301
         local input=c.observe().input_routes.sources[out.source]
         assert(input and input.state=="proposed")
+        assert(input.layout=="input:"..site.source_unit..":joint:belts:"..(#site.input_steps-2))
         assert(input.steps[1].position.x==site.input_steps[1].position.x)
         assert(input.steps[#input.steps].name=="burner-mining-drill")
         assert(not next(input.flow))

@@ -181,6 +181,7 @@ def test_reattachment_rejects_replaced_observer_or_transfer(tmp_path, member):
 def test_belt_directions_match_real_step_coordinates(tmp_path):
     execute("""
         local row=storage.campaign.observe().input_routes.sources["recipe:iron-plate"]
+        assert(tonumber(row.layout:match(":belts:(%d+)$"))==#row.steps-2)
         local parts={};for _,spec in ipairs(row.steps) do parts[spec.part]=spec end
         local vectors={[0]={x=0,y=-1},[4]={x=1,y=0},[8]={x=0,y=1},[12]={x=-1,y=0}}
         for n=1,#row.steps-2 do

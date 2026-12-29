@@ -231,7 +231,8 @@ local function survey(role)
                             r.serial=r.serial+1;m.reason="route_available"
                             return {source=role,source_unit=source.unit_number,source_position=point(source.position),
                                 entity=source,item=string.sub(role,8),ore=ores[role],output_layout=out.layout,
-                                layout="input:"..source.unit_number..":"..r.serial,steps=steps,parts={},
+                                layout="input:"..source.unit_number..":"..r.serial..":belts:"..#route,
+                                steps=steps,parts={},
                                 belt_count=#route,reserve_belts=0}
                         end
                     end
