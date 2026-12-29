@@ -134,7 +134,10 @@ def _canonical(value: Any) -> bytes:
         finally:
             active.remove(marker)
 
-    visit(value, 0)
+    try:
+        visit(value, 0)
+    except UnicodeError as error:
+        raise AsyncDecisionArchiveError("Async decision archive is not canonical JSON") from error
     try:
         encoded = json.dumps(value, sort_keys=True, separators=(",", ":"),
                              ensure_ascii=False, allow_nan=False).encode("utf-8")
@@ -157,7 +160,10 @@ def _duplicate_free(pairs: list[tuple[str, Any]]) -> dict:
 def _read_document(path: Path) -> dict | None:
     if path.is_symlink() or path.parent.is_symlink() or not path.parent.is_dir():
         raise AsyncDecisionArchiveError("Async decision archive path is not a real file location")
-    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    # A path can be swapped after inspection.  Open nonblocking so a FIFO
+    # cannot stall before the descriptor's type and identity are checked.
+    flags = (os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+             | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     try:
         descriptor = os.open(path, flags)
     except FileNotFoundError:
@@ -295,19 +301,22 @@ def _validate_record(value: Any) -> dict:
             or not _is_hash(selector.get("frontier_sha256"))):
         raise AsyncDecisionArchiveError("Async decision selector context is malformed")
     for name in ("candidate_plans", "offered_plans"):
-        if (any(type(plan) is not dict for plan in selector[name])
-                or len({plan.get("id") for plan in selector[name]}) != len(selector[name])):
+        plans = selector[name]
+        if (not plans or any(type(plan) is not dict
+                             or type(plan.get("id")) is not str or not plan["id"]
+                             for plan in plans)
+                or len({plan["id"] for plan in plans}) != len(plans)):
             raise AsyncDecisionArchiveError("Async decision candidate plan binding is malformed")
-    candidate_ids = {plan.get("id") for plan in selector["candidate_plans"]}
-    offered_ids = {plan.get("id") for plan in selector["offered_plans"]}
-    if (not candidate_ids or not offered_ids or not offered_ids <= candidate_ids
-            or any(type(plan.get("id")) is not str or not plan["id"]
-                   for plan in selector["candidate_plans"])):
-        raise AsyncDecisionArchiveError("Async decision offered candidates are not bound")
-    payload_digest = hashlib.sha256(_canonical(provider["payload"])).hexdigest()
+    candidates = {plan["id"]: plan for plan in selector["candidate_plans"]}
+    for offered in selector["offered_plans"]:
+        candidate = candidates.get(offered["id"])
+        if candidate is None or _canonical(offered) != _canonical(candidate):
+            raise AsyncDecisionArchiveError("Async decision offered candidates are not bound")
+    payload_bytes = _canonical(provider["payload"])
+    payload_digest = hashlib.sha256(payload_bytes).hexdigest()
     if payload_digest != provider["payload_sha256"]:
         raise AsyncDecisionArchiveError("Async decision provider payload digest mismatch")
-    canonical_payload = _canonical(provider["payload"]).decode("utf-8")
+    canonical_payload = payload_bytes.decode("utf-8")
     if (type(provider.get("payload_json")) is not str
             or provider["payload_json"] != canonical_payload
             or type(provider.get("wire_body_base64")) is not str
@@ -315,11 +324,14 @@ def _validate_record(value: Any) -> dict:
         raise AsyncDecisionArchiveError("Async decision serialized provider payload is malformed")
     try:
         wire_body = base64.b64decode(provider["wire_body_base64"], validate=True)
-        wire_json = json.loads(wire_body.decode("utf-8"), object_pairs_hook=_duplicate_free)
-    except (ValueError, UnicodeError, json.JSONDecodeError) as error:
+        wire_json = json.loads(
+            wire_body.decode("utf-8"), object_pairs_hook=_duplicate_free,
+            parse_constant=lambda name: (_ for _ in ()).throw(ValueError(name)),
+        )
+    except (ValueError, UnicodeError, RecursionError) as error:
         raise AsyncDecisionArchiveError("Async decision wire payload is malformed") from error
     if (hashlib.sha256(wire_body).hexdigest() != provider["wire_body_sha256"]
-            or wire_json != provider["payload"]):
+            or _canonical(wire_json) != payload_bytes):
         raise AsyncDecisionArchiveError("Async decision wire payload differs from its request")
     wal_request = provider["wal_request"]
     if (set(wal_request) != {
@@ -371,9 +383,14 @@ class AsyncDecisionArchive:
 
     def records(self) -> list[dict]:
         """Read every immutable archive record from this bounded directory."""
-        paths = sorted(self.directory.glob("*.json"), key=lambda item: item.name)
-        if len(paths) > MAX_ARCHIVE_RECORDS:
-            raise AsyncDecisionArchiveError("Async decision archive exceeds its record bound")
+        paths = []
+        with os.scandir(self.directory) as entries:
+            for entry in entries:
+                if os.path.normcase(entry.name).endswith(".json"):
+                    paths.append(self.directory / entry.name)
+                    if len(paths) > MAX_ARCHIVE_RECORDS:
+                        raise AsyncDecisionArchiveError("Async decision archive exceeds its record bound")
+        paths.sort(key=lambda item: item.name)
         records = []
         for path in paths:
             if path.is_symlink() or path.name != f"{path.stem}.json" or not _is_hash(path.stem):
@@ -405,6 +422,7 @@ class AsyncDecisionArchive:
                 })
                 or (disposition == "selected"
                     and (wal_state, wal_phase) != ("consumed", "response_received"))
+                or (disposition == "cancelled_before_send" and wal_phase == "response_received")
                 or (disposition == "selected"
                     and (type(selected_plan_id) is not str or not selected_plan_id
                          or not _is_hash(selected_plan_sha256)))
@@ -457,6 +475,8 @@ class AsyncDecisionArchive:
                 or (value.get("disposition") == "selected"
                     and (value.get("wal_state"), value.get("wal_phase"))
                     != ("consumed", "response_received"))
+                or (value.get("disposition") == "cancelled_before_send"
+                    and value.get("wal_phase") == "response_received")
                 or (value.get("disposition") == "selected"
                     and (type(value.get("selected_plan_id")) is not str
                          or not value["selected_plan_id"]

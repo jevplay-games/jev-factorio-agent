@@ -7,7 +7,7 @@ from importlib.resources import files
 from pathlib import Path
 from uuid import UUID
 
-from .acceptance_io import canonical, load_json, sha256, stable_read, write_new
+from .acceptance_io import canonical, load_json, sha256, stable_read, write_new_report
 
 
 DMI_UUID = Path('/sys/class/dmi/id/product_uuid')
@@ -181,7 +181,7 @@ def cli(argv=None) -> None:
     try:
         if args.output.exists() or args.output.is_symlink(): raise ValueError('Output already exists')
         report = probe(args.config, args.checkpoint)
-        write_new(args.output, canonical(report))
+        write_new_report(args.output, report)
     except Exception as error:
         # Never echo provider, RCON, config, path or password-bearing exception text.
         parser.exit(2, f'Development preflight failed ({type(error).__name__}); gameplay not started.\n')

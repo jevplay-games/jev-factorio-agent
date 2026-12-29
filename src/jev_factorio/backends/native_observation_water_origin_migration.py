@@ -13,6 +13,7 @@ from importlib.resources import files
 
 from ..memory import load_checkpoint
 from .native_attachment import (
+    migration_base_assets,
     CALLBACKS_EXPR, WATER_ORIGIN_OBSERVATION_ASSET, WATER_ORIGIN_OBSERVATION_PROFILE,
     WATER_ORIGIN_OBSERVATION_SHA256, EXPANDED_OBSERVATION_PROFILE,
     EXPANDED_OBSERVATION_SHA256, NATIVE_SCHEMA, PINNED_ASSETS,
@@ -59,10 +60,7 @@ def _manifest(attachment: dict) -> dict:
             or modules.get('connector_ownership') is not False
             or modules.get('successors') is not False):
         raise RuntimeError('Water-origin observer requires exact v3 installation')
-    expected = {name: (EXPANDED_OBSERVATION_SHA256 if name == 'observation_v2'
-                       else PINNED_ASSETS[name])
-                for name, enabled in modules.items()
-                if enabled and name in PINNED_ASSETS}
+    expected = migration_base_assets(modules, native, EXPANDED_OBSERVATION_SHA256)
     if native.get('assets') != expected:
         raise RuntimeError('Installed v3 assets require reconciliation')
     return {**native, 'profile': WATER_ORIGIN_OBSERVATION_PROFILE,

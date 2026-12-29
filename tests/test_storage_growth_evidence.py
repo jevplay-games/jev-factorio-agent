@@ -48,7 +48,17 @@ def test_incomplete_and_changed_identity_are_incomparable(samples):
             changed["roots"]["controller"]["errors"] = 1
         row = growth(before, changed)["roots"]["controller"]
         assert row == {"comparable": False, "allocated_delta": None, "bytes_per_second": None}
-        assert growth(before, changed)["roots"]["other"]["comparable"]
+        assert growth(before, changed)["roots"]["other"]["comparable"] == (field != "complete")
+
+
+def test_incomplete_root_does_not_hide_growth_on_another_device(samples):
+    _, before, after = samples
+    for sample in (before, after):
+        roots = sample["roots"]
+        roots["other"]["device"] = roots["controller"]["device"] + 1
+    after["complete"] = False
+    after["roots"]["controller"].update(complete=False, errors=1)
+    assert growth(before, after)["roots"]["other"]["comparable"]
 
 
 def test_real_partial_scan_is_incomparable(samples):
@@ -158,6 +168,55 @@ def test_byte_totals_are_bounded_by_possible_files(
 
 
 @pytest.mark.parametrize("side", [0, 1])
+@pytest.mark.parametrize("field,unit", [("allocated_bytes", 512), ("logical_bytes", 1)])
+def test_cross_root_hardlink_cannot_contribute_bytes_again(samples, side, field, unit):
+    paths, _, _ = samples
+    (paths["other"] / "alias").hardlink_to(paths["controller"] / "data")
+    before, after = snapshot(paths), snapshot(paths)
+    after["at"] = before["at"] + 10
+    row = (before, after)[side]["roots"]["other"]
+    assert row["shared_roots"] == ["controller"]
+    row[field] = ((1 << 63) - 1) * unit
+    assert growth(before, after)["roots"]["other"]["allocated_delta"] is None
+
+    row[field] += unit
+    with pytest.raises(ValueError, match=field):
+        growth(before, after)
+
+
+@pytest.mark.parametrize("side", [0, 1])
+@pytest.mark.parametrize("shared", [False, [None], ["missing"], ["controller"],
+                                   ["other", "other"], ["other"]])
+def test_invalid_shared_root_metadata_rejected(samples, side, shared):
+    _, before, after = samples
+    (before, after)[side]["roots"]["controller"]["shared_roots"] = shared
+    with pytest.raises(ValueError, match="shared_roots"):
+        growth(before, after)
+
+
+@pytest.mark.parametrize("side", [0, 1])
+def test_roots_on_different_devices_cannot_share_files(samples, side):
+    _, before, after = samples
+    roots = (before, after)[side]["roots"]
+    roots["controller"]["shared_roots"] = ["other"]
+    roots["other"].update(shared_roots=["controller"], device=roots["controller"]["device"] + 1)
+    with pytest.raises(ValueError, match="shared_roots"):
+        growth(before, after)
+
+
+@pytest.mark.parametrize("side", [0, 1])
+@pytest.mark.parametrize("empty_root", ["controller", "other"])
+def test_sharing_requires_entries_in_both_roots(samples, side, empty_root):
+    _, before, after = samples
+    roots = (before, after)[side]["roots"]
+    roots["controller"]["shared_roots"] = ["other"]
+    roots["other"]["shared_roots"] = ["controller"]
+    roots[empty_root].update(entries=0, allocated_bytes=0, logical_bytes=0)
+    with pytest.raises(ValueError, match="shared_roots"):
+        growth(before, after)
+
+
+@pytest.mark.parametrize("side", [0, 1])
 @pytest.mark.parametrize("entries,skips,allocated,logical", [
     (0, 1, 0, 0), (1, 2, 0, 0),
     (0, 0, 4096, 0), (0, 0, 0, 1),
@@ -212,7 +271,7 @@ def test_scan_error_limit(samples, side, entries, skips, allocated, logical, max
                allocated_bytes=allocated, logical_bytes=logical, errors=max_errors)
     roots = growth(before, after)["roots"]
     assert not roots["controller"]["comparable"]
-    assert roots["other"]["comparable"]
+    assert not roots["other"]["comparable"]
 
     row["errors"] += 1
     with pytest.raises(ValueError, match="errors"):

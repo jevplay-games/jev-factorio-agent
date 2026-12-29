@@ -41,8 +41,9 @@ def snapshot(roots: dict[str, Path], *, maximum_entries: int = 200000,
     _check_overlap(list(resolved.values()))
     started = clock()
     remaining = maximum_entries
-    seen = set()
+    seen = {}
     rows = {}
+    shared = {name: set() for name in paths}
     for name, path in sorted(paths.items()):
         directory = resolved[name]
         device = directory.stat().st_dev
@@ -71,8 +72,12 @@ def snapshot(roots: dict[str, Path], *, maximum_entries: int = 200000,
                                 continue
                             identity = info.st_dev, info.st_ino
                             if identity in seen:
+                                owner = seen[identity]
+                                if stat.S_ISREG(info.st_mode) and owner != name:
+                                    shared[owner].add(name)
+                                    shared[name].add(owner)
                                 continue
-                            seen.add(identity)
+                            seen[identity] = name
                             if stat.S_ISREG(info.st_mode):
                                 row["logical_bytes"] += info.st_size
                                 row["allocated_bytes"] += getattr(info, "st_blocks", 0) * _STAT_BLOCK_BYTES
@@ -86,6 +91,8 @@ def snapshot(roots: dict[str, Path], *, maximum_entries: int = 200000,
                 row["complete"] = False
         row["filesystem"] = storage_sample(resolved[name])
         rows[name] = row
+    for name, row in rows.items():
+        row["shared_roots"] = sorted(shared[name])
     cpu = {}
     for name, file in (("cpu_pressure", "/proc/pressure/cpu"), ("load_average", "/proc/loadavg")):
         try:
@@ -158,6 +165,36 @@ def _validate_destinations(paths: list[Path], targets: list[Path], canonical: se
             return
 
 
+def _validate_totals(row: dict, name: str, peers: set[str]) -> None:
+    blocks, remainder = divmod(row["allocated_bytes"], _STAT_BLOCK_BYTES)
+    if remainder:
+        raise ValueError("Invalid root allocated_bytes: expected 512-byte blocks")
+    unskipped = row["entries"] - row["cross_filesystem_skips"]
+    if unskipped < 0:
+        raise ValueError("Filesystem skips cannot exceed entries")
+
+    # Each earlier owner accounts for at least one duplicate entry. One file
+    # owned by this root can account for any number of later peers.
+    available = unskipped - sum(peer < name for peer in peers)
+    owns_shared_file = any(peer > name for peer in peers)
+    if available < int(owns_shared_file):
+        raise ValueError("Invalid root shared_roots: too few inventory entries")
+
+    # At most one error belongs to the root itself. Every other error
+    # uses an entry that could not have contributed regular-file bytes.
+    minimum_files = int(bool(blocks or row["logical_bytes"] or owns_shared_file))
+    if row["errors"] > 1 + available - minimum_files:
+        raise ValueError("Too many scan errors for inventory entries")
+    possible_files = available - max(0, row["errors"] - 1)
+    max_stat_total = possible_files * _MAX_FILE_STAT
+    if blocks > max_stat_total:
+        raise ValueError("Invalid root allocated_bytes: exceeds possible file block counts")
+    if row["logical_bytes"] > max_stat_total:
+        raise ValueError("Invalid root logical_bytes: exceeds possible file sizes")
+    if row["complete"] and row["errors"]:
+        raise ValueError("A scan with errors cannot be complete")
+
+
 def _validate_sample(sample: dict) -> None:
     """Reject malformed evidence before comparing any roots."""
     if not isinstance(sample, dict) or type(sample.get("schema")) is not int or sample["schema"] != 1:
@@ -174,6 +211,7 @@ def _validate_sample(sample: dict) -> None:
     seen_paths = set()
     supplied = []
     resolved = []
+    sharing: dict[str, set[str]] = {}
     for name, row in roots.items():
         if (not isinstance(name, str) or not name or not isinstance(row, dict)
                 or type(row.get("complete")) is not bool):
@@ -203,25 +241,28 @@ def _validate_sample(sample: dict) -> None:
             value = row.get(field)
             if type(value) is not int or value < 0:
                 raise ValueError(f"Invalid root {field}")
-        blocks, remainder = divmod(row["allocated_bytes"], _STAT_BLOCK_BYTES)
-        if remainder:
-            raise ValueError("Invalid root allocated_bytes: expected 512-byte blocks")
-        unskipped = row["entries"] - row["cross_filesystem_skips"]
-        if unskipped < 0:
-            raise ValueError("Filesystem skips cannot exceed entries")
-        # At most one error belongs to the root itself. Every other error
-        # uses an entry that could not have contributed regular-file bytes.
-        possible_files = unskipped - max(0, row["errors"] - 1)
-        has_bytes = bool(blocks or row["logical_bytes"])
-        if row["errors"] and possible_files < has_bytes:
-            raise ValueError("Too many scan errors for inventory entries")
-        max_stat_total = possible_files * _MAX_FILE_STAT
-        if blocks > max_stat_total:
-            raise ValueError("Invalid root allocated_bytes: exceeds possible file block counts")
-        if row["logical_bytes"] > max_stat_total:
-            raise ValueError("Invalid root logical_bytes: exceeds possible file sizes")
-        if row["complete"] and row["errors"]:
-            raise ValueError("A scan with errors cannot be complete")
+        if "shared_roots" in row:
+            peers = row["shared_roots"]
+            if (not isinstance(peers, list)
+                    or any(not isinstance(peer, str) or peer == name or peer not in roots
+                           for peer in peers)
+                    or len(peers) != len(set(peers))):
+                raise ValueError("Invalid root shared_roots")
+            sharing[name] = set(peers)
+
+    # Historical rows can omit sharing metadata. A recorded link still
+    # constrains both roots, and two recorded lists must agree.
+    known_sharing = {name: set() for name in roots}
+    for name, peers in sharing.items():
+        for peer in peers:
+            if (roots[name]["device"] != roots[peer]["device"]
+                    or (peer in sharing and name not in sharing[peer])):
+                raise ValueError("Conflicting shared_roots metadata")
+            known_sharing[name].add(peer)
+            known_sharing[peer].add(name)
+    for name, row in roots.items():
+        _validate_totals(row, name, known_sharing[name])
+
     if any(_overlaps_named_root(path, seen_paths) for path in seen_paths):
         raise ValueError("Overlapping inventory root paths")
     if resolved and len(resolved) != len(roots):
@@ -268,13 +309,25 @@ def growth(before: dict, after: dict) -> dict:
         valid_elapsed = False
     if not valid_elapsed or set(before["roots"]) != set(after["roots"]):
         raise ValueError("Snapshots must have matching roots and increasing timestamps")
+
+    def unambiguous(report, name):
+        current = report["roots"][name]
+        peers = [peer for peer_name, peer in report["roots"].items()
+                 if peer_name != name and peer["device"] == current["device"]]
+        # A partial or historical peer may hide a cross-root link.
+        return (not current.get("shared_roots", [])
+                and (not peers or ("shared_roots" in current
+                     and all(peer["complete"] and "shared_roots" in peer
+                             for peer in peers))))
+
     rows = {}
     for name, row in after["roots"].items():
         old = before["roots"][name]
         comparable = (old["complete"] and row["complete"]
                       and old["path"] == row["path"] and old["device"] == row["device"]
                       and ("resolved_path" not in old or "resolved_path" not in row
-                           or old["resolved_path"] == row["resolved_path"]))
+                           or old["resolved_path"] == row["resolved_path"])
+                      and unambiguous(before, name) and unambiguous(after, name))
         delta = row["allocated_bytes"] - old["allocated_bytes"] if comparable else None
         try:
             rate = delta / elapsed if delta is not None else None

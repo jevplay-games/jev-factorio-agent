@@ -140,6 +140,21 @@ distributions. Phase distributions are **per-iteration aggregate** inclusive or
 exclusive values, not per-call latency percentiles. The `iteration_and_following_gap`
 series combines disjoint intervals only. Legacy UTC observation/record intervals
 are kept separately, with their overlap and incomplete emission boundary intact.
+
+The separate gameplay `phases` list holds up to 64 events per step. The controller
+evicts the earliest completed pair first. If all slots hold open starts, it drops
+the oldest start and omits its eventual completion. New records always include
+`phases_truncated`. The report counts marked omissions in
+`phase:truncated_records`. Each `phase_inclusive:` sample requires an unused
+earlier start with the same stage and original timestamp in that record.
+Unfinished starts can still establish observation boundaries.
+
+Older controllers kept the last 64 individual events. In an unmarked list of
+exactly 64 events, a missing start is indistinguishable from eviction. The report
+validates each event, skips unmatched completions and counts them in
+`phase:legacy_unmatched_completions`. It rejects unmatched completions in all
+other records, including those explicitly marked as truncated.
+
 Checkpoint written-byte/write totals retain the original performance scope.
 The report also preserves file/directory/parent sync calls, installed-file
 verification reads/bytes, and the producer's I/O and capture/encoding coverage
@@ -156,8 +171,10 @@ claim precise bytes written during a partial write.
 
 The on/off benchmark alternates paired synthetic paid-route episodes through the
 real composed controller and real local checkpoint/research writers. It verifies
-identical native command sequences, paid commitments, pending/reservation/failure
-state and file/directory sync counts. New diagnostic bytes are expected, so it
+identical native command and paid commitment histories after every step, final
+pending/reservation/failure state and file/directory sync counts. Wall and CPU
+samples sum the three step calls; between-step evidence capture and validation
+are excluded. New diagnostic bytes are expected, so it
 does not claim identical legacy files. Tests distinguish busy Python computation
 from a sleeping fixture using broad CPU-versus-wall attribution assertions, not
 fragile tiny elapsed-time speed gates.

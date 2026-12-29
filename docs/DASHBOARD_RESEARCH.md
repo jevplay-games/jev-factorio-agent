@@ -60,9 +60,18 @@ Legacy telemetry without a game version retains its name-based summary with
 `version_identity: unknown`; matching telemetry reports `matched`, while the
 sidecar's own state reports `catalog-only`. This is display provenance, not
 native compatibility or deployment acceptance.
+If the sidecar's researched names include a technology outside its complete
+table, or its current topic is unknown, its live state is withheld while the
+tree remains available for coherent controller telemetry. Hidden technologies
+in the table are recognized even though they are excluded from the path.
 Recorded research history retains its last observed game version across
 incomplete observations and catalog replacement. A complete observation that
 identifies a different version starts fresh history instead of mixing versions.
+Names first added by a versionless observation remain visible with unknown
+provenance, including during an incomplete observation. A later complete
+versioned observation discards those unversioned additions from history; if it
+observes them again, their first tick is the new observation's tick. The last
+known version is still retained separately for mismatch checks.
 
 When no ordinary topic is current, an eligible trigger on the goal path is
 shown with unknown progress. For telemetry, this requires a matching game

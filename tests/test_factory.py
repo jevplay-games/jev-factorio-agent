@@ -114,14 +114,16 @@ def test_raw_gather_commits_one_observed_fair_target_with_a_unique_postcondition
         'factory:factory_gather:wood:target:13:site:'
         '{"name":"tree-01","position":{"x":3.0,"y":4.0},"surface_index":1}'
     )
-    assert first.steps[0].parameters == {"resource": "wood", "quantity": 1}
+    assert first.steps[0].parameters == {"resource": "wood", "quantity": 1,
+                                         "site": {"name": "tree-01", "surface_index": 1,
+                                                  "position": {"x": 3.0, "y": 4.0}}}
     assert first.steps[0].threshold == 13
 
     state.inventory["wood"] = 13
     later = FactoryPlanner(catalog(), state, "rocket_launch")._need("wood", 20)
 
     assert later.id == first.id.replace("target:13:", "target:14:")
-    assert later.steps[0].parameters == {"resource": "wood", "quantity": 1}
+    assert later.steps[0].parameters == first.steps[0].parameters
 
 
 @pytest.mark.parametrize("changed_site", [

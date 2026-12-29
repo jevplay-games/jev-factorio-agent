@@ -73,3 +73,36 @@ prove that a source change is deployed, that gameplay improved, or that a
 particular residual is network or API latency. Compare source pins and native
 run evidence separately, and use the profiled run to identify which measured
 boundary needs a focused follow-up.
+
+For gameplay logs containing observation profiles, `observation_calls` and
+`observation_subcalls` report distributions for each fixed, allowlisted label.
+Each sample is the sum for that label in one observation, including repeated
+calls and failed calls; it is not a distribution of individual call durations.
+The inclusive and exclusive elapsed aggregates and inclusive and exclusive
+process CPU aggregates are separate distributions. Inclusive helper and nested
+RPC measurements overlap, so do not add them. Exclusive label sums reconcile to
+the corresponding RPC or helper partition when the table and all its exclusive
+values are present and the partition is complete. When both clocks are fully
+measured and decode takes no time, the report checks that the same call could
+be a leaf on both clocks. A leaf can take zero time on one clock, and other
+calls with its label can have children. Process CPU covers the whole Python
+process and excludes the native server.
+
+When an attributed profile marks its partition incomplete, either clock may
+have gone backwards and the profiler may have clamped a duration to zero.
+The report excludes all label timings from that profile, counts each present
+table as incomplete for every metric, and retains call, failure and byte counts.
+Legacy profiles without an attribution schema still contribute supplied timings.
+
+For each label seen in any profile, per-label `unavailable` counts include every
+profile without an eligible sample, including missing tables, absent labels,
+missing fields, and excluded timings. Per-group
+`complete_profiles`, `incomplete_profiles`, and `missing_profiles` distinguish
+complete tables, partial tables, and absent tables for each metric. An absent
+label or missing field is not a measured zero; a zero from an eligible profile is a sample.
+Attributed profiles have a per-counter limit of 10^15 for label counts, byte
+totals and timings. Legacy label counters retain their original integer range.
+All duration samples must be representable as finite floating-point numbers.
+For even sample counts the median averages the middle pair. The p95 uses
+nearest rank. The report does not infer helper retry counts, backoff, or
+transport time from these measurements.

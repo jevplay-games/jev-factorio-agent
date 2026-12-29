@@ -91,7 +91,9 @@ def verified_coal_deliveries(native: NativeEconomics, snapshot, memory: Campaign
     native gather receipt and a conservative actor-work lower bound.
     """
     if (type(native) is not NativeEconomics or not isinstance(memory, CampaignMemory)
-            or memory.session_id != snapshot.session_id != native.epoch.session_id
+            or memory.session_id != snapshot.session_id
+            or snapshot.session_id != native.epoch.session_id
+            or type(snapshot.tick) is not int or type(native.epoch.tick) is not int
             or snapshot.tick != native.epoch.tick or native.mutation_authorized is not False
             or not isinstance(receipt_ids, list) or len(receipt_ids) != len(native.sources)
             or any(not isinstance(value, str) or not 1 <= len(value) <= 128
@@ -112,6 +114,7 @@ def verified_coal_deliveries(native: NativeEconomics, snapshot, memory: Campaign
         if (not isinstance(row, dict) or set(row) != {'role', 'item', 'quantity',
                 'unit_number', 'extracting', 'tick'}
                 or row['role'] != source.target_role or row['item'] != 'coal'
+                or type(row['unit_number']) is not int
                 or row['unit_number'] != source.target_unit or row['extracting'] is not False
                 or type(row['quantity']) is not int or not 1 <= row['quantity'] <= 200
                 or type(row['tick']) is not int or not 0 <= row['tick'] <= snapshot.tick):
@@ -158,6 +161,8 @@ def decoded_gather_work(native: NativeEconomics, snapshot, memory: CampaignMemor
     if (type(native) is not NativeEconomics or not isinstance(memory, CampaignMemory)
             or memory.session_id != snapshot.session_id
             or memory.session_id != native.epoch.session_id
+            or type(snapshot.tick) is not int or type(native.epoch.tick) is not int
+            or snapshot.tick < 0
             or snapshot.tick != native.epoch.tick
             or native.mutation_authorized is not False
             or not isinstance(journal, dict) or set(journal) != keys
@@ -205,7 +210,7 @@ def decoded_gather_work(native: NativeEconomics, snapshot, memory: CampaignMemor
     if (attempt['action'] != 'factory_gather' or attempt['outcome'] != 'verified'
             or attempt['receipt'] != journal['receipt']
             or attempt['started_tick'] > started
-            or attempt['finished_tick'] < finished):
+            or not finished <= attempt['finished_tick'] <= snapshot.tick):
         raise ValueError('Coal gather attempt does not bind native journal')
     basis = {'schema': 'jev.coal-gather-work-decoded.v1',
              'session_id': snapshot.session_id, 'tick': snapshot.tick,
@@ -233,6 +238,8 @@ def bound_manual_cycle_attempts(native: NativeEconomics, snapshot, memory: Campa
             or not isinstance(memory, CampaignMemory)
             or memory.session_id != snapshot.session_id
             or native.epoch.session_id != snapshot.session_id
+            or type(snapshot.tick) is not int or type(native.epoch.tick) is not int
+            or snapshot.tick < 0
             or native.epoch.tick != snapshot.tick
             or not isinstance(gather_receipt, str)
             or not 1 <= len(gather_receipt) <= 128
@@ -271,6 +278,7 @@ def bound_manual_cycle_attempts(native: NativeEconomics, snapshot, memory: Campa
         attempt = matches[0]
         validate_attempt(attempt, finished=True)
         if (attempt['action'] != action or attempt['outcome'] != 'verified'
+                or attempt['finished_tick'] > snapshot.tick
                 or (action == 'factory_gather'
                     and (attempt['started_tick'] > row.started_tick
                          or attempt['finished_tick'] < row.finished_tick))

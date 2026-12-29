@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, asdict
 
 @dataclass
 class GameSnapshot:
-    tick: int = 0
+    tick: int | None = None
     player_position: tuple[float, float] = (0.0, 0.0)
     inventory: dict[str, int] = field(default_factory=dict)
     nearby_resources: dict[str, float] = field(default_factory=dict)  # name -> distance

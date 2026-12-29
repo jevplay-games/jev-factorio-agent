@@ -288,3 +288,28 @@ def test_fresh_preflight_rechecks_more_than_historical_utilization(change):
     elif change == 'buffered_input': state.factory['entities'][ROLE]['input']['iron-ore'] = 2
     else: state.factory['research_progress'] = 0.99
     assert not expansion_ready(state, data, ROLE)
+
+
+@pytest.mark.parametrize('carried', [3 * 2**52 - 106, 20])
+def test_unsafe_scaled_science_bill_cannot_place_extra_furnace(carried):
+    from jev_factorio.planning.capacity_evidence import expansion_ready
+    from jev_factorio.planning.economics import remaining_products
+
+    data, state = fixture()
+    warm(data, state)
+    pack = 'automation-science-pack'
+    tech = data.technologies['study']
+    tech['count'] = 1
+    tech['ingredients'][0]['amount'] = 2**60 + 2**52 + 1
+    state.factory['research_progress'] = 0.0
+    state.factory['entities']['utility:lab']['input'] = {pack: 2**60}
+    data.recipes[pack]['ingredients'][0]['amount'] = 3
+    state.inventory['iron-plate'] = carried
+
+    # With the large stock, 30 queued and one in flight leave 78 plates.
+    # Rounding both sides used to give 80. Scaling alone is also unsafe.
+    worker = ReadyWorkPlanner(data, state, 'rocket_launch')
+    wait = worker._wait('machine_output', 'iron-plate', 10, ROLE)
+    assert worker._capacity_work(wait).steps[0].action == 'factory_wait'
+    assert not expansion_ready(state, data, ROLE)
+    assert remaining_products(state, data) == {}

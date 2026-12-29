@@ -2,12 +2,15 @@ import json
 import hashlib
 from collections import Counter
 from copy import deepcopy
+from functools import cache
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
 from jev_factorio.complete_capture import (capture, project_record, verify,
                                            checked_checkpoint_progress, checked_economic_binding)
-from jev_factorio.acceptance_io import canonical
+from jev_factorio.acceptance_io import canonical, write_new
 from jev_factorio.coal_supply import intents
 from jev_factorio import solid_routes as solid
 from jev_factorio.integration_evidence import TRIAL_SCHEMA_V2, TRIAL_SCHEMA_V3, analyze_rows
@@ -150,7 +153,7 @@ def test_cross_checkpoint_history_and_paid_coal_ownership_cannot_regress():
         checked_checkpoint_progress(initial, {**final, 'last_tick': 99})
 
 
-def test_complete_capture_roundtrip_retains_coal_and_rejects_tamper(tmp_path):
+def test_complete_capture_roundtrip_retains_coal_and_rejects_tamper(tmp_path, monkeypatch):
     rows, trial, initial, final = evidence()
     trial['schema'] = TRIAL_SCHEMA_V2
     trial['coal_targets'] = [trial['solid_intents'][0]['target'], trial['solid_intents'][1]['target']]
@@ -216,11 +219,14 @@ def test_complete_capture_roundtrip_retains_coal_and_rejects_tamper(tmp_path):
                 initial_checkpoint=paths['initial'], final_checkpoint=paths['final'],
                 save=save, preflight_path=preflight, output=output)
     paths['final'].write_bytes(canonical(final))
+    from test_publish_complete_acceptance_files import observe_marker_publication
+    observed = observe_marker_publication(monkeypatch, verify)
     manifest = capture(gameplay=gameplay, trial_path=paths['trial'],
                        initial_checkpoint=paths['initial'], final_checkpoint=paths['final'],
                        save=save, preflight_path=preflight, output=output)
     assert manifest['native_acceptance'] == 'not_accepted'
     checked = verify(output)
+    assert observed == [checked]
     assert checked['rows'][0]['coal_kit_evidence']['funding']['receipt'] == 'paid-kit'
     embedded = output / 'final-checkpoint.json'
     embedded.write_bytes(canonical(broken_final))
@@ -252,7 +258,7 @@ def test_complete_capture_roundtrip_retains_coal_and_rejects_tamper(tmp_path):
     assert checked_v3['manifest']['native_acceptance'] == 'not_accepted'
 
 
-def test_complete_capture_v2_admission_roundtrip(tmp_path):
+def _build_v2_capture(tmp_path):
     rows, trial, initial, final = evidence()
     # Build the same bounded complete treatment without borrowing an accepted
     # native result: all native admission witnesses remain explicitly negative.
@@ -314,6 +320,32 @@ def test_complete_capture_v2_admission_roundtrip(tmp_path):
     capture(gameplay=gameplay, trial_path=paths['trial'],
             initial_checkpoint=paths['initial'], final_checkpoint=paths['final'],
             save=save, preflight_path=preflight, output=output)
+    return rows, trial, initial, final
+
+
+@cache
+def _v2_files():
+    # Share only immutable synthetic inputs within one worker. Each test can
+    # rewrite its checkpoints, gameplay and checksums independently.
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        _build_v2_capture(root)
+        return tuple((path.relative_to(root), path.read_bytes())
+                     for path in root.rglob('*') if path.is_file())
+
+
+def seed_complete_trial(tmp_path: Path) -> None:
+    (tmp_path / 'capture').mkdir(mode=0o700)
+    for name, data in _v2_files():
+        if name.parent == Path('capture'):
+            write_new(tmp_path / name, data)
+        else:
+            (tmp_path / name).write_bytes(data)
+
+
+def test_complete_capture_v2_admission_roundtrip(tmp_path):
+    rows, trial, initial, final = _build_v2_capture(tmp_path)
+    output = tmp_path / 'capture'
     assert verify(output)['rows'][0]['coal_admission_evidence']['eligible'] is False
     assert 'coal_economic_native_evidence_invalid' not in analyze_rows(rows, trial, initial, final)['issues']
     rows[0]['state']['factory']['coal_supply']['protocol'] = 1

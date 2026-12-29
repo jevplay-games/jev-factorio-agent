@@ -11,7 +11,7 @@ import math
 from .acceptance_capture import verify
 from .acceptance_boundaries import (final_successor_issues, probe_source_sha256,
                                     project_history_issues, successor_history_issues)
-from .acceptance_io import canonical, load_json, sha256, stable_read, write_new
+from .acceptance_io import canonical, load_json, sha256, stable_read, write_new_report
 from .dev_preflight import checkpoint_read, inspect_native
 from .evidence_audit import measurements
 from .telemetry import validate_phase
@@ -33,10 +33,31 @@ def counter_delta(first, last):
     return result
 
 
+def research_completion(snapshot):
+    # The two optional views describe the same set at this boundary. An explicit
+    # empty list is evidence too, and must not fall through to the other view.
+    factory = snapshot.get('factory', {})
+    views = [source['researched'] for source in (snapshot, factory)
+             if isinstance(source, dict) and 'researched' in source]
+    sets = []
+    for view in views:
+        if (not isinstance(view, list) or len(view) > 5000
+                or any(not isinstance(name, str) or not name or len(name) > 128 for name in view)):
+            return None
+        names = set(view)
+        if len(names) != len(view):
+            return None
+        sets.append(names)
+    if len(sets) == 2 and sets[0] != sets[1]:
+        return None
+    return sets[0] if sets else set()
+
+
 def goal_observed(goal, snapshot, row):
     kind, _, name = goal.partition(':')
     if kind == 'research' and name:
-        return name in (snapshot.get('researched') or snapshot.get('factory', {}).get('researched', []))
+        completed = research_completion(snapshot)
+        return completed is not None and name in completed
     if kind == 'milestone' and name:
         achieved = row.get('completed_goals', {}).get(name)
         return type(achieved) is int and 0 <= achieved <= snapshot['tick']
@@ -52,7 +73,20 @@ def analyze(directory: Path) -> dict:
     # Revalidate the exported checkpoints, not only their caller-provided hashes.
     checkpoint_read(directory / 'initial-checkpoint.json')
     checkpoint_read(directory / 'final-checkpoint.json', idle=False)
-    metrics = measurements(rows)
+    # The general metrics collector expects well-formed research lists. Omit
+    # invalid research from its input while retaining the original evidence for
+    # the goal gate below; this avoids manufacturing a completion metric.
+    metric_rows = rows
+    if trial['goal'].startswith('research:'):
+        metric_rows = []
+        for row in rows:
+            metric_row = dict(row)
+            for label in ('state', 'after_state'):
+                state = row[label]
+                if research_completion(state) is None:
+                    metric_row[label] = {k: v for k, v in state.items() if k != 'researched'}
+            metric_rows.append(metric_row)
+    metrics = measurements(metric_rows)
     issues = []
     if any(row.get('campaign_treatment') for row in rows):
         issues.append('campaign_throughput_requires_separate_native_review')
@@ -84,7 +118,7 @@ def analyze(directory: Path) -> dict:
     except (ValueError, TypeError, KeyError, AttributeError):
         issues.append('preflight_time_not_fresh')
     failures = dict(initial.get('failures', {}))
-    times, runtimes, seen_observations = [], [], set()
+    times, runtimes = [], []
     phase_returns = {}
     produced_series, consumed_series, fair_series = [], [], []
     use_ids = set()
@@ -97,6 +131,7 @@ def analyze(directory: Path) -> dict:
     initial_uses = {value.get('use', {}).get('job_id') for value in first.get('factory', {}).get('successors', {}).get('sources', {}).values()}
     goal_tick = None
     goal_evidence_regressed = False
+    invalid_research_evidence = False
     goal_confirmed_at_tick = None
     first_goal = goal_observed(trial['goal'], first, {'completed_goals': initial.get('completed_goals', {})})
     reject(first_goal, 'goal_already_complete_at_baseline')
@@ -158,14 +193,13 @@ def analyze(directory: Path) -> dict:
                        or runtime.get('tick_paused') is not False, 'simulation_speed_or_pause_changed')
                 reject(runtime.get('session_id') != initial['session_id'], 'native_runtime_session_mismatch')
                 runtimes.append({k: runtime.get(k) for k in ('session_id', 'actor_unit', 'player_index', 'surface_index', 'force_index', 'mods')})
-            # Multiple observations at the same tick can differ after a paid mutation;
-            # do not collapse them by tick. Identity checks still examine every state.
-            stamp = sha256(canonical(state))
-            if stamp not in seen_observations:
-                seen_observations.add(stamp)
-                times.append(tick)
-                produced_series.append(factory.get('produced'))
-                consumed_series.append(factory.get('consumed'))
+            # Check every boundary in order, including repeated snapshots. Adjacent
+            # duplicates and distinct same-tick paid mutations remain valid.
+            times.append(tick)
+            produced_series.append(factory.get('produced'))
+            consumed_series.append(factory.get('consumed'))
+            if trial['goal'].startswith('research:') and research_completion(state) is None:
+                invalid_research_evidence = True
             observed_goal = goal_observed(trial['goal'], state, row)
             if observed_goal and goal_tick is not None and tick > goal_tick and goal_confirmed_at_tick is None:
                 goal_confirmed_at_tick = tick
@@ -241,7 +275,8 @@ def analyze(directory: Path) -> dict:
     reject(confirmation_missing, 'goal_confirmation_missing')
     reject(final_goal_mismatch, 'final_goal_checkpoint_mismatch')
     reject(goal_evidence_regressed, 'goal_evidence_regressed')
-    if goal_evidence_regressed or final_goal_mismatch or confirmation_missing:
+    reject(invalid_research_evidence, 'invalid_research_completion_evidence')
+    if invalid_research_evidence or goal_evidence_regressed or final_goal_mismatch or confirmation_missing:
         goal_tick = None  # Inconsistent evidence cannot shorten a trial or earn timing credit.
     minimum = 432000 if trial['arm'] == 'soak' else 108000
     reject(native_ticks < minimum and (trial['arm'] == 'soak' or goal_tick is None), 'trial_horizon_incomplete')
@@ -252,10 +287,18 @@ def analyze(directory: Path) -> dict:
     if trial['goal'].startswith('research:'):
         name = trial['goal'].split(':', 1)[1]
         a, b = first.get('factory', {}), last.get('factory', {})
-        if a.get('research') == name and b.get('research') == name:
-            progress = b.get('research_progress', 0) - a.get('research_progress', 0)
-        elif goal_tick is not None:
-            progress = 1 - (a.get('research_progress', 0) if a.get('research') == name else 0)
+        def fraction(factory):
+            value = factory.get('research_progress')
+            if (factory.get('research') == name and type(value) in {int, float}
+                    and 0 <= value <= 1 and math.isfinite(value)):
+                return value
+            return None
+        start_fraction, end_fraction = fraction(a), fraction(b)
+        if start_fraction is not None:
+            if end_fraction is not None:
+                progress = end_fraction - start_fraction
+            elif goal_tick is not None:
+                progress = 1 - start_fraction
     return {'schema': 'jev-factorio.native-trial-report.v1', 'trial': trial,
         'bundle_sha256': data['bundle_sha256'], 'gameplay_sha256': manifest['decompressed_sha256'],
         'measurement_checks_passed': not issues, 'issues': sorted(set(issues)),
@@ -315,8 +358,14 @@ def experiment(directories: list[Path], useful_item: str) -> dict:
                     reasons.append('missing_or_zero_' + label)
                 elif a['native_ticks'] <= 0 or b['native_ticks'] <= 0:
                     reasons.append('zero_simulation_horizon')
-                elif bv / b['native_ticks'] < av / a['native_ticks']:
-                    reasons.append(label + '_rate_regressed')
+                else:
+                    # Preserve the exact values of both counters and horizons.
+                    an, ad = av.as_integer_ratio()
+                    bn, bd = bv.as_integer_ratio()
+                    ahn, ahd = a['native_ticks'].as_integer_ratio()
+                    bhn, bhd = b['native_ticks'].as_integer_ratio()
+                    if bn * ad * ahn * bhd < an * bd * bhn * ahd:
+                        reasons.append(label + '_rate_regressed')
             ag, bg = a['goal_first_observed_elapsed_ticks'], b['goal_first_observed_elapsed_ticks']
             if ag is not None and (bg is None or bg > ag): reasons.append('next_goal_slower_or_unobserved')
             if ag is None and bg is None:
@@ -352,7 +401,7 @@ def cli(argv=None):
     args = parser.parse_args(argv)
     try:
         result = experiment(args.captures, args.useful_item)
-        write_new(args.output, canonical(result))
+        write_new_report(args.output, result)
     except Exception as error:
         parser.exit(2, f'Native evidence evaluation failed ({type(error).__name__}); deployment not authorized.\n')
     parser.exit(0 if result['measurement_checks_passed'] else 2,

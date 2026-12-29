@@ -58,11 +58,11 @@ for name, technology in pairs(technologies) do
     local trigger = get(technology, "research_trigger")
     if trigger then
         trigger = {
-            type = trigger.type,
-            item = id(trigger.item),
-            entity = id(trigger.entity),
-            fluid = id(trigger.fluid),
-            count = trigger.count
+            type = get(trigger, "type"),
+            item = id(get(trigger, "item")),
+            entity = id(get(trigger, "entity")),
+            fluid = id(get(trigger, "fluid")),
+            count = get(trigger, "count")
         }
     end
     out.technologies[name] = {

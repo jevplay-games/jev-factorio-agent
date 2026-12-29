@@ -1,14 +1,16 @@
 """Read-only integration analyzer: synthetic inputs are never native acceptance."""
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 
 import pytest
 
-from jev_factorio import integration_evidence as report
+from jev_factorio import acceptance_io, integration_evidence as report
 from jev_factorio.solid_routes import commitment
 from jev_factorio.acceptance_io import canonical
-from integration_evidence_fixtures import evidence
+from jev_factorio.iteration_timing import validate_timing
+from integration_evidence_fixtures import evidence, timing
 
 
 def configure_output_buffers(args, enabled):
@@ -39,6 +41,44 @@ def configure_output_buffers(args, enabled):
         else:
             checkpoint.pop('output_buffers_schema', None)
             checkpoint.pop('output_commitments', None)
+
+
+@pytest.fixture
+def publication_unavailable(monkeypatch):
+    def unavailable(*args, **kwargs):
+        raise OSError('Atomic publication unavailable')
+
+    monkeypatch.setattr(acceptance_io, 'write_new', unavailable)
+
+
+def test_analysis_without_publication(publication_unavailable):
+    assert report.analyze_rows(*evidence())['measurement_checks_passed']
+
+
+@pytest.mark.parametrize('boundary', ['initial', 'final'])
+def test_invalid_checkpoint_without_publication(publication_unavailable, boundary):
+    rows, trial, initial, final = evidence()
+    checkpoint = initial if boundary == 'initial' else final
+    checkpoint['target'] = 'wrong_target'
+    with pytest.raises(ValueError, match='[Cc]heckpoint'):
+        report.analyze_rows(rows, trial, initial, final)
+
+
+def test_mismatched_command_count_without_publication(publication_unavailable):
+    rows, trial, initial, final = evidence()
+    rows[4]['previous_iteration_timing']['native_io']['command_calls'] += 1
+    with pytest.raises(ValueError, match='Native operations do not reconcile'):
+        report.analyze_rows(rows, trial, initial, final)
+
+
+def test_timing_fixture_reconciles_commands_and_preserves_totals():
+    sample = timing(1)
+    validate_timing(sample)
+    assert sample['partition_complete']
+    assert sample['phases']['native_command']['calls'] == 3
+    assert sample['native_io']['request_bytes'] == 120
+    assert sample['native_io']['response_bytes'] == 300
+    assert sample['totals_ns'] == {'wall': 4000000, 'process_cpu': 400000, 'thread_cpu': 400000}
 
 
 def test_reconciled_fixture_is_still_not_native_acceptance():
@@ -216,6 +256,32 @@ def test_files_validate_real_composed_checkpoint_without_loading_game(tmp_path):
     assert value['measurement_checks_passed'], value['issues']
     assert len(value['inputs_sha256']) == 4
     assert before == {name: path.read_bytes() for name, path in paths.items()}
+
+
+@pytest.mark.parametrize('unavailable', ['tmpfile', 'procfs'])
+def test_cli_report_without_atomic_capture_support(tmp_path, monkeypatch, unavailable):
+    paths = files(tmp_path)
+    output = tmp_path / 'report.json'
+    args = [item for key, path in paths.items()
+            for item in ('--' + key.replace('_', '-'), str(path))] + ['--output', str(output)]
+    real_open = os.open
+
+    def restricted_open(path, flags, *args, **kwargs):
+        tmpfile = getattr(os, 'O_TMPFILE', 0)
+        if ((unavailable == 'tmpfile' and tmpfile and flags & tmpfile == tmpfile)
+                or (unavailable == 'procfs' and str(path) == '/proc/self/fd')):
+            raise OSError('Atomic capture publication unavailable')
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, 'open', restricted_open)
+    with pytest.raises(SystemExit) as result:
+        report.main(args)
+    assert result.value.code == 0
+    assert json.loads(output.read_bytes())['measurement_checks_passed']
+    saved = output.read_bytes()
+    with pytest.raises(SystemExit) as result:
+        report.main(args)
+    assert result.value.code == 2 and output.read_bytes() == saved
 
 
 def test_cli_never_overwrites_and_does_not_echo_private_payload(tmp_path, capsys):
@@ -485,7 +551,10 @@ def test_solid_fault_flag_must_be_explicitly_false(fault):
 
 def test_failed_iteration_is_not_a_successful_timing_sample():
     args = evidence()
-    args[0][4]['previous_iteration_timing']['status'] = 'error'
+    sample = args[0][4]['previous_iteration_timing']
+    sample['status'] = 'error'
+    sample['phases']['iteration']['failed'] = 1
+    validate_timing(sample)
     value = report.analyze_rows(*args)
     assert 'failed_iteration_timing' in value['issues']
     assert not value['measurement_checks_passed']

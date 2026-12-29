@@ -136,7 +136,11 @@ is identical. Host-specific timing is not a native speedup claim.
 nested exclusive intervals. Wall and process CPU are separate clocks; process
 CPU includes other threads of the same Python process, not the native server.
 Within a completed ordered observation, exclusive RPC/helper/decode intervals
-plus residual reconcile to their respective totals. Native profiler values remain
+plus residual reconcile to their respective totals. A sampled wall or process CPU
+clock regression, or a child interval exceeding its parent, leaves both partitions
+incomplete for the rest of that observation, even if later samples recover. A
+mid-call summary is incomplete without invalidating an otherwise ordered profile.
+Native profiler values remain
 separate and are never added to enclosing RPC wall time.
 
 `trace_capture` covers result capture; `trace_emit` covers redaction and the

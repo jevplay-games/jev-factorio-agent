@@ -336,3 +336,18 @@ def test_analyzer_rejects_paid_final_output_missing_from_checkpoint(tmp_path):
     assert "observed_composed_commitment_missing" in result["issues"]
     assert not result["integrity_checks_passed"]
     assert result["native_acceptance"] == "not_accepted"
+
+
+def test_invalid_pickup_identity_preserves_ownership_and_log_diagnostics(tmp_path):
+    args, _, owners = _analyzer_args_from_actual_record(tmp_path)
+    record = args[0][-1]
+    rows = record["after_state"]["factory"]["output_buffers"]["sources"]
+    rows[next(iter(owners))]["parts"]["chest"]["role"] = "replacement-chest"
+    # Leave the producer log unchanged so all three failures are observable.
+    result = report.analyze_rows(*args)
+    assert {
+        "invalid_final_composed_observation",
+        "final_composed_ownership_not_observed",
+        "final_output_evidence_log_mismatch",
+    } <= set(result["issues"])
+    assert not result["integrity_checks_passed"]

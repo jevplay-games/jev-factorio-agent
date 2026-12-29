@@ -23,7 +23,7 @@ from typing import Callable
 import requests
 
 from .causal_trace import CausalTrace, traced_step
-from .iteration_timing import loop_sleep
+from .iteration_timing import loop_sleep, record_requested_sleep
 from .research_log import EventSink, validate_output_paths
 from .jev_client import make_client
 from .questions import build_questions
@@ -140,7 +140,8 @@ class AgentLoop:
         if self.log_file:
             with self.log_file.open("a") as output:
                 output.write(json.dumps(record) + "\n")
-        print(f"[t={record['tick']:>4}] {source:>8} -> {action:<20} "
+        tick_label = "?" if record['tick'] is None else str(record['tick'])
+        print(f"[t={tick_label:>4}] {source:>8} -> {action:<20} "
               f"(conf {record['confidence']:.2f})  {outcome}", flush=True)
         return record
 
@@ -210,7 +211,8 @@ class AgentLoop:
         returns or propagates cancellation. This method preserves the normal
         step/deadline/retry/terminal/owner-gate decisions while using
         ``asyncio.sleep`` between steps. Existing synchronous ``run`` remains
-        unchanged.
+        unchanged. Requested sleep totals that cannot fit in signed 64-bit
+        nanoseconds are recorded as unknown; the wait proceeds normally.
         """
         if getattr(self, "async_decisions", False) is not True:
             raise ValueError("run_async requires explicitly enabled async decisions")
@@ -244,6 +246,7 @@ class AgentLoop:
 
             delay = self.tick_seconds
             step_succeeded = False
+            previous_pending = getattr(self, "_timing_pending", None)
             try:
                 record = await step_async()
                 completed += 1
@@ -267,6 +270,8 @@ class AgentLoop:
                 # synchronous timing ledger's thread clock, so leave this gap
                 # explicitly unknown instead of mislabeling it as other work.
                 pending = getattr(self, "_timing_pending", None)
+                if pending is previous_pending:
+                    pending = None
                 if isinstance(pending, dict):
                     pending["sleep_valid"] = False
 
@@ -279,7 +284,17 @@ class AgentLoop:
                     break
             if deadline is not None:
                 delay = min(delay, max(0, deadline - time.monotonic()))
-            await _async_interruptible_sleep(delay)
+            failed = False
+            try:
+                await _async_interruptible_sleep(delay)
+            except BaseException:
+                failed = True
+                raise
+            finally:
+                if isinstance(pending, dict):
+                    pending["sleep_calls"] += 1
+                    pending["sleep_failed"] += int(failed)
+                    record_requested_sleep(pending, delay)
 
 
 async def _async_interruptible_sleep(delay: float) -> None:

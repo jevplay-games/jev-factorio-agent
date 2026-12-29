@@ -136,8 +136,6 @@ def service_plan(planner, primary: str, source: str | None, path, acquire):
             ready = entities.get(outpost_role(item, 'chest'), {}).get('output', {}).get(item, 0)
             if needed > 0 and _quantity(ready) < needed:
                 add(outpost_role(item, 'drill'))
-    if not due or len(due) > MAX_CONSUMERS:
-        raise ValueError('Fuel service group unavailable or over budget')
     origin = position(snapshot.player_position)
     primary_point = position(entities[primary].get('position'))
     candidates = []
@@ -179,6 +177,9 @@ def service_plan(planner, primary: str, source: str | None, path, acquire):
             continue
         if sum(r['deficit'] for r in consumers) + selected['deficit'] > MAX_COAL_TARGET:
             deferred['acquisition_budget'] += 1
+            continue
+        if len(consumers) >= MAX_CONSUMERS:
+            deferred['consumer_limit'] += 1
             continue
         consumers.append(selected)
         if leg is not None:
@@ -241,7 +242,7 @@ def service_plan(planner, primary: str, source: str | None, path, acquire):
             travel = sum(sum(abs(a-b) for a,b in zip(left,right))
                          for left,right in zip(points,points[1:]))
     lead = (None if travel is None else math.ceil(travel*TRAVEL_TICKS_PER_TILE)
-            + len(consumers)*SERVICE_TICKS + target*RAW_TICKS_PER_ITEM)
+            + len(consumers)*SERVICE_TICKS + max(0, target - spendable)*RAW_TICKS_PER_ITEM)
     from .fuel_history import estimated_rate, BASIS
     rates = [estimated_rate(snapshot, row['unit_number']) for row in consumers]
     reserve, reserve_basis = 0, 'unknown_burn_rate_combined_due_deficits_only'
@@ -275,10 +276,11 @@ def service_plan(planner, primary: str, source: str | None, path, acquire):
                 reserve, reserve_basis = 0, 'science_or_power_deadline_defers_optional_reserve'
     target = min(MAX_COAL_TARGET, deficit + reserve)
     if capacity is not None:
-        target = min(target, capacity)
+        # Insertable capacity is additional space, not total usable stock.
+        target = min(target, spendable + capacity)
     reserve = max(0, target - deficit)
     if lead is not None:
-        lead += (target - deficit) * RAW_TICKS_PER_ITEM
+        lead += (max(0, target - spendable) - max(0, deficit - spendable)) * RAW_TICKS_PER_ITEM
     selected = consumers[0]
     # For the primary boiler, avoid inserting a small carried remainder when
     # the current deficit (or a measured, bounded service-lead reserve) still
@@ -290,7 +292,7 @@ def service_plan(planner, primary: str, source: str | None, path, acquire):
         count = min(selected['deficit'], spendable)
         plan = planner._transfer(selected['role'], 'coal', count)
     else:
-        acquire_count = target if capacity is None else min(target, capacity)
+        acquire_count = target
         if acquire_count <= 0:
             raise ValueError('No observed inventory capacity for fuel acquisition')
         # _need compares against observed inventory. Include held coal in the
