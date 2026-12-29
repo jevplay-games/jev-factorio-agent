@@ -19,6 +19,11 @@ from pathlib import Path
 from .operational_safety import _unique_json_object, atomic_json, storage_sample
 
 
+_STAT_BLOCK_BYTES = 512
+# Linux stat exposes st_size and st_blocks as at most signed 64-bit values.
+_MAX_FILE_STAT = (1 << 63) - 1
+
+
 def _check_overlap(paths: list[Path]) -> None:
     if any(a == b or a in b.parents or b in a.parents
            for i, a in enumerate(paths) for b in paths[i + 1:]):
@@ -70,7 +75,7 @@ def snapshot(roots: dict[str, Path], *, maximum_entries: int = 200000,
                             seen.add(identity)
                             if stat.S_ISREG(info.st_mode):
                                 row["logical_bytes"] += info.st_size
-                                row["allocated_bytes"] += getattr(info, "st_blocks", 0) * 512
+                                row["allocated_bytes"] += getattr(info, "st_blocks", 0) * _STAT_BLOCK_BYTES
                             elif stat.S_ISDIR(info.st_mode):
                                 pending.append(Path(entry.path))
                         except OSError:
@@ -198,19 +203,23 @@ def _validate_sample(sample: dict) -> None:
             value = row.get(field)
             if type(value) is not int or value < 0:
                 raise ValueError(f"Invalid root {field}")
-        if row["allocated_bytes"] % 512:
+        blocks, remainder = divmod(row["allocated_bytes"], _STAT_BLOCK_BYTES)
+        if remainder:
             raise ValueError("Invalid root allocated_bytes: expected 512-byte blocks")
         unskipped = row["entries"] - row["cross_filesystem_skips"]
         if unskipped < 0:
             raise ValueError("Filesystem skips cannot exceed entries")
-        # Bytes require at least one successfully counted regular file.
-        if row["allocated_bytes"] or row["logical_bytes"]:
-            if not unskipped:
-                raise ValueError("No unskipped entries could contribute bytes")
-            unskipped -= 1
-        # The root scan can fail once, plus one stat or directory scan per remaining entry.
-        if row["errors"] > 1 + unskipped:
+        # At most one error belongs to the root itself. Every other error
+        # uses an entry that could not have contributed regular-file bytes.
+        possible_files = unskipped - max(0, row["errors"] - 1)
+        has_bytes = bool(blocks or row["logical_bytes"])
+        if row["errors"] and possible_files < has_bytes:
             raise ValueError("Too many scan errors for inventory entries")
+        max_stat_total = possible_files * _MAX_FILE_STAT
+        if blocks > max_stat_total:
+            raise ValueError("Invalid root allocated_bytes: exceeds possible file block counts")
+        if row["logical_bytes"] > max_stat_total:
+            raise ValueError("Invalid root logical_bytes: exceeds possible file sizes")
         if row["complete"] and row["errors"]:
             raise ValueError("A scan with errors cannot be complete")
     if any(_overlaps_named_root(path, seen_paths) for path in seen_paths):

@@ -129,8 +129,31 @@ def test_non_block_aligned_allocated_bytes_rejected(samples, side, allocated):
 def test_rate_overflow_is_rejected(samples):
     _, before, after = samples
     before["at"], after["at"] = 0, 1e-320
-    after["roots"]["controller"]["allocated_bytes"] = 10**400
-    with pytest.raises(ValueError):
+    after["roots"]["controller"]["allocated_bytes"] = (
+        before["roots"]["controller"]["allocated_bytes"] + 512
+    )
+    with pytest.raises(ValueError, match="Nonfinite growth rate"):
+        growth(before, after)
+
+
+@pytest.mark.parametrize("side", [0, 1])
+@pytest.mark.parametrize("field,unit", [("allocated_bytes", 512), ("logical_bytes", 1)])
+@pytest.mark.parametrize("entries,skips,errors,possible_files", [
+    (1, 0, 0, 1), (3, 1, 0, 2), (4, 1, 2, 2),
+])
+def test_byte_totals_are_bounded_by_possible_files(
+        samples, side, field, unit, entries, skips, errors, possible_files):
+    _, before, after = samples
+    sample = (before, after)[side]
+    row = sample["roots"]["controller"]
+    row.update(entries=entries, cross_filesystem_skips=skips, errors=errors,
+               complete=not errors)
+    sample["complete"] = not errors
+    row[field] = ((1 << 63) - 1) * unit * possible_files
+    growth(before, after)
+
+    row[field] += unit
+    with pytest.raises(ValueError, match=field):
         growth(before, after)
 
 
