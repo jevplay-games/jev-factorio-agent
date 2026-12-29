@@ -1361,6 +1361,32 @@ def test_character_unit_is_distinct_from_other_retained_entities(tmp_path, actor
     memory.connector_ownership = owner
     check_retained_owners(tmp_path, asdict(memory), allowed=actor == 999999)
 
+@pytest.mark.parametrize('identity', ['furnace', 'input', 'output', 'endpoint', 'distinct'])
+def test_observed_actor_distinct_without_connectors(tmp_path, identity):
+    from test_cross_family_paid_identity import _solid_memory
+
+    value = asdict(input_with_output())
+    solid = asdict(_solid_memory())
+    for route in solid['solid_commitments'].values():
+        for part in route['parts'].values():
+            part['receipt'] += ':solid'
+    value.update({key: row for key, row in solid.items() if key.startswith('solid_')})
+    complete_fixture(value)
+    observation = geometry_observation(value)
+    input_owner = value['input_commitments'][SOURCE]
+    output_owner = value['output_commitments'][SOURCE]
+    endpoint = next(iter(value['solid_commitments'].values()))['source']
+    units = {'furnace': input_owner['source_unit'],
+             'input': input_owner['parts']['drill']['unit_number'],
+             'output': output_owner['parts']['chest']['unit_number'],
+             'endpoint': endpoint['unit_number'], 'distinct': 999999}
+    observation.factory['acceptance_runtime']['actor_unit'] = units[identity]
+    path = tmp_path / 'checkpoint.json'
+    raw = save(path, value)
+    load_checkpoint_bytes(raw, value['session_id'], value['target'], checkpoint_path=path)
+    unchanged(path, raw, value, allowed=identity == 'distinct', input_observation=observation)
+
+
 @pytest.mark.parametrize('family,part', [
     ('ordinary_input', 'belt:2'), ('ordinary_input', 'drill'),
     ('ordinary_output', 'chest'), ('ordinary_output', 'inserter'),

@@ -210,6 +210,9 @@ def _check_route_identities(memory: CampaignMemory, observation: GameSnapshot | 
         raise CompletionRefused("Retained routes disagree on surface or force")
     _check_solid_footprints(endpoints, occupied)
 
+    if observed_world and runtime['actor_unit'] in roles:
+        raise CompletionRefused("Character unit reuses a retained route unit")
+
     if routes:
         actor = next(iter(routes.values()))['actor_unit']
         if observed_world and runtime['actor_unit'] != actor:
