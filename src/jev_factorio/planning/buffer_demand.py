@@ -1,12 +1,35 @@
 """A paid buffer component is a separate bounded goal, not a recipe edge."""
 from copy import deepcopy
 from dataclasses import replace
+import math
 
 from ..output_buffers import PARTS, current, sources, validate_commitments
 from .bootstrap_chain import dependency_chain
 
 MARKER = 'buffer_component_demand'
 COMMISSIONING = 'buffer_commissioning_demand'
+
+
+def _same_json(left, right):
+    """Compare JSON values without numeric type coercion or non-JSON values."""
+    if type(left) is not type(right):
+        return False
+    if type(left) is dict:
+        return (all(type(key) is str for key in left)
+                and left.keys() == right.keys()
+                and all(_same_json(value, right[key]) for key, value in left.items()))
+    if type(left) is list:
+        return len(left) == len(right) and all(
+            _same_json(a, b) for a, b in zip(left, right))
+    if type(left) is float:
+        return math.isfinite(left) and math.isfinite(right) and left == right
+    return type(left) in (str, int, bool, type(None)) and left == right
+
+
+def _valid_path(path):
+    return (type(path) is list and 2 <= len(path) <= 32
+            and all(type(item) is str and item for item in path)
+            and len(set(path)) == len(path))
 
 
 def commissioning_purpose(snapshot, catalog, plan):
@@ -21,6 +44,7 @@ def commissioning_purpose(snapshot, catalog, plan):
                 or type(snapshot.tick) is not int or type(marker['observed_tick']) is not int
                 or marker['observed_tick'] != snapshot.tick
                 or marker['session_id'] != snapshot.session_id
+                or type(snapshot.factory.get('tick')) is not int
                 or snapshot.factory.get('tick') != snapshot.tick
                 or not current(row, snapshot) or not row['parts']
                 or row['source'] != marker['source_role']
@@ -58,7 +82,8 @@ def commissioning_purpose(snapshot, catalog, plan):
             if entity['unit_number'] != paid['unit_number'] or entity['name'] != PARTS[name]:
                 return None
         path = marker['parent_item_path']
-        if path[-1] != row['item'] or row['item'] != row['source'].removeprefix('recipe:'):
+        if (not _valid_path(path) or path[-1] != row['item']
+                or row['item'] != row['source'].removeprefix('recipe:')):
             return None
         chain = dependency_chain(snapshot, catalog, local, path)
         carried = snapshot.inventory.get(row['item'], 0)
@@ -102,16 +127,17 @@ def qualified_commissioning(plan, facts, row):
     try:
         observed = facts['factory']['recipe_dependency_catalog']
         if (type(observed['schema']) is not int or observed['schema'] != 1
+                or type(observed['tick']) is not int or type(facts['tick']) is not int
                 or observed['tick'] != facts['tick'] or observed['session_id'] != facts['session_id']
                 or observed['version'] != facts['game_version']
-                or row['local_target'] != plan.materials['local_objective']):
+                or not _same_json(row['local_target'], plan.materials['local_objective'])):
             return False
         catalog = Catalog(observed['version'], observed['recipes'], {}, observed.get('machines', {}),
                           observed['hand_categories'], observed['stack_sizes'])
         snapshot = SimpleNamespace(**{key: facts[key] for key in
             ('tick', 'session_id', 'world_kind', 'game_version', 'inventory', 'factory', 'researched')})
         proof = row['buffer_commissioning_parent_purpose']
-        return proof is not None and commissioning_purpose(snapshot, catalog, plan) == proof
+        return proof is not None and _same_json(commissioning_purpose(snapshot, catalog, plan), proof)
     except (KeyError, TypeError, ValueError, AttributeError, ArithmeticError):
         return False
 
@@ -129,6 +155,7 @@ def purpose(snapshot, catalog, plan):
                 or type(snapshot.tick) is not int or marker['observed_tick'] != snapshot.tick
                 or type(marker['observed_tick']) is not int
                 or marker['session_id'] != snapshot.session_id
+                or type(snapshot.factory.get('tick')) is not int
                 or snapshot.factory.get('tick') != snapshot.tick
                 or not current(row, snapshot) or row['state'] != 'building'
                 or row['source'] != marker['source_role']
@@ -152,7 +179,8 @@ def purpose(snapshot, catalog, plan):
             if entity['unit_number'] != paid['unit_number'] or entity['name'] != PARTS[name]:
                 return None
         path = marker['parent_item_path']
-        if path[-1] != row['item'] or row['item'] != row['source'].removeprefix('recipe:'):
+        if (not _valid_path(path) or path[-1] != row['item']
+                or row['item'] != row['source'].removeprefix('recipe:')):
             return None
         chain = dependency_chain(snapshot, catalog, parent, path)
         return {**deepcopy(marker), 'parent_recipe_demand': chain,
@@ -209,15 +237,17 @@ def qualified(plan, facts, row):
     try:
         proof = row['buffer_component_parent_purpose']
         observed = facts['factory']['recipe_dependency_catalog']
-        if (observed['schema'] != 1 or observed['tick'] != facts['tick']
+        if (type(observed['schema']) is not int or observed['schema'] != 1
+                or type(observed['tick']) is not int or type(facts['tick']) is not int
+                or observed['tick'] != facts['tick']
                 or observed['session_id'] != facts['session_id']
                 or observed['version'] != facts['game_version']
-                or row['local_target'] != plan.materials['local_objective']):
+                or not _same_json(row['local_target'], plan.materials['local_objective'])):
             return False
         catalog = Catalog(observed['version'], observed['recipes'], {}, observed.get('machines', {}),
                           observed['hand_categories'], observed['stack_sizes'])
         snapshot = SimpleNamespace(**{key: facts[key] for key in
             ('tick', 'session_id', 'world_kind', 'game_version', 'inventory', 'factory', 'researched')})
-        return proof is not None and purpose(snapshot, catalog, plan) == proof
+        return proof is not None and _same_json(purpose(snapshot, catalog, plan), proof)
     except (KeyError, TypeError, ValueError, AttributeError, ArithmeticError):
         return False
