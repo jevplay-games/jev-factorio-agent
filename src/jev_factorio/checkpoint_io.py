@@ -246,6 +246,19 @@ def checkpoint_data(memory) -> dict:
     return data
 
 
+def _validate_checkpoint_map_keys(value) -> None:
+    """Reject mapping keys that JSON would silently coerce to strings."""
+    kind = type(value)
+    if kind is dict:
+        for key, item in value.items():
+            if type(key) is not str:
+                raise TypeError('Checkpoint mapping keys must be strings')
+            _validate_checkpoint_map_keys(item)
+    elif kind in {list, tuple}:
+        for item in value:
+            _validate_checkpoint_map_keys(item)
+
+
 @measured("checkpoint")
 def save_checkpoint(memory, path: Path | None) -> None:
     """Cache only successfully synced bytes in this memory object's lifetime.
@@ -307,6 +320,7 @@ def save_checkpoint(memory, path: Path | None) -> None:
             try:
                 with span("checkpoint_capture"):
                     data = checkpoint_data(memory)
+                    _validate_checkpoint_map_keys(data)
             except BaseException:
                 phase_failed = True
                 raise

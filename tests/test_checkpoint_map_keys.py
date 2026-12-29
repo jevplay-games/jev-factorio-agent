@@ -1,0 +1,90 @@
+"""Checkpoint snapshots reject nested mapping keys JSON would coerce."""
+
+import os
+
+import pytest
+
+from jev_factorio.memory import CampaignMemory
+
+
+@pytest.mark.parametrize('key', [7, True, None], ids=['integer', 'boolean', 'null'])
+@pytest.mark.parametrize('location', ['history', 'reservations'])
+def test_invalid_nested_map_key_on_initial_write_is_rejected(tmp_path, location, key):
+    path = tmp_path / 'state.json'
+    memory = CampaignMemory('session', 'rocket_launch')
+    if location == 'history':
+        memory.history = [{'kind': 'checkpoint_test', 'details': {key: 'bad'}}]
+    else:
+        memory.reservations = {'owner': {key: 1.0}}
+
+    with pytest.raises(TypeError, match='mapping keys must be strings'):
+        memory.save(path)
+
+    assert not path.exists()
+    assert sorted(item.name for item in tmp_path.iterdir()) == []
+    assert memory._checkpoint_cache is None
+    assert memory._checkpoint_metrics['status'] == 'failed'
+
+    if location == 'history':
+        memory.history[0]['details'] = {'repaired': 'good'}
+    else:
+        memory.reservations['owner'] = {'repaired': 1.0}
+    memory.save(path)
+    durable = path.read_bytes()
+    restored = CampaignMemory.load(path, 'session', 'rocket_launch')
+    assert memory._checkpoint_metrics['status'] == 'written'
+    assert memory._checkpoint_metrics['file_sync_calls'] == 1
+    if os.name == 'posix':
+        assert memory._checkpoint_metrics['directory_sync_calls'] == 1
+    assert restored.history == memory.history
+    assert restored.reservations == memory.reservations
+
+    memory.save(path)
+    assert memory._checkpoint_metrics['status'] == 'unchanged'
+    assert memory._checkpoint_metrics['capture_calls'] == 0
+    assert path.read_bytes() == durable
+
+
+@pytest.mark.parametrize('key', [7, True, None], ids=['integer', 'boolean', 'null'])
+@pytest.mark.parametrize('location', ['history', 'reservations'])
+def test_invalid_nested_map_key_cannot_reuse_cached_json_bytes(tmp_path, location, key):
+    path = tmp_path / 'state.json'
+    memory = CampaignMemory('session', 'rocket_launch')
+    json_key = 'true' if key is True else 'null' if key is None else str(key)
+    if location == 'history':
+        memory.history = [{'kind': 'checkpoint_test', 'details': {json_key: 'old'}}]
+    else:
+        memory.reservations = {'owner': {json_key: 1.0}}
+    memory.save(path)
+    original = path.read_bytes()
+
+    if location == 'history':
+        memory.history[0]['details'] = {key: 'old'}
+    else:
+        memory.reservations['owner'] = {key: 1.0}
+    with pytest.raises(TypeError, match='mapping keys must be strings'):
+        memory.save(path)
+
+    assert path.read_bytes() == original
+    assert memory._checkpoint_cache is None
+    assert memory._checkpoint_metrics['status'] == 'failed'
+    assert sorted(item.name for item in tmp_path.iterdir()) == ['state.json']
+
+    if location == 'history':
+        memory.history[0]['details'] = {'repaired': 'good'}
+    else:
+        memory.reservations['owner'] = {'repaired': 1.0}
+    memory.save(path)
+    durable = path.read_bytes()
+    restored = CampaignMemory.load(path, 'session', 'rocket_launch')
+    assert memory._checkpoint_metrics['status'] == 'written'
+    assert memory._checkpoint_metrics['file_sync_calls'] == 1
+    if os.name == 'posix':
+        assert memory._checkpoint_metrics['directory_sync_calls'] == 1
+    assert restored.history == memory.history
+    assert restored.reservations == memory.reservations
+
+    memory.save(path)
+    assert memory._checkpoint_metrics['status'] == 'unchanged'
+    assert memory._checkpoint_metrics['capture_calls'] == 0
+    assert path.read_bytes() == durable
