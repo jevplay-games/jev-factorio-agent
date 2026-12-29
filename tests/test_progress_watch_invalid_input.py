@@ -338,3 +338,82 @@ def test_bad_probe_cannot_set_reset_furnace_baseline(poll, tmp_path):
     healthy = poll(sample(native_smelting=native))
     assert healthy['status'] == 'no_progress'
     assert healthy['smelting_progress']['machines'][0]['advanced_at'] is None
+
+
+def test_poll_uses_time_after_probe(monkeypatch, tmp_path):
+    clock = NOW
+
+    def probe_output(probe, timeout):
+        nonlocal clock
+        clock += 3
+        return json.dumps(sample(at=clock, last_progress_at=NOW)).encode()
+
+    monkeypatch.setattr(progress_watch.time, 'time', lambda: clock)
+    monkeypatch.setattr(progress_watch, 'probe_output', probe_output)
+    state = progress_watch.run_once(['test adapter'], None, tmp_path, 'campaign')
+    assert state['status'] == 'progressing'
+    assert state['at'] == NOW + 3
+    assert state['progress_age_seconds'] == 3
+
+
+@pytest.mark.parametrize('status, expected', [
+    ('running', 'unknown'), ('blocked', 'blocked'), ('completed', 'completed'),
+])
+def test_invalid_owner_phase_cannot_replace_watermark(status, expected, poll):
+    poll(sample(background_craft=CRAFT))
+    state = poll(sample(owner_phase=[RAW_MARKER], checkpoint_status=status,
+                        reason='low choice confidence', progress_tick=999, last_progress_at=NOW,
+                        background_craft={**CRAFT, 'finished': 9, 'last_progress_tick': 31}))
+    assert state['status'] == expected
+    assert state['attention'] is (status != 'completed')
+    assert state['progress_tick'] == 80
+    assert state['craft_progress'] is None
+    assert RAW_MARKER not in json.dumps(state)
+    assert poll(sample(progress_tick=81, last_progress_at=NOW))['status'] == 'progressing'
+
+
+def test_delayed_restart_cannot_validate_impossible_completion(poll, tmp_path):
+    (tmp_path / 'status.json').write_text(json.dumps({
+        'session_id': 'campaign', 'at': 800, 'progress_tick': 80, 'last_progress_at': 999,
+    }))
+    state = poll(sample())
+    assert state['status'] == 'no_progress'
+    assert state['state_error'] and state['rejected_progress_time']
+    assert state['last_progress_at'] is None
+    assert poll(sample(last_progress_at=NOW))['status'] == 'no_progress'
+    assert poll(sample(progress_tick=81, last_progress_at=NOW))['status'] == 'progressing'
+
+
+@pytest.mark.parametrize('field, key, baseline', [
+    ('background_craft', 'craft_progress', {**CRAFT, 'finished': 0, 'last_progress_tick': 10}),
+    ('native_research', 'research_progress', {
+        'technology': 'automation', 'force_index': 1, 'progress': 0, 'observed_tick': 40}),
+    ('native_smelting', 'smelting_progress', {
+        'force_index': 1, 'observed_tick': 40, 'machines': [{**FURNACE, 'products_finished': 0}]}),
+])
+@pytest.mark.parametrize('invalid', ['zero_counter', 'no_earlier_tick', 'after_poll'])
+def test_impossible_advancement_cannot_hide_policy_wait(field, key, baseline, invalid, poll, tmp_path):
+    if invalid != 'zero_counter':
+        if field == 'background_craft':
+            baseline = {**CRAFT, 'last_progress_tick': 10 if invalid == 'no_earlier_tick' else 30}
+        else:
+            baseline = {**baseline, 'observed_tick': 0 if invalid == 'no_earlier_tick' else 40}
+            if field == 'native_research':
+                baseline['progress'] = 0.1
+            else:
+                baseline['machines'] = [FURNACE]
+    at = 990 if invalid == 'after_poll' else 999
+    previous = poll(sample(at=at, **{field: baseline}), now=at)
+    retained = previous[key]
+    retained.get('machines', [retained])[0]['advanced_at'] = 998
+    (tmp_path / 'status.json').write_text(json.dumps(previous))
+    probe = sample(checkpoint_status='blocked', reason='low choice confidence',
+                   **{field: {**baseline, 'observed_tick': 41}})
+    state = poll(probe)
+    assert state['status'] == 'blocked'
+    assert state['attention'] and 'stored state' in state['banner']
+    clean = state[key]
+    assert clean['observed_tick'] == 41
+    assert clean.get('machines', [clean])[0]['advanced_at'] is None
+    repeated = poll(probe)
+    assert repeated['status'] == 'blocked' and not repeated['state_error']
