@@ -114,9 +114,8 @@ def test_subclass_identity_survives_evaluation_and_replay(saved_responses):
     assert _snapshot(wal, requests, provider) == before
 
     consumed = wal.consume_response(lease.identity, lease.wal_request, lease.inspect().result_sha256)
-    checked = []
-    lease.validate_consumed_response(consumed, checked.append)
-    assert checked[0].identity is identity
+    assert lease.validate_consumed_response(consumed, expected_model=lease.model_id,
+        expected_payload_sha256=lease.request_payload_sha256, questions=QUESTIONS) is None
 
 
 @pytest.mark.parametrize("field", [
@@ -241,9 +240,8 @@ def test_consumed_receipt_validation_requires_exact_current_binding(saved_respon
     response = lease.inspect()
     consumed = wal.consume_response(lease.identity, lease.wal_request, response.result_sha256)
     before = _snapshot(wal, requests, provider)
-    checked = []
-    assert lease.validate_consumed_response(consumed, lambda value: checked.append(value)) is None
-    assert checked == [result]
+    assert lease.validate_consumed_response(consumed, expected_model=lease.model_id,
+        expected_payload_sha256=lease.request_payload_sha256, questions=QUESTIONS) is None
     if change == "stale":
         supplied = response
     elif change == "relabeled":
@@ -257,8 +255,46 @@ def test_consumed_receipt_validation_requires_exact_current_binding(saved_respon
             wal, {"tick": 2}, QUESTIONS, identity=lease.request_identity)
     else:
         supplied = None
-    checked.clear()
     with pytest.raises((ValueError, ProviderDecisionWALError)):
-        lease.validate_consumed_response(supplied, lambda value: checked.append(value))
-    assert not checked
+        lease.validate_consumed_response(supplied, expected_model=lease.model_id,
+            expected_payload_sha256=lease.request_payload_sha256, questions=QUESTIONS)
     assert _snapshot(wal, requests, provider) == before
+
+
+def test_consumed_validation_cannot_export_result(saved_responses):
+    wal, _, _, save = saved_responses
+    _, lease, _ = asyncio.run(save("first", 1))
+    receipt = lease.inspect()
+    consumed = wal.consume_response(lease.identity, lease.wal_request, receipt.result_sha256)
+    captured = []
+    with pytest.raises(TypeError):
+        lease.validate_consumed_response(consumed, captured.append)
+    assert captured == []
+    assert lease.validate_consumed_response(consumed, expected_model=lease.model_id,
+        expected_payload_sha256=lease.request_payload_sha256, questions=QUESTIONS) is None
+    with pytest.raises(WALResponseConsumed):
+        lease.recover_result(consumed)
+
+    class CaptureComparison:
+        def __eq__(self, other):
+            captured.append(other)
+            return True
+
+    with pytest.raises(ValueError, match="validation parameters"):
+        lease.validate_consumed_response(consumed, expected_model=CaptureComparison(),
+            expected_payload_sha256=lease.request_payload_sha256)
+    assert captured == []
+
+
+@pytest.mark.parametrize("change", ["model", "payload", "questions"])
+def test_consumed_validation_checks_archived_requirements(saved_responses, change):
+    wal, _, _, save = saved_responses
+    _, lease, _ = asyncio.run(save("first", 1))
+    receipt = lease.inspect()
+    consumed = wal.consume_response(lease.identity, lease.wal_request, receipt.result_sha256)
+    model = "wrong" if change == "model" else lease.model_id
+    payload = "0" * 64 if change == "payload" else lease.request_payload_sha256
+    questions = {"other": QUESTIONS["ready"]} if change == "questions" else QUESTIONS
+    with pytest.raises(ValueError):
+        lease.validate_consumed_response(consumed, expected_model=model,
+            expected_payload_sha256=payload, questions=questions)

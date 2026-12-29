@@ -2011,7 +2011,11 @@ class HierarchicalLoop(AgentLoop):
                 raise ValueError("Archived async response no longer satisfies its exact questions") from error
 
         if wal_record.state == "consumed":
-            lease.validate_consumed_response(wal_record, validate)
+            lease.validate_consumed_response(
+                wal_record, expected_model=record["provider"]["model_id"],
+                expected_payload_sha256=record["provider"]["payload_sha256"],
+                questions=record["selector"]["questions"],
+                quantum=getattr(self._async_provider_client, "answer_quantum", 0))
         else:
             validate(lease.recover_result(wal_record))
 

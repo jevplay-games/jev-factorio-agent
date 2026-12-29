@@ -385,14 +385,9 @@ class ProviderCircuit:
                 if not self._flight_matches(lease, flight) or record.result is None:
                     raise SafetyStateError(
                         "Consumed provider result has no matching health reservation")
-                def validate(result):
-                    if (result.identity != lease.request_identity
-                            or result.requested_model != lease.model_id
-                            or result.request_payload_sha256 != lease.request_payload_sha256):
-                        raise SafetyStateError(
-                            "Consumed provider result differs from its exact health reservation")
-
-                lease.validate_consumed_response(record, validate)
+                lease.validate_consumed_response(
+                    record, expected_model=lease.model_id,
+                    expected_payload_sha256=lease.request_payload_sha256)
                 self._commit_decision_success(lease, record, flight)
                 record = lease.inspect()
                 if record.state != "consumed":
@@ -1001,8 +996,9 @@ class ProviderCircuit:
         self._save_decision_state(reservation)
 
     def _finish_decision_success(self, lease, record, flight, identity):
+        result = lease.recover_result(record)
         self._commit_decision_success(lease, record, flight)
-        return lease.recover_result(record)
+        return result
 
     def _commit_decision_success(self, lease, record, flight):
         if not self._flight_matches(lease, flight):

@@ -222,14 +222,35 @@ class ProviderDecisionLease:
         saved = self.wal.recover_response(self.identity, self.wal_request)
         return self._result_from_receipt(saved, record)
 
-    def validate_consumed_response(self, record: DecisionRecord, validate) -> None:
-        """Validate an exact consumed receipt without making it replayable."""
+    def validate_consumed_response(self, record: DecisionRecord, *,
+                                   expected_model: str, expected_payload_sha256: str,
+                                   questions: dict | None = None, quantum=0) -> None:
+        """Check an exact consumed receipt and optional questions without replaying it."""
         if type(record) is not DecisionRecord:
             raise ValueError("A consumed decision receipt is required")
+        if (type(expected_model) is not str or type(expected_payload_sha256) is not str
+                or type(quantum) not in (int, float)):
+            raise ValueError("Invalid consumed receipt validation parameters")
+        if questions is not None:
+            questions = _copy_json(questions)
+            if type(questions) is not dict:
+                raise ValueError("Consumed receipt questions must be a JSON object")
         saved = self.inspect()
         if saved.state != "consumed" or saved.result is None:
             raise ValueError("Decision WAL does not contain a consumed response")
-        validate(self._result_from_receipt(saved, record))
+        result = self._result_from_receipt(saved, record)
+        if (result.requested_model != expected_model
+                or result.request_payload_sha256 != expected_payload_sha256):
+            raise ValueError("Archived async response identity or payload binding changed")
+        if questions is not None:
+            from .judgments import InvalidJudgment, validate_answers
+
+            try:
+                validate_answers(questions, _thaw(result.answers), quantum=quantum)
+            except InvalidJudgment as error:
+                raise ValueError(
+                    "Archived async response no longer satisfies its exact questions"
+                ) from error
 
     def _result_from_receipt(self, saved: DecisionRecord, record: DecisionRecord | None):
         from .async_provider import RequestIdentity, make_result
