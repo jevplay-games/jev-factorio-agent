@@ -6,24 +6,37 @@ Run from a clean checkout with the test dependencies installed:
 PYTHONPATH=src:tests python benchmarks/benchmark_composed_planning.py --paired --samples 100 > planning-pair.json
 ```
 
-The benchmark constructs the same input/output route controller and the same
-ready-science and ready-science-crafting observations in both arms. `current`
-uses the corrected demand-aware scheduler once. `redundant_control` deliberately
-compiles and discards one complete frontier, then compiles the same final
-frontier. This reconstructs the removed redundant *work* with equal current
-scheduling semantics. It is not an unmodified historical source revision, which
-had different fuel-first scheduling and cannot serve as an equal-frontier
-comparison. The benchmark fails if any paired final candidate, order, plan
-body, or blocker differs. Every measured pair must also match the first
-measured pair, including the blocker. The first action must deliver logistic
-science packs to the lab in the ready-science fixture or craft logistic science
-packs in the crafting fixture. These checks run outside the timed regions.
+Both arms use the same input/output route controller and corrected demand-aware
+scheduler. `current` compiles ordinary capability-composed candidates once;
+`redundant_control` discards one extra ordinary compilation before compiling those
+candidates again. Both arms then apply the same final capital frontier. This
+reconstructs the removed redundant work, not an unmodified historical revision
+with different fuel-first scheduling.
 
-Each pair alternates arm order, after one unmeasured warm-up per arm. The JSON
-records process CPU and wall-clock nanoseconds, planner constructor and material
-expansion invocation counts, and `candidate_compilations`: calls to the underlying
-full candidate compiler, including the control's discarded compilation. The
-current-source mode reports the same count. All distributions exclude warmups.
+The fixtures cover ready logistic science delivery, ready logistic science
+crafting, and active research with a supplied science assembler. In the last
+fixture the ordinary compiler produces a research wait, and capital planning
+adds a gear-production kit offer ahead of it. The wait has a seeded failure
+budget of two: it is generated but rejected before selection. The report records
+the ordered post-capability plan IDs and bodies, the blocker, and the ordered
+post-capability failure-budget rejection rows. Every pair must match on all of
+these, and every measured pair must match the first. The benchmark also checks
+that each workload actually produces its intended action and that the capital
+fixture rejects the wait while keeping the kit offer eligible. These checks run
+outside the timed regions; the rejection rows are not an inventory of all
+internal planner filters.
+
+Each pair alternates arm order, after one unmeasured warm-up per arm. Outside
+both timers, the benchmark checks the snapshot and controller memory against a
+common baseline before and after every arm, including warm-ups. This catches
+research, commitment, or failure-budget drift even if the plans are unchanged.
+The compiler's scratch copy of the failure budgets is regenerated on each call.
+The JSON records process CPU and wall-clock nanoseconds; planner constructor counts;
+`expansion_visits` (calls to `FactoryPlanner._visit`); `material_expansions`
+(calls to `Catalog.material_demands`); and `candidate_compilations` (calls to the
+underlying full compiler, including the control's discarded compilation). The
+current-source mode also reports `candidate_compilations`. All distributions
+exclude warmups.
 It reports median and nearest-rank p95 per arm, and paired
 control-minus-current deltas. It fingerprints the package/test Python tree,
 benchmark file, and pyproject before planner imports and checks for changes
