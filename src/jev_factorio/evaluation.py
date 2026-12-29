@@ -8,10 +8,14 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import BinaryIO
 
-from .research_events import EvidenceError, load_json
+from .research_events import MAX_LINE_BYTES, EvidenceError, load_json
 from .research_evaluation import evaluate_run
 from .research_reports import experiment_summary, write_report
 from .telemetry import WAIT_ACTIONS, validate_attempt
+from .wait_record_codec import MAX_RECORD_BYTES
+
+
+_FORMAT_PROBE_MAX_LINE_BYTES = max(MAX_LINE_BYTES, MAX_RECORD_BYTES)
 
 
 def _legacy_identity(record: dict) -> tuple:
@@ -238,7 +242,9 @@ def _is_research(path: Path) -> bool:
     if path.is_dir():
         return True
     with path.open("rb") as stream:
-        for line in stream:
+        while line := stream.readline(_FORMAT_PROBE_MAX_LINE_BYTES + 1):
+            if len(line) > _FORMAT_PROBE_MAX_LINE_BYTES:
+                raise EvidenceError("Oversized evaluation log record")
             if line.strip():
                 first = load_json(line)
                 return any(key in first for key in ("schema", "event_type", "event_hash"))
