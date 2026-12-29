@@ -137,6 +137,7 @@ class CampaignMemory:
     async_decision: dict | None = None
     two_stage_decision: dict | None = None
     planner_fault_recovery: dict | None = None
+    transfer_failure_attribution: list[dict] | None = None
 
     def event(self, kind: str, **details) -> None:
         validate_history_authority(self, archive_index=getattr(self, "_blocked_recovery_archive_index", None))
@@ -210,7 +211,8 @@ class CampaignMemory:
         try:
             if not isinstance(data, dict) or type(data.get("version")) is not int:
                 raise ValueError("Invalid checkpoint version")
-            if data["version"] == 1 and {"attempt", "attempt_outcomes"} & data.keys():
+            if data["version"] == 1 and ({"attempt", "attempt_outcomes"} & data.keys()
+                                         or data.get("transfer_failure_attribution") is not None):
                 raise ValueError("Legacy checkpoint has unexpected attempt fields")
             if data["version"] == 2 and not {"attempt", "attempt_outcomes"} <= data.keys():
                 raise ValueError("Version 2 checkpoint is missing attempt fields")
@@ -334,6 +336,8 @@ class CampaignMemory:
                 if outcome["id"] in seen or outcome["finished_tick"] > memory.last_tick:
                     raise ValueError("Duplicate or future attempt outcome")
                 seen.add(outcome["id"])
+            from .transfer_attribution import validate_transfer_attribution
+            validate_transfer_attribution(memory)
             if (not isinstance(memory.blocked_reevaluations, list)
                     or len(memory.blocked_reevaluations) > 1024):
                 raise ValueError("Invalid blocked-decision re-evaluation ledger")

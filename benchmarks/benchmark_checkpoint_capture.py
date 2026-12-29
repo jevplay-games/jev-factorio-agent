@@ -46,7 +46,8 @@ def _expected_payloads(samples: int) -> list[bytes]:
         memory.last_tick = tick
         data = asdict(memory)
         for name in ('capital_investment', 'blocked_recovery_archive', 'blocked_recovery',
-                     'async_decision', 'two_stage_decision', 'planner_fault_recovery'):
+                     'async_decision', 'two_stage_decision', 'planner_fault_recovery',
+                     'transfer_failure_attribution'):
             if data.get(name) is None:
                 data.pop(name, None)
         expected.append(json.dumps(data, sort_keys=True, allow_nan=False).encode('utf-8'))

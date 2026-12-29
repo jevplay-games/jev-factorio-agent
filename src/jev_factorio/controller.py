@@ -45,6 +45,8 @@ from .provenance import gameplay_context
 from .telemetry import (DISPATCH_STAGES, MAX_PHASE_EVENTS, DispatchCancelledBeforeEntry,
                         error_code, fingerprint, make_attempt, phase, trim_phases, utc_now,
                         validate_phase)
+from .transfer_attribution import (discounted_transfer_admission, receipt_in_use,
+                                   retained_admission_matches)
 from .wait_record_codec import (MAX_RECORD_BYTES, Encoder as WaitRecordEncoder,
                                 encode_line as encode_wait_line)
 
@@ -3484,6 +3486,12 @@ class HierarchicalLoop(AgentLoop):
             return {"capital_investment": deepcopy(self.memory.capital_investment)}
         return {}
 
+    def _transfer_collision(self, plan: Plan, snapshot: GameSnapshot, start: int = 0) -> int | None:
+        if snapshot.world_kind != "fle":
+            return None
+        return next((i for i in range(start, len(plan.steps))
+                     if receipt_in_use(self.memory, plan.steps[i], before_dispatch=snapshot)), None)
+
     def _step_allowed(self, step, snapshot: GameSnapshot) -> bool:
         if (step.action == 'factory_connect' and snapshot.world_kind == 'fle'
                 and self.memory.connector_ownership is None):
@@ -3967,6 +3975,12 @@ class HierarchicalLoop(AgentLoop):
         plan = Plan.from_dict(self.memory.active_plan)
         step = plan.steps[self.memory.step_index]
         pending = self.memory.pending
+        if snapshot.world_kind == "fle" and receipt_in_use(self.memory, step):
+            # Older checkpoints may already have dispatched a duplicate key.
+            # Neither verification nor recovery may consume the first receipt.
+            self.memory.status = "uncertain"
+            self.memory.reason = "Transfer receipt already settled; pending action retained without replay"
+            return self._record(snapshot, "observe", self.memory.reason)
         preflight_event = ((self.memory.attempt or {}).get("dispatch_phases") or {}).get("transfer_rpc")
         if isinstance(preflight_event, dict) and preflight_event.get("error_code") == "transfer_preflight_rejected":
             proof = preflight_event.get("proof")
@@ -4060,6 +4074,10 @@ class HierarchicalLoop(AgentLoop):
                 transferred_quantity=quantity, receipt_tick=incomplete_transfer["receipt_tick"],
                 attempt_id=self.memory.attempt["id"], tick=snapshot.tick,
             )
+            if "transfer_source" in self.memory.attempt:
+                from .transfer_attribution import record_transfer_failure
+                current = self._transfer_preflight_context(snapshot, plan, step, self.memory.step_index)
+                record_transfer_failure(self.memory, snapshot, step, current, quantity)
             self._finish_attempt(snapshot, outcome)
             self.memory.status = "running"
             self._fail_plan(reason)
@@ -4126,7 +4144,7 @@ class HierarchicalLoop(AgentLoop):
                 and step.action == "factory_wait" and step.effect == "machine_output"):
             candidates, _ = self._work_candidates(snapshot)
             ready = [candidate for candidate in candidates
-                     if self._plan_failure_count(candidate) < 2
+                     if self._candidate_failure_count(candidate, snapshot) < 2
                      and candidate.steps[0].action != "factory_wait"
                      and candidate.steps[0].allowed(snapshot)
                      and not candidate.steps[0].satisfied(snapshot)]
@@ -4187,6 +4205,18 @@ class HierarchicalLoop(AgentLoop):
         return max(connection_failures(plan.id, self.memory.failures,
                                        self.memory.connection_failure_attribution),
                    acquisition_failures(plan, self.memory.failures))
+
+    def _scoped_transfers_enabled(self, snapshot: GameSnapshot) -> bool:
+        return (snapshot.world_kind == "fle" and not self.async_decisions
+                and not getattr(self, "_solid_science_policy", False)
+                and not hasattr(self.memory, "background_job"))
+
+    def _candidate_failure_count(self, plan: Plan, snapshot: GameSnapshot) -> int:
+        original = self._plan_failure_count(plan)
+        if not original or not self._scoped_transfers_enabled(snapshot):
+            return original
+        admission = discounted_transfer_admission(self.memory, plan, snapshot, original)
+        return admission["effective_count"] if admission is not None else original
 
     def _compile_candidates(self, snapshot: GameSnapshot) -> tuple[list[Plan], str]:
         # Decision-local context only; never a second persistent ownership ledger.
@@ -4307,11 +4337,19 @@ class HierarchicalLoop(AgentLoop):
             finally:
                 self._source_reevaluation_planning = False
             generated = list(plans)
-            budget_counts = {p.id: self._plan_failure_count(p) for p in generated}
+            budget_counts = {id(p): self._candidate_failure_count(p, snapshot) for p in generated}
+            # Tick-derived keys can repeat before the next game tick. Keep
+            # stale proposals out of the frontier without billing a failure.
+            if snapshot.world_kind == "fle":
+                available = [p for p in generated if budget_counts[id(p)] >= 2
+                             or self._transfer_collision(p, snapshot) is None]
+                if len(available) < len(generated) and not any(budget_counts[id(p)] < 2 for p in available):
+                    return self._record(snapshot, "observe", "Waiting for a new transfer receipt key")
+                generated = available
             rejected = [{"plan_id": p.id, "reason": "plan_failure_budget",
-                         "failures": budget_counts[p.id]}
-                        for p in generated if budget_counts[p.id] >= 2]
-            plans = [p for p in generated if budget_counts[p.id] < 2]
+                         "failures": budget_counts[id(p)]}
+                        for p in generated if budget_counts[id(p)] >= 2]
+            plans = [p for p in generated if budget_counts[id(p)] < 2]
             # This boundary is after capability/capital compilation, not a claim
             # that every Lua survey or earlier eligibility rejection was retained.
             self._planning_diagnostics = {
@@ -4687,11 +4725,17 @@ class HierarchicalLoop(AgentLoop):
                     }
             self.memory.active_plan = chosen.to_dict()
             self.memory.step_index = 0
+            transfer_admission = (
+                discounted_transfer_admission(self.memory, chosen, snapshot, self._plan_failure_count(chosen))
+                if self._scoped_transfers_enabled(snapshot) else None
+            )
             self.memory.event("plan_committed", plan=chosen.id, source=self._decision.source,
                               tick=snapshot.tick, **({'definition': chosen.to_dict()}
                                   if getattr(self, '_solid_science_policy', False)
                                   and not (chosen.id.startswith('solid-project:')
-                                           and chosen.id.endswith(':kit')) else {}))
+                                           and chosen.id.endswith(':kit')) else {}),
+                              **({"transfer_admission": transfer_admission}
+                                 if transfer_admission is not None else {}))
             if persistent_input_sha256 is not None:
                 from .blocked_persistence import finish_attempt
                 finish_attempt(self.memory, self.provenance["code_revision"],
@@ -4728,6 +4772,19 @@ class HierarchicalLoop(AgentLoop):
             if held:
                 return self._record(snapshot, "observe", held, fresh)
         plan = Plan.from_dict(self.memory.active_plan)
+        if (self._scoped_transfers_enabled(snapshot)
+                and not retained_admission_matches(self.memory, plan, snapshot, fresh,
+                                                   self._plan_failure_count(plan))):
+            self._clear_plan()
+            return self._record(
+                snapshot, "observe", "Transfer attribution changed before dispatch", fresh)
+        # A receipt may appear during selection or between visit steps. It
+        # belongs to earlier work, not a success or failure of this selection.
+        collision = self._transfer_collision(plan, fresh, self.memory.step_index)
+        if collision is not None:
+            if not self.async_decisions:
+                self._clear_plan()
+            return self._record(snapshot, "observe", "Waiting for a new transfer receipt key", fresh)
         index = self._trace.call(
             "plan_progress", lambda: plan.next_step(fresh, self.memory.step_index),
             details={"plan_id": plan.id, "from_index": self.memory.step_index},
@@ -4791,6 +4848,15 @@ class HierarchicalLoop(AgentLoop):
         # treated as potentially dispatched, never blindly replayed.
         self._save()
         transfer_preflight = self._transfer_preflight_context(fresh, plan, step, index)
+
+        def transfer_trace(event):
+            # Save the source with this RPC's write-ahead phase, never an
+            # earlier approach that may be interrupted and resumed untyped.
+            if event["stage"] == "transfer_rpc" and event["status"] == "started":
+                from .transfer_attribution import capture_transfer_source
+                capture_transfer_source(self.memory, fresh, plan, transfer_preflight)
+            self._diagnostic_trace(event)
+
         try:
             def dispatch():
                 if self.async_decisions:
@@ -4807,7 +4873,7 @@ class HierarchicalLoop(AgentLoop):
                         if not callable(preflight):
                             raise RuntimeError("FLE backend lacks typed transfer preflight support")
                         return preflight(step.action, step.parameters or {},
-                                         self._diagnostic_trace, transfer_preflight)
+                                         transfer_trace, transfer_preflight)
                     traced = getattr(self.backend, "execute_traced", None)
                     return (traced(step.action, step.parameters or {}, self._diagnostic_trace) if traced else
                             self.backend.execute(step.action, step.parameters or {}))
