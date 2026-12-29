@@ -6,8 +6,12 @@ fuel service, **not** coal mining or automatic distribution (#101).
 ## Observation contract
 
 The negotiated observation-v2 command reads the actor's normal-quality coal
-insertable count from the same main-inventory handle used for contents. It also
-reads fuel-inventory capacity for at most 16 distinct owned burner-inserter or
+insertable count from the same main-inventory handle used for contents. An
+optional same-command sidecar reads wood, iron ore, copper ore, and stone. Its
+complete, identity-bound counts are merged with the independently validated
+primary coal count; missing or invalid sidecar evidence leaves primary coal
+capacity available on its own. The command also reads fuel-inventory capacity
+for at most 16 distinct owned burner-inserter or
 burner-mining-drill identities. Roles are sorted; native identity, name, force
 and surface must match the just-observed row. Role aliases share one read,
 including an unavailable result. Other consumers remain unknown.
