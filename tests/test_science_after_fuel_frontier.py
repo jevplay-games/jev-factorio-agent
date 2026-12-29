@@ -2,7 +2,7 @@
 from copy import deepcopy
 
 from jev_factorio.planning.decision_support import scheduling_context
-from jev_factorio.planning.input_routes import InputRoutePlanner
+from test_factory import recipe
 from test_input_route_integration import RouteLoop, controller
 from test_maintenance_progress import progress_scenario
 
@@ -10,9 +10,29 @@ from test_maintenance_progress import progress_scenario
 PACK = 'logistic-science-pack'
 
 
+def is_delivery(plan):
+    step = plan.steps[0]
+    return (step.action == 'factory_insert'
+            and step.parameters.get('role') == 'utility:lab'
+            and step.parameters.get('item') == PACK)
+
+
+def assert_required_fuel(plans):
+    fuel = next(p for p in plans if p.steps[0].action == 'factory_insert'
+                and p.steps[0].parameters.get('role') == 'input:drill'
+                and p.steps[0].parameters.get('item') == 'coal')
+    assert fuel.materials['fuel_service']['consumers'][0]['role'] == 'input:drill'
+    assert fuel.materials['local_objective']['item'] == PACK
+    assert fuel.materials['batches']['iron-plate'] > 0
+    assert fuel.materials['batches']['transport-belt'] > 0
+
+
 def test_fresh_science_delivery_after_fuel_frontier_and_removal(tmp_path):
-    backend, _ = progress_scenario(fuel=1, coal=50, science=0)
+    backend, data = progress_scenario(fuel=1, coal=50, science=0)
     backend.state.factory['entities']['out:chest']['output'].clear()
+    # This synthetic science chain requires iron plates from the serviced route.
+    backend.state.inventory['transport-belt'] = 0
+    data.recipes['transport-belt'] = recipe('transport-belt', {'iron-plate': 1})
     loop = controller(backend, tmp_path, kind=RouteLoop)
     calls = []
     observe = backend.observe
@@ -32,14 +52,9 @@ def test_fresh_science_delivery_after_fuel_frontier_and_removal(tmp_path):
     assert initial.factory['entities']['out:chest']['output'] == {}
     state_before_compile = deepcopy(backend.state)
     backend.observe = forbidden
-    loop._compile_candidates(initial)
-    # The composed production frontier has no lab delivery without stock. The
-    # currently required input route still exposes its bounded coal service.
-    fuel = InputRoutePlanner(loop.catalog, initial, 'rocket_launch')._need('iron-plate', 10)
-    assert (fuel.materials or {})['fuel_service']
-    assert fuel.steps[0].action == 'factory_insert'
-    assert fuel.steps[0].parameters['role'] == 'input:drill'
-    assert fuel.steps[0].parameters['item'] == 'coal'
+    initial_plans, _ = loop._compile_candidates(initial)
+    assert not any(is_delivery(p) for p in initial_plans)
+    assert_required_fuel(initial_plans)
     assert initial.for_jev() == initial_view
     assert backend.state == state_before_compile
     assert calls == []
@@ -51,9 +66,7 @@ def test_fresh_science_delivery_after_fuel_frontier_and_removal(tmp_path):
     state_before_compile = deepcopy(backend.state)
     backend.observe = forbidden
     science_plans, _ = loop._compile_candidates(with_packs)
-    delivery = next(p for p in science_plans if p.steps[0].action == 'factory_insert'
-                    and p.steps[0].parameters.get('role') == 'utility:lab'
-                    and p.steps[0].parameters.get('item') == PACK)
+    delivery = next(p for p in science_plans if is_delivery(p))
     context = scheduling_context(with_packs, loop.catalog, science_plans, 'rocket_launch')
     assert context['deterministic_ranking'][0] == delivery.id
     assert 'due_research_delivery:' + PACK in context['candidate_evidence'][delivery.id]['reasons']
@@ -68,12 +81,8 @@ def test_fresh_science_delivery_after_fuel_frontier_and_removal(tmp_path):
     state_before_compile = deepcopy(backend.state)
     backend.observe = forbidden
     later_plans, _ = loop._compile_candidates(without_packs)
-    assert not any(p.steps[0].action == 'factory_insert'
-                   and p.steps[0].parameters.get('role') == 'utility:lab'
-                   and p.steps[0].parameters.get('item') == PACK for p in later_plans)
-    resumed_maintenance = InputRoutePlanner(
-        loop.catalog, without_packs, 'rocket_launch')._need('iron-plate', 10)
-    assert (resumed_maintenance.materials or {})['fuel_service']
+    assert not any(is_delivery(p) for p in later_plans)
+    assert_required_fuel(later_plans)
     assert without_packs.for_jev() == later_view
     assert backend.state == state_before_compile
     assert calls == []
