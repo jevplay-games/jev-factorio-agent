@@ -744,3 +744,33 @@ def test_terminal_invalid_fields_warn_visibly_and_recover(terminal, expected, ba
     assert recovered['status'] == expected
     assert recovered['progress_tick'] == 81 and not recovered['probe_error']
     assert not recovered['attention']
+
+
+@pytest.mark.parametrize('field,key,current,movement', [
+    ('background_craft', 'craft_progress', CRAFT, {'finished': 9, 'last_progress_tick': 41}),
+    ('native_research', 'research_progress',
+     {'technology': 'automation', 'force_index': 1, 'progress': 0.2, 'observed_tick': 40},
+     {'progress': 0.3}),
+    ('native_smelting', 'smelting_progress',
+     {'force_index': 1, 'observed_tick': 40, 'machines': [FURNACE]},
+     {'machines': [{**FURNACE, 'products_finished': 9}]}),
+])
+@pytest.mark.parametrize('bad_at', ['999', {}, HUGE])
+def test_bad_poll_time_resets_numeric_advancement(
+        field, key, current, movement, bad_at, poll, tmp_path):
+    previous = poll(sample(**{field: current}))
+    previous['at'] = bad_at
+    retained = previous[key]
+    retained.get('machines', [retained])[0]['advanced_at'] = NOW - 1
+    (tmp_path / 'status.json').write_text(json.dumps(previous))
+
+    state = poll(sample(**{field: current}))
+    assert state['status'] == 'unknown' and 'stored state' in state['banner']
+    baseline = state[key]
+    assert baseline.get('machines', [baseline])[0]['advanced_at'] is None
+
+    advanced = {**current, **movement, 'observed_tick': 41}
+    recovered = poll(sample(at=NOW + 1, **{field: advanced}), now=NOW + 1)
+    assert recovered['status'] == 'progressing' and not recovered['state_error']
+    record = recovered[key]
+    assert record.get('machines', [record])[0]['advanced_at'] == NOW + 1

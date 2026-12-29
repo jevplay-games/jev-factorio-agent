@@ -66,8 +66,8 @@ class _InvalidBaseline(ValueError):
 
 
 def _valid_advancement(stamp, value, tick, reference):
-    return stamp is None or (number(stamp) and 0 <= stamp <= reference
-                             and value > 0 and tick > 0)
+    return stamp is None or (number(stamp) and number(reference)
+                             and 0 <= stamp <= reference and value > 0 and tick > 0)
 
 
 def craft_progress(sample, previous, now, *, prior_at=None):
