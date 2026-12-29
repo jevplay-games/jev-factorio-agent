@@ -1171,7 +1171,7 @@ def test_reload_rejects_verified_attempt_copied_between_archived_selections(tmp_
 
 @pytest.mark.parametrize("crash_boundary", ["before_consume", "after_consume", "after_ack"])
 def test_selected_plan_checkpoint_recovers_each_wal_health_finalize_boundary(
-        tmp_path, crash_boundary):
+        tmp_path, crash_boundary, monkeypatch):
     backend = MockBackend()
     client = CountingAsyncMock()
     first, _, _ = _controller(tmp_path, backend=backend, client=client)
@@ -1205,6 +1205,10 @@ def test_selected_plan_checkpoint_recovers_each_wal_health_finalize_boundary(
     assert backend.tick == 0
 
     resumed, _, _ = _controller(tmp_path, backend=backend, client=client, resume=True)
+    if crash_boundary != "before_consume":
+        def forbid_replay(*args, **kwargs):
+            raise AssertionError("Consumed answers must not be replayed")
+        monkeypatch.setattr(type(saved_lease), "recover_result", forbid_replay)
     result = asyncio.run(resumed.step_async())
 
     assert client.calls == 1
