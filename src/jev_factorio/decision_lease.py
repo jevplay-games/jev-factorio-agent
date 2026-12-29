@@ -9,7 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -58,7 +58,7 @@ def _thaw(value: Any) -> Any:
 
 
 def _detach_receipt_json(value: Any) -> Any:
-    """Copy frozen or plain JSON without calling supplied value methods."""
+    """Copy into built-in JSON values. A proxy may run caller code during iteration."""
     active: set[int] = set()
     nodes = 0
 
@@ -68,16 +68,16 @@ def _detach_receipt_json(value: Any) -> Any:
         if depth > MAX_JSON_DEPTH or nodes > MAX_JSON_NODES:
             raise ValueError("Receipt JSON exceeds shape bounds")
         kind = type(item)
-        if item is None or kind in (bool, int, float, str):
+        if item is None or kind is bool or kind is int or kind is float or kind is str:
             return item
-        if kind not in (dict, list, tuple, MappingProxyType):
+        if kind is not dict and kind is not list and kind is not tuple and kind is not MappingProxyType:
             raise ValueError("Receipt contains noncanonical JSON")
         marker = id(item)
         if marker in active:
             raise ValueError("Receipt contains cyclic JSON")
         active.add(marker)
         try:
-            if kind in (dict, MappingProxyType):
+            if kind is dict or kind is MappingProxyType:
                 result = {}
                 for key, child in item.items():
                     if type(key) is not str:
@@ -91,23 +91,25 @@ def _detach_receipt_json(value: Any) -> Any:
     return visit(value, 0)
 
 
-def _receipt_matches(record: DecisionRecord, saved: DecisionRecord) -> bool:
+def _detach_receipt(record: DecisionRecord) -> DecisionRecord:
     if type(record) is not DecisionRecord or type(record.identity) is not ProviderDecisionIdentity:
+        raise ValueError("Invalid decision receipt")
+    return replace(record, identity=replace(record.identity),
+                   cooldown=_detach_receipt_json(record.cooldown),
+                   result=_detach_receipt_json(record.result))
+
+
+def _receipt_matches(record: DecisionRecord, saved: DecisionRecord) -> bool:
+    if record.identity != saved.identity:
         return False
-    for field in ("session_id", "actor_id", "observation_id", "decision_id",
-                  "request_id", "provider_id", "model_id"):
-        if not _matches_binding(getattr(record.identity, field), getattr(saved.identity, field)):
-            return False
     for field in ("request_sha256", "phase", "state", "result_sha256",
                   "error_category", "event_count", "http_status", "failure_at"):
         supplied, expected = getattr(record, field), getattr(saved, field)
         if type(supplied) is not type(expected) or supplied != expected:
             return False
-    cooldown = _detach_receipt_json(record.cooldown)
-    result = _detach_receipt_json(record.result)
-    return (canonical_sha256(cooldown, max_bytes=MAX_RESULT_BYTES)
+    return (canonical_sha256(record.cooldown, max_bytes=MAX_RESULT_BYTES)
             == canonical_sha256(_thaw(saved.cooldown), max_bytes=MAX_RESULT_BYTES)
-            and canonical_sha256(result, max_bytes=MAX_RESULT_BYTES) == saved.result_sha256)
+            and canonical_sha256(record.result, max_bytes=MAX_RESULT_BYTES) == saved.result_sha256)
 
 
 def _retry_after(error, now: float) -> tuple[dict | None, int | None]:
@@ -279,8 +281,7 @@ class ProviderDecisionLease:
 
     def recover_result(self, record: DecisionRecord | None = None):
         """Replay the exact unconsumed response for this lease's WAL request."""
-        saved = self.wal.recover_response(self.identity, self.wal_request)
-        return self._result_from_receipt(saved, record)
+        return self._result_from_receipt(record, consumed=False)
 
     def validate_consumed_response(self, record: DecisionRecord, *,
                                    expected_model: str, expected_payload_sha256: str,
@@ -295,10 +296,7 @@ class ProviderDecisionLease:
             questions = _copy_json(questions)
             if type(questions) is not dict:
                 raise ValueError("Consumed receipt questions must be a JSON object")
-        saved = self.inspect()
-        if saved.state != "consumed" or saved.result is None:
-            raise ValueError("Decision WAL does not contain a consumed response")
-        result = self._result_from_receipt(saved, record)
+        result = self._result_from_receipt(record, consumed=True)
         if (result.requested_model != expected_model
                 or result.request_payload_sha256 != expected_payload_sha256):
             raise ValueError("Archived async response identity or payload binding changed")
@@ -312,27 +310,41 @@ class ProviderDecisionLease:
                     "Archived async response no longer satisfies its exact questions"
                 ) from error
 
-    def _result_from_receipt(self, saved: DecisionRecord, record: DecisionRecord | None):
+    def _result_from_receipt(self, record: DecisionRecord | None, *, consumed: bool):
         from .async_provider import RequestIdentity, make_result
 
+        # Enumerating a supplied mapping proxy or reading a RequestIdentity
+        # subclass can run caller code. Do both before checking the WAL state.
+        if record is not None:
+            record = _detach_receipt(record)
+        identity = self.request_identity
+        if not isinstance(identity, RequestIdentity):
+            raise ValueError("Decision lease differs from the durable WAL request binding")
+        identity_fields = {
+            field: getattr(identity, field)
+            for field in ("session_id", "actor_id", "observation_id", "decision_id", "request_id")
+        }
+        actual_payload_sha256 = canonical_sha256(self.payload)
         wal_request = self.wal_request
+        if consumed:
+            saved = self.wal.inspect(self.identity, wal_request)
+            if saved.state != "consumed":
+                raise ValueError("Decision WAL does not contain a consumed response")
+        else:
+            saved = self.wal.recover_response(self.identity, wal_request)
         if saved.result is None:
             raise ValueError("Decision WAL does not contain a response")
         # Do not compare caller objects with saved data: equality can run caller code.
         if record is not None and not _receipt_matches(record, saved):
             raise ValueError("Supplied decision record differs from the current WAL response")
 
-        identity = self.request_identity
         payload_sha256 = wal_request.get("provider_payload_sha256")
         if (not _matches_binding(self.request_sha256, saved.request_sha256)
-                or not isinstance(identity, RequestIdentity)
-                or not _matches_binding(identity.session_id, saved.identity.session_id)
-                or not _matches_binding(identity.actor_id, saved.identity.actor_id)
-                or not _matches_binding(identity.observation_id, saved.identity.observation_id)
-                or not _matches_binding(identity.decision_id, saved.identity.decision_id)
-                or not _matches_binding(identity.request_id, saved.identity.request_id)
+                or any(not _matches_binding(value, getattr(saved.identity, field))
+                       for field, value in identity_fields.items())
                 or type(payload_sha256) is not str
-                or not _matches_binding(self.request_payload_sha256, payload_sha256)):
+                or not _matches_binding(self.request_payload_sha256, payload_sha256)
+                or actual_payload_sha256 != payload_sha256):
             raise ValueError("Decision lease differs from the durable WAL request binding")
         result = _thaw(saved.result)
         return make_result(

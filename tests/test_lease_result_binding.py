@@ -414,3 +414,65 @@ def test_receipt_identity_rejects_deceptive_string(saved_responses, field, consu
                 expected_payload_sha256=lease.request_payload_sha256)
         else:
             lease.recover_result(forged)
+
+
+@pytest.mark.parametrize("mode", ["implicit", "supplied", "consumed"])
+def test_changed_request_json_alone_invalidates_receipt(saved_responses, mode):
+    wal, requests, _, save = saved_responses
+    provider, lease, _ = asyncio.run(save("first", 1))
+    receipt = lease.inspect()
+    payload = lease.payload
+    payload["state"]["tick"] = 2
+    changed = replace(lease, request_json=json.dumps(payload))
+    if mode == "consumed":
+        receipt = wal.consume_response(lease.identity, lease.wal_request, receipt.result_sha256)
+
+    before = _snapshot(wal, requests, provider)
+    with pytest.raises(ValueError, match="durable WAL request binding"):
+        if mode == "consumed":
+            changed.validate_consumed_response(
+                receipt, expected_model=lease.model_id,
+                expected_payload_sha256=lease.request_payload_sha256,
+            )
+        else:
+            changed.recover_result(receipt if mode == "supplied" else None)
+    assert _snapshot(wal, requests, provider) == before
+
+
+def test_response_consumed_during_receipt_enumeration_cannot_replay(saved_responses):
+    wal, requests, _, save = saved_responses
+    provider, lease, _ = asyncio.run(save("first", 1))
+    receipt = lease.inspect()
+    snapshots = []
+
+    class ConsumingMapping(dict):
+        def items(self):
+            wal.consume_response(lease.identity, lease.wal_request, receipt.result_sha256)
+            snapshots.append(_snapshot(wal, requests, provider))
+            return super().items()
+
+    supplied = replace(receipt, result=MappingProxyType(ConsumingMapping(receipt.result)))
+    with pytest.raises(WALResponseConsumed):
+        lease.recover_result(supplied)
+    assert snapshots == [_snapshot(wal, requests, provider)]
+
+
+def test_response_consumed_by_identity_field_access_cannot_replay(saved_responses):
+    wal, _, _, save = saved_responses
+    _, lease, _ = asyncio.run(save("first", 1))
+    receipt = lease.inspect()
+
+    class ConsumingIdentity(RequestIdentity):
+        armed = False
+
+        def __getattribute__(self, name):
+            if name == "request_id" and self.armed:
+                wal.consume_response(lease.identity, lease.wal_request, receipt.result_sha256)
+            return super().__getattribute__(name)
+
+    identity = lease.request_identity
+    caller = ConsumingIdentity(identity.session_id, identity.actor_id, identity.observation_id,
+                               identity.decision_id, identity.request_id)
+    ConsumingIdentity.armed = True
+    with pytest.raises(WALResponseConsumed):
+        replace(lease, request_identity=caller).recover_result()
