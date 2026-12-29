@@ -417,3 +417,54 @@ def test_impossible_advancement_cannot_hide_policy_wait(field, key, baseline, in
     assert clean.get('machines', [clean])[0]['advanced_at'] is None
     repeated = poll(probe)
     assert repeated['status'] == 'blocked' and not repeated['state_error']
+
+
+def test_rejected_valid_timestamp_cannot_be_credited_until_tick_advances(poll, tmp_path):
+    (tmp_path / 'status.json').write_text(json.dumps({
+        'session_id': 'campaign', 'at': 999, 'progress_tick': 80,
+        'last_progress_at': 999, 'rejected_progress_time': True,
+    }))
+    for now in (1000, 1001):
+        state = poll(sample(at=now, last_progress_at=now), now=now)
+        assert state['status'] == 'no_progress'
+        assert state['attention'] and state['last_progress_at'] is None
+        assert state['rejected_progress_time'] is True
+    recovered = poll(sample(at=1002, progress_tick=81, last_progress_at=1002), now=1002)
+    assert recovered['status'] == 'progressing'
+    assert 'rejected_progress_time' not in recovered
+
+
+@pytest.mark.parametrize('pending', ['true', None, 1, [], {}])
+@pytest.mark.parametrize('status,expected', [
+    ('running', 'unknown'), ('blocked', 'blocked'), ('completed', 'completed'),
+])
+def test_invalid_pending_keeps_watermark_and_terminal_precedence(pending, status, expected, poll):
+    poll(sample())
+    state = poll(sample(pending=pending, checkpoint_status=status, reason='low choice confidence',
+                        progress_tick=999, last_progress_at=NOW))
+    assert state['status'] == expected
+    assert state['attention'] is (status != 'completed')
+    assert state['progress_tick'] == 80 and state['last_progress_at'] == 700
+    assert poll(sample(progress_tick=81, last_progress_at=NOW))['status'] == 'progressing'
+
+
+@pytest.mark.parametrize('key,field,current', [
+    ('craft_progress', 'background_craft', CRAFT),
+    ('research_progress', 'native_research', {
+        'technology': 'automation', 'force_index': 1, 'progress': 0.1, 'observed_tick': 40}),
+    ('smelting_progress', 'native_smelting', {
+        'force_index': 1, 'observed_tick': 40, 'machines': [FURNACE]}),
+])
+@pytest.mark.parametrize('invalid', [[], 'bad', 0, False])
+def test_non_object_retained_baseline_warns_and_recovers(key, field, current, invalid, poll, tmp_path):
+    (tmp_path / 'status.json').write_text(json.dumps({
+        'session_id': 'campaign', 'at': 999, 'progress_tick': 80,
+        'last_progress_at': 999, key: invalid,
+    }))
+    state = poll(sample(last_progress_at=999, **{field: current}))
+    assert state['attention'] and 'stored state' in state['banner']
+    baseline = state[key]
+    assert baseline.get('machines', [baseline])[0]['advanced_at'] is None
+    recovered = poll(sample(last_progress_at=999, **{field: current}))
+    assert recovered['status'] == 'progressing'
+    assert not recovered['attention'] and not recovered['state_error']

@@ -331,12 +331,13 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
     # future. Keep it across further rollback polls, but do not credit it yet.
     reference_at = _completion_reference(prior, now)
     valid_prior_stamp = number(prior_stamp) and 0 <= prior_stamp <= reference_at + 2
-    future_prior_stamp = valid_prior_stamp and prior_stamp > now + 2
     rejected_stamp = (prior_tick is not None and
                       (prior.get('rejected_progress_time') is True or
                        ('rejected_progress_time' in prior and
                         type(prior['rejected_progress_time']) is not bool) or
                        prior_stamp is not None and not valid_prior_stamp))
+    valid_prior_stamp = valid_prior_stamp and not rejected_stamp
+    future_prior_stamp = valid_prior_stamp and prior_stamp > now + 2
     result = {'schema': 1, 'at': now, 'session_id': session_id,
               'status': 'unknown', 'attention': True,
               'reason': clock_reason if future_prior_stamp else 'probe unavailable',
@@ -376,7 +377,8 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
     # After a long observer gap, a larger counter only proves work occurred
     # sometime during that gap. Establish a fresh baseline before crediting it.
     continuous_sample = valid_prior_at and 0 <= now - prior_at < stall_seconds
-    errors = []
+    valid_pending = 'pending' not in sample or type(sample['pending']) is bool
+    errors = [] if valid_pending else ['invalid pending flag']
     resets = {}
     for field, key, project in (
             ('background_craft', 'craft_progress', craft_progress),
@@ -385,6 +387,8 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
         current = sample.get(field)
         retained = prior.get(key) if continuous_sample else None
         try:
+            if retained is not None and not isinstance(retained, dict):
+                raise _InvalidBaseline('invalid retained native progress evidence')
             result[key] = project(current, retained, now, prior_at=prior_at)
         except _InvalidBaseline as error:
             result['state_error'] = 'Jev warning: invalid stored state'
@@ -463,7 +467,7 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
     # Newly learned receipts may be historical, so retain their supplied
     # completion time. An invalid probe cannot replace the last usable watermark.
     valid_controller = (
-        valid_phase and status in ('running', 'blocked', 'uncertain', 'completed')
+        valid_phase and valid_pending and status in ('running', 'blocked', 'uncertain', 'completed')
         and all(type(sample.get(key)) is bool for key in ('owner_alive', 'child_alive'))
         and (status not in ('blocked', 'uncertain') or valid_reason))
     if valid_controller and not errors and result['status'] != 'unknown':
