@@ -8,6 +8,29 @@ from .native_factory import NativeFactory
 from ..observation import parse_snapshot
 
 
+def _finite_number(value):
+    """Accept finite JSON-style numbers without bool or huge-int coercion leaks."""
+    if type(value) not in {int, float}:
+        return False
+    try:
+        return math.isfinite(value)
+    except (OverflowError, TypeError, ValueError):
+        return False
+
+
+def _finite_distance(x, y, player_position):
+    if (not _finite_number(x) or not _finite_number(y)
+            or not isinstance(player_position, (tuple, list)) or len(player_position) != 2
+            or not all(_finite_number(value) for value in player_position)):
+        return None
+    try:
+        distance = math.hypot(float(x) - float(player_position[0]),
+                              float(y) - float(player_position[1]))
+    except (OverflowError, TypeError, ValueError):
+        return None
+    return distance if math.isfinite(distance) else None
+
+
 def invalidate_discovery(native):
     """Invalidate an observer through forwarding wrappers, if one is present."""
     invalidate = getattr(native, "invalidate_discovery", None)
@@ -89,25 +112,30 @@ class ObservedFactory(NativeFactory):
                 continue
             position = value.get("position", {}) if isinstance(value, dict) else {}
             coordinates = [position.get(axis) for axis in ("x", "y")]
-            if (any(type(v) not in {int, float} or not math.isfinite(v) for v in coordinates)
+            if (any(not _finite_number(v) for v in coordinates)
                     or type(value.get("surface_index")) is not int or value["surface_index"] <= 0
                     or value.get("surface_index") != result["surface_index"]
                     or not isinstance(value.get("name"), str) or not value["name"]
                     or (item != "wood" and value["name"] != item)):
                 raise ValueError("Invalid consolidated discovery identity")
             location = Position(x=coordinates[0], y=coordinates[1])
+            distance = _finite_distance(location.x, location.y, snapshot.player_position)
+            if distance is None:
+                raise ValueError("Invalid consolidated discovery coordinates")
             resources[item] = location
-            distances[item] = math.hypot(
-                location.x - snapshot.player_position[0], location.y - snapshot.player_position[1])
+            distances[item] = distance
             factory["fair_resource_targets"][item] = {key: value[key] for key in ("position", "surface_index", "name")}
         for item, resource in (("water", Resource.Water), ("crude-oil", Resource.CrudeOil)):
             resources.pop(item, None)
             distances.pop(item, None)
             try:
                 location = self.backend._tools.nearest(resource)
+                x, y = location.x, location.y
+                distance = _finite_distance(x, y, snapshot.player_position)
+                if distance is None:
+                    continue
                 resources[item] = location
-                distances[item] = math.hypot(
-                    location.x - snapshot.player_position[0], location.y - snapshot.player_position[1])
+                distances[item] = distance
             except Exception:
                 pass  # Unknown discovery never becomes free material or an execution precondition.
         if self.backend._drill is not None:
