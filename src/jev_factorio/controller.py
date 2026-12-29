@@ -4414,13 +4414,17 @@ class HierarchicalLoop(AgentLoop):
                 self._trace_decision()
             else:
                 facts = self._model_facts(snapshot)
+                evidence = self._selection_support.get('candidate_evidence') or {}
                 if self.catalog is not None and any(
                         isinstance((plan.materials or {}).get('bootstrap_output_pickup'), dict)
                         or isinstance((plan.materials or {}).get('buffer_component_demand'), dict)
-                        or isinstance((self._selection_support.get('candidate_evidence') or {})
-                            .get(plan.id, {}).get('craft_recipe_demand'), dict)
-                        or any(isinstance(((self._selection_support.get('candidate_evidence') or {})
-                            .get(plan.id, {}).get(key) or {}).get('recipe_dependency_chain'), dict)
+                        or isinstance(evidence.get(plan.id, {}).get('craft_recipe_demand'), dict)
+                        # A missing producer is not an ingredient of its output recipe.
+                        or (snapshot.world_kind == 'fle' and len(plan.steps) == 1
+                            and plan.steps[0].action == 'factory_craft_job'
+                            and isinstance(evidence.get(plan.id, {}).get('machine_construction_prerequisite'), dict))
+                        or any(isinstance((evidence.get(plan.id, {}).get(key) or {})
+                            .get('recipe_dependency_chain'), dict)
                             for key in ('output_pickup_start_evidence',
                                         'recipe_input_transfer_start_evidence'))
                         for plan in plans):

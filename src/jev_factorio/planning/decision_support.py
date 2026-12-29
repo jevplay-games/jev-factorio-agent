@@ -51,6 +51,22 @@ def distinct_candidates(plans):
     return result
 
 
+def _craft_job_available(factory, receipt):
+    """Native admission allows no previous job or a different completed job."""
+    if not isinstance(receipt, str) or not receipt:
+        return False
+    try:
+        if len(receipt.encode('utf-8')) > 128:
+            return False
+    except UnicodeEncodeError:
+        return False
+    previous = factory.get('craft_job')
+    return previous is None or (
+        isinstance(previous, dict) and previous.get('status') == 'completed'
+        and isinstance(previous.get('id'), str) and bool(previous['id'])
+        and previous['id'] != receipt)
+
+
 def _craft_start_evidence(snapshot, catalog, step):
     """Describe a planned handcraft start; never certify future output."""
     parameters = step.parameters or {}
@@ -2029,7 +2045,8 @@ def machine_construction_prerequisite(snapshot, catalog, plan, craft_start, plac
         path = [*path, machine]
     else:
         if (step.action != 'factory_craft_job' or step.effect != 'craft_job_complete'
-                or not isinstance(params.get('receipt'), str) or not params['receipt']
+                or not isinstance(snapshot.factory.get('entities'), dict)
+                or not _craft_job_available(snapshot.factory, params.get('receipt'))
                 or start != _craft_start_evidence(snapshot, catalog, step)
                 or any(start.get(k) is not True for k in (
                     'input_costs_match_native_recipe', 'inputs_in_inventory_now',
@@ -3279,7 +3296,7 @@ def craft_demand(snapshot, catalog, plan):
                 or marker['product'] != step.item or marker['recipe'] != params['recipe']
                 or set(params) != {'recipe', 'batches', 'receipt'}
                 or type(params['batches']) is not int or not 1 <= params['batches'] <= 200
-                or not isinstance(params['receipt'], str) or not params['receipt']
+                or not _craft_job_available(factory, params['receipt'])
                 or type(factory.get('crafting_queue')) is not int
                 or factory['crafting_queue'] != 0):
             return None
@@ -3336,28 +3353,144 @@ def craft_demand(snapshot, catalog, plan):
         return None
 
 
-def qualified_craft_demand(plan, facts, row):
-    """Rebuild the witness using the independently projected current catalog."""
+def intermediate_craft_job(plan) -> bool:
+    """Identify a receipt-tracked handcraft for a different local product."""
+    local = (plan.materials or {}).get('local_objective')
+    steps = getattr(plan, 'steps', None) or ()
+    return (len(steps) == 1 and steps[0].action == 'factory_craft_job'
+            and isinstance(local, dict) and local.get('item') != steps[0].item)
+
+
+def _current_construction_edges(proof, path, inventory, factory):
+    """Recheck the builder's branch deficits when reusing a machine craft proof."""
+    try:
+        edges, entities = proof['edges'], factory['entities']
+        required = proof['local_target']['inventory_target']
+        if (not isinstance(entities, dict) or proof['machine_role'] in entities
+                or not isinstance(path, list) or not isinstance(edges, list)
+                or len(edges) != len(path) - 1 or type(required) is not int):
+            return False
+        found_machine = False
+        for edge, parent, child in zip(edges, path, path[1:]):
+            demand = edge['demand']
+            carried = inventory.get(parent, 0)
+            if (edge['product'] != parent or type(carried) is not int
+                    or not _finite(required) or not 0 <= carried < required
+                    or type(demand['carried_product_units']) is not int
+                    or demand['carried_product_units'] != carried
+                    or not _finite(demand['required_product_units'])
+                    or demand['required_product_units'] != required
+                    or not _finite(demand['missing_product_units'])
+                    or demand['missing_product_units'] != required - carried):
+                return False
+            if edge['kind'] == 'recipe_input' and edge['input'] == child:
+                required = edge['required_input_units']
+            elif (edge['kind'] == 'missing_production_machine' and not found_machine
+                    and edge['role'] == proof['machine_role']
+                    and edge['machine'] == proof['machine_item'] == child
+                    and type(inventory.get(child, 0)) is int and inventory.get(child, 0) == 0):
+                found_machine = True
+                required = 1
+            else:
+                return False
+        return found_machine
+    except (KeyError, TypeError, AttributeError, ArithmeticError):
+        return False
+
+
+def current_craft_evidence(tick, *records) -> bool:
+    """Require the craft and any compared gather witnesses to share the observation tick."""
+    return type(tick) is int and all(
+        isinstance(record, dict) and type(record.get('observed_tick')) is int
+        and record['observed_tick'] == tick for record in records)
+
+
+def qualified_intermediate_craft_job(plan, facts, row, target, *, construction=False) -> bool:
+    """Bind a paid step to the current actor and its specific kind of dependency."""
+    if not intermediate_craft_job(plan):
+        return False
+    try:
+        factory, tick = facts['factory'], facts['tick']
+        actor = factory.get('craft_job_actor')
+        # Mock construction observations have player flags, not native identities.
+        mock_construction = construction and facts['world_kind'] == 'mock'
+        if not (mock_construction and actor is None):
+            if (not isinstance(actor, dict) or actor.get('session_id') != facts['session_id']
+                    or any(type(actor.get(key)) is not int or actor[key] <= 0 for key in (
+                        'player_index', 'unit_number', 'surface_index', 'force_index'))):
+                return False
+        if json.dumps(actor, sort_keys=True, allow_nan=False) != json.dumps(
+                row['intermediate_craft_actor'], sort_keys=True, allow_nan=False):
+            return False
+        craft = plan.materials['craft_dependency']
+        path = craft['planner_item_path']
+        dependency = row['craft_dependency']
+        if (not isinstance(path, list) or len(path) < 2 or path[0] != target
+                or not current_craft_evidence(tick, plan.materials['work_intent'], craft, dependency)
+                or dependency.get('planner_item_path') != path
+                or dependency.get('current_craft_product') != plan.steps[0].item
+                or dependency.get('basis') !=
+                    'current_recursive_planner_provenance_and_native_recipe'
+                or dependency.get('later_steps_require_fresh_native_preconditions') is not True):
+            return False
+        if not construction:
+            return qualified_craft_demand(plan, facts, row, current_intermediate=True)
+        if (type(factory.get('crafting_queue')) is not int or factory['crafting_queue'] != 0
+                or factory.get('player_connected') is not True or factory.get('player_bound') is not True
+                or type(factory.get('craft_jobs_protocol')) is not int or factory['craft_jobs_protocol'] != 1
+                or not _craft_job_available(factory, plan.steps[0].parameters['receipt'])):
+            return False
+        if mock_construction and 'recipe_dependency_catalog' not in factory:
+            # Standalone mocks have no catalog projection for a full rebuild.
+            proof = row['machine_construction_prerequisite']
+            return (actor is None and row['local_target'] == plan.materials['local_objective']
+                    and _current_construction_edges(proof, path, facts['inventory'], factory))
+        if (type(factory.get('tick')) is not int or factory['tick'] != tick
+                or facts['world_kind'] not in ('fle', 'mock')):
+            return False
+        snapshot, catalog = _projected_craft_inputs(plan, facts, row, current_intermediate=True)
+        proof = machine_construction_prerequisite(
+            snapshot, catalog, plan, row['craft_start_evidence'], None)
+        return (proof is not None and json.dumps(proof, sort_keys=True, allow_nan=False)
+                == json.dumps(row['machine_construction_prerequisite'], sort_keys=True, allow_nan=False))
+    except (KeyError, TypeError, ValueError, AttributeError, ArithmeticError):
+        return False
+
+
+def _projected_craft_inputs(plan, facts, row, *, current_intermediate):
     from types import SimpleNamespace
     from .catalog import Catalog
+    observed = facts['factory']['recipe_dependency_catalog']
+    if (type(observed.get('schema')) is not int or observed['schema'] != 1
+            or type(observed.get('tick')) is not int or observed['tick'] != facts['tick']
+            or observed['session_id'] != facts['session_id']
+            or observed['version'] != facts['game_version']
+            or row['local_target'] != plan.materials['local_objective']
+            or row['work_scope'] != 'immediate' or row['unknowns'] != []):
+        raise ValueError('Mismatched craft projection')
+    snapshot = SimpleNamespace(**{key: facts[key] for key in (
+        'world_kind', 'tick', 'session_id', 'game_version', 'inventory', 'factory')},
+        researched=facts.get('researched', []))
+    technologies = observed.get('craft_path_technologies', {}) if current_intermediate else {}
+    catalog = Catalog(observed['version'], observed['recipes'], technologies, observed.get('machines', {}),
+                      observed['hand_categories'], observed['stack_sizes'])
+    return snapshot, catalog
+
+
+def qualified_craft_demand(plan, facts, row, *, current_intermediate=False):
+    """Rebuild the witness using the independently projected current catalog."""
     try:
-        observed = facts['factory']['recipe_dependency_catalog']
-        if (type(observed.get('schema')) is not int or observed['schema'] != 1
-                or type(observed.get('tick')) is not int or observed['tick'] != facts['tick']
-                or observed['session_id'] != facts['session_id']
-                or observed['version'] != facts['game_version']
-                or row['local_target'] != plan.materials['local_objective']
-                or row['work_scope'] != 'immediate' or row['unknowns'] != []):
-            return False
-        snapshot = SimpleNamespace(**{key: facts[key] for key in (
-            'world_kind', 'tick', 'session_id', 'game_version', 'inventory', 'factory')},
-            researched=facts.get('researched', []))
-        catalog = Catalog(observed['version'], observed['recipes'], {}, {},
-                          observed['hand_categories'], observed['stack_sizes'])
+        snapshot, catalog = _projected_craft_inputs(
+            plan, facts, row, current_intermediate=current_intermediate)
         proof = craft_demand(snapshot, catalog, plan)
-        return (proof is not None and json.dumps(proof, sort_keys=True, allow_nan=False)
-                == json.dumps(row['craft_recipe_demand'], sort_keys=True, allow_nan=False)
-                and proof['start_evidence'] == row['craft_start_evidence'])
+        if (proof is None or json.dumps(proof, sort_keys=True, allow_nan=False)
+                != json.dumps(row['craft_recipe_demand'], sort_keys=True, allow_nan=False)):
+            return False
+        start = row['craft_start_evidence']
+        if current_intermediate:
+            return (json.dumps(proof['start_evidence'], sort_keys=True, allow_nan=False)
+                    == json.dumps(start, sort_keys=True, allow_nan=False))
+        return proof['start_evidence'] == start
     except (KeyError, TypeError, ValueError, AttributeError, ArithmeticError):
         return False
 
@@ -4163,53 +4296,105 @@ def defer_gather_until_bill_craft(plans, support: dict, snapshot, memory):
     return [craft], 'complete_current_bill_craft_before_independent_raw_gather'
 
 
+def _current_raw_gather(snapshot, plan, row):
+    """Bind the offered gather, rather than just its readiness flags, to this observation."""
+    from .factory import FactoryPlanner
+
+    try:
+        step, = plan.steps
+        resource, params = step.item, step.parameters
+        intent = plan.materials['work_intent']
+        marker = plan.materials['raw_prerequisite']
+        start, raw = row['gather_start_evidence'], row['raw_prerequisite']
+        path = raw['planner_item_path']
+        if snapshot.world_kind == 'fle' or 'tick' in snapshot.factory:
+            factory_tick = snapshot.factory.get('tick')
+            if type(factory_tick) is not int or factory_tick != snapshot.tick:
+                return False
+        if (not current_craft_evidence(snapshot.tick, intent, marker, raw, start)
+                or not isinstance(snapshot.session_id, str) or not snapshot.session_id
+                or start['session_id'] != snapshot.session_id
+                or intent['scope'] != 'immediate' or row['work_scope'] != 'immediate'
+                or plan.materials['local_objective'] != row['local_target']
+                or not isinstance(path, list) or not 2 <= len(path) <= 32
+                or not all(isinstance(item, str) and item for item in path)
+                or path != marker['planner_item_path'] or path[0] != row['local_target']['item']
+                or not path[-2] == marker['direct_product'] == raw['direct_product']
+                or not path[-1] == marker['ingredient'] == resource == params['resource']
+                or not isinstance(raw['direct_recipe'], str) or not raw['direct_recipe']
+                or marker['recipe'] != raw['direct_recipe']
+                or raw['basis'] != 'current_planner_dependency_and_native_catalog_recipe'
+                or raw['later_steps_require_fresh_native_preconditions'] is not True):
+            return False
+        carried = snapshot.inventory.get(resource, 0)
+        distance = snapshot.nearby_resources[resource]
+        if (step.action != 'factory_gather' or step.effect != 'inventory'
+                or step.costs not in (None, {}) or not matches_planned_gather(params, snapshot.factory)
+                or start['resource_in_current_observation'] is not True
+                or start['fair_target_identity_observed'] is not True
+                or start['travel_is_lower_bound_not_arrival_proof'] is not True
+                or not _finite(distance) or distance < 0
+                or type(carried) is not int or type(start['resource_inventory_now']) is not int
+                or carried != start['resource_inventory_now']
+                or type(step.threshold) is not int or not 0 <= carried < step.threshold
+                or type(start['target_inventory_after_this_step']) is not int
+                or start['target_inventory_after_this_step'] != step.threshold
+                or type(params['quantity']) is not int or params['quantity'] != step.threshold - carried):
+            return False
+        # Ore parameters don't carry the site. Recreate the planner's full ID:
+        # two patches can be equally far away or lie on different surfaces.
+        planner = FactoryPlanner(None, snapshot, plan.goal)
+        identity = planner._fair_resource_identity(resource, step.threshold)
+        return identity is not None and plan.id == f'factory:factory_gather:{identity}'
+    except (KeyError, TypeError, ValueError, AttributeError, ArithmeticError):
+        return False
+
+
+def current_craft_gathers(snapshot, plans, rows):
+    """Rebuild current raw prerequisites and possible comparisons without changing saved rows."""
+    if len({plan.id for plan in plans}) != len(plans):
+        return set(), {}
+    gathers = [p for p in plans if len(p.steps) == 1 and p.steps[0].action == 'factory_gather']
+    current = {p.id for p in gathers if _current_raw_gather(snapshot, p, rows.get(p.id))}
+    overlaps = {}
+    if current and len(gathers) == 1 and 2 <= len(plans) <= 32:
+        for craft in plans:
+            if len(craft.steps) == 1 and craft.steps[0].action == 'factory_craft_job':
+                proof = _craft_gather_pair(snapshot, craft, gathers[0], rows)
+                if proof is not None:
+                    overlaps[craft.id] = proof
+    return current, overlaps
+
+
 def add_craft_overlap_evidence(snapshot, plans, rows):
-    """Explain observed craft/gather pairs without changing their choice frontier.
-
-    The craft's inputs are present now; they are not paid until native admission.
-    Gathering may overlap only after that admission and a fresh observation.
-    """
-    if not 2 <= len(plans) <= 32 or len({plan.id for plan in plans}) != len(plans):
-        return
-    crafts = [p for p in plans if len(p.steps) == 1
-              and p.steps[0].action == 'factory_craft_job']
-    gathers = [p for p in plans if len(p.steps) == 1
-               and p.steps[0].action == 'factory_gather']
-    if not crafts or len(gathers) != 1:
-        return
-    for craft in crafts:
-        _add_craft_gather_pair(snapshot, craft, gathers[0], rows)
+    """Refresh comparisons only; native admission and a fresh gather observation are still required."""
+    _, overlaps = current_craft_gathers(snapshot, plans, rows)
+    for key, row in rows.items():
+        if isinstance(row, dict):
+            row.pop('independent_gather_overlap', None)
+            if key in overlaps:
+                row['independent_gather_overlap'] = overlaps[key]
 
 
-def _add_craft_gather_pair(snapshot, craft, gather, rows):
+def _craft_gather_pair(snapshot, craft, gather, rows):
     from ..craft_jobs import permits_locked_outputs
 
     cr, gr = rows.get(craft.id), rows.get(gather.id)
     if not isinstance(cr, dict) or not isinstance(gr, dict):
         return
     start = cr.get('craft_start_evidence')
-    raw, gather_start = gr.get('raw_prerequisite'), gr.get('gather_start_evidence')
-    if not all(isinstance(value, dict) for value in (start, raw, gather_start)):
+    if not current_craft_evidence(snapshot.tick, start, (craft.materials or {}).get('work_intent')):
         return
     cs, gs = craft.steps[0], gather.steps[0]
     outputs = start.get('expected_products_after_native_verification')
-    gp = raw.get('planner_item_path')
     target = cr.get('local_target')
     if (not _current_overlap_craft(snapshot, craft, cr)
-            or gr.get('work_scope') != 'immediate'
             or any(row.get('unknowns') != []
-            or type(row.get('urgency')) is not int or row['urgency'] != 0
-            or row.get('research_deadline_tick') is not None for row in (cr, gr))
-            or not isinstance(target, dict) or target != gr.get('local_target')
-            or not isinstance(target.get('item'), str) or not target['item']
-            or any(value.get('observed_tick') != snapshot.tick
-                   for value in (start, raw, gather_start))
-            or not isinstance(gp, list) or not 2 <= len(gp) <= 32
-            or gp[0] != target['item']
-            or gp[-1] != (gs.parameters or {}).get('resource')
-            or cs.effect != 'craft_job_complete' or gs.effect != 'inventory'
-            or not isinstance((cs.parameters or {}).get('receipt'), str)
-            or not cs.parameters['receipt']
+                   or type(row.get('urgency')) is not int or row['urgency'] != 0
+                   or row.get('research_deadline_tick') is not None for row in (cr, gr))
+            or target != gr.get('local_target')
+            or cs.effect != 'craft_job_complete'
+            or not _craft_job_available(snapshot.factory, (cs.parameters or {}).get('receipt'))
             or start.get('native_recipe') != (cs.parameters or {}).get('recipe')
             or not all(start.get(key) is True for key in (
                 'input_costs_match_native_recipe', 'inputs_in_inventory_now',
@@ -4218,18 +4403,13 @@ def _add_craft_gather_pair(snapshot, craft, gather, rows):
                 'native_receipt_required_for_completion'))
             or not isinstance(outputs, dict) or len(outputs) != 1 or cs.item not in outputs
             or any(type(count) is not int or count <= 0 for count in outputs.values())
-            or not cs.costs or gs.costs
-            or set(cs.costs) & set(outputs)
+            or not cs.costs or set(cs.costs) & set(outputs)
             or not all(type(count) is int and count > 0
-                       and snapshot.inventory.get(item, 0) >= count
-                       for item, count in cs.costs.items())
-            or gather_start.get('resource_in_current_observation') is not True
-            or gather_start.get('fair_target_identity_observed') is not True
-            or gather_start.get('session_id') != snapshot.session_id
-            or gather_start.get('target_inventory_after_this_step') != gs.threshold
+                       and type(snapshot.inventory.get(item)) is int
+                       and snapshot.inventory[item] >= count for item, count in cs.costs.items())
             or not permits_locked_outputs(gs, set(outputs))):
         return
-    cr['independent_gather_overlap'] = {
+    return {
         'observed_tick': snapshot.tick,
         'session_id': snapshot.session_id,
         'basis': 'current_craft_start_and_independent_raw_gather_output_lock',
@@ -4264,7 +4444,27 @@ def _current_overlap_craft(snapshot, craft, row):
     step = craft.steps[0]
     if row.get('work_scope') == 'immediate' and isinstance(dependency, dict):
         path = dependency.get('planner_item_path')
-        return (dependency.get('observed_tick') == snapshot.tick
+        if 'intermediate_craft_actor' in row or snapshot.world_kind == 'fle':
+            demand = row.get('craft_recipe_demand')
+            if not (current_craft_evidence(snapshot.tick, demand)
+                    and demand.get('session_id') == snapshot.session_id
+                    and demand.get('planner_item_path') == path):
+                # A missing producer is not an ingredient. Only the builder's
+                # construction proof for this same craft can replace demand.
+                proof = row.get('machine_construction_prerequisite')
+                if (not isinstance(proof, dict)
+                        or proof.get('basis') != 'current_catalog_input_edges_and_observed_missing_machine'
+                        or type(proof.get('observed_tick')) is not int
+                        or proof['observed_tick'] != snapshot.tick
+                        or proof.get('session_id') != snapshot.session_id
+                        or proof.get('local_target') != local
+                        or proof.get('planner_item_path') != path
+                        or proof.get('step') != craft.to_dict()['steps'][0]
+                        or proof.get('start_evidence') != start
+                        or not _current_construction_edges(proof, path, snapshot.inventory, snapshot.factory)):
+                    return False
+        return (current_craft_evidence(snapshot.tick, (craft.materials or {}).get('craft_dependency'),
+                                       dependency)
                 and isinstance(path, list) and 2 <= len(path) <= 32
                 and path[0] == local.get('item') and path[-1] == step.item)
     if row.get('work_scope') != 'lookahead' or not isinstance(bill, dict):
@@ -4470,6 +4670,9 @@ def candidate_target_objective(plan, row, tick, goal, *, allow_power_promotion=F
 
 def scheduling_context(snapshot, catalog, plans, goal: str) -> dict:
     evidence = candidate_evidence(snapshot, catalog, plans)
+    intermediate_crafts = [plan for plan in plans if intermediate_craft_job(plan)]
+    for plan in intermediate_crafts:
+        evidence[plan.id]['intermediate_craft_actor'] = deepcopy(snapshot.factory.get('craft_job_actor'))
     add_craft_overlap_evidence(snapshot, plans, evidence)
     add_current_raw_bill_evidence(snapshot, catalog, plans, evidence)
     primary = (plans[0].materials or {}).get('local_objective') if plans else None
@@ -4561,7 +4764,8 @@ def scheduling_context(snapshot, catalog, plans, goal: str) -> dict:
         },
         'candidate_evidence': evidence,
         'deterministic_ranking': sorted(evidence, key=lambda key: ranking_key(evidence[key])),
-        'selection_contract': {'schema': 1, 'observed_tick': snapshot.tick,
+        'selection_contract': {**({'intermediate_craft_binding': 1} if intermediate_crafts else {}),
+                               'schema': 1, 'observed_tick': snapshot.tick,
                                'power_intent_scope': 1,
                                **({'candidate_objective_binding': 5} if scoped_frontier else {}),
                                'heuristics_are_not_native_timing_measurements': True},
