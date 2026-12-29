@@ -1997,23 +1997,28 @@ class HierarchicalLoop(AgentLoop):
     def _async_validate_saved_response(self, record: dict, wal_record) -> None:
         """Revalidate a response receipt before cancellation or crash reconciliation consumes it."""
         lease = self._async_lease_from_record(record)
+        def validate(result):
+            if (result.identity != lease.request_identity
+                    or result.requested_model != record["provider"]["model_id"]
+                    or result.request_payload_sha256 != record["provider"]["payload_sha256"]):
+                raise ValueError("Archived async response identity or payload binding changed")
+            from .judgments import InvalidJudgment, validate_answers
+
+            try:
+                validate_answers(
+                    record["selector"]["questions"], _json_mutable(result.answers),
+                    quantum=getattr(self._async_provider_client, "answer_quantum", 0))
+            except InvalidJudgment as error:
+                raise ValueError("Archived async response no longer satisfies its exact questions") from error
+
         if wal_record.state == "consumed":
-            from dataclasses import replace
-
-            wal_record = replace(wal_record, state="response_received")
-        result = lease.recover_result(wal_record)
-        if (result.identity != lease.request_identity
-                or result.requested_model != record["provider"]["model_id"]
-                or result.request_payload_sha256 != record["provider"]["payload_sha256"]):
-            raise ValueError("Archived async response identity or payload binding changed")
-        from .judgments import InvalidJudgment, validate_answers
-
-        try:
-            validate_answers(
-                record["selector"]["questions"], _json_mutable(result.answers),
+            lease.validate_consumed_response(
+                wal_record, expected_model=record["provider"]["model_id"],
+                expected_payload_sha256=record["provider"]["payload_sha256"],
+                questions=record["selector"]["questions"],
                 quantum=getattr(self._async_provider_client, "answer_quantum", 0))
-        except InvalidJudgment as error:
-            raise ValueError("Archived async response no longer satisfies its exact questions") from error
+        else:
+            validate(lease.recover_result(wal_record))
 
     def _async_reconcile_terminal_pointer(self) -> None:
         pointer = self.memory.async_decision if self.memory is not None else None
