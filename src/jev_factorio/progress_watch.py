@@ -119,9 +119,10 @@ def craft_progress(sample, previous, now, *, prior_at=None):
         if count_moved != tick_moved:
             raise ValueError('tracked craft counter and event tick disagree')
         stamp = previous.get('advanced_at')
-        if not _valid_advancement(stamp, previous['finished'],
-                                  previous['last_progress_tick'] - previous['started_tick'],
-                                  now if prior_at is None else prior_at):
+        if ('advanced_at' not in previous
+                or not _valid_advancement(stamp, previous['finished'],
+                                          previous['last_progress_tick'] - previous['started_tick'],
+                                          now if prior_at is None else prior_at)):
             raise _InvalidBaseline('invalid tracked craft progress time')
         result['advanced_at'] = now if count_moved else stamp
     return result
@@ -191,8 +192,9 @@ def research_progress(sample, previous, now, *, prior_at=None):
                 or (sample['progress'] > old_progress and sample['observed_tick'] == old_tick)):
             raise ValueError('tracked research evidence regressed or changed')
         stamp = previous.get('advanced_at')
-        if not _valid_advancement(stamp, old_progress, old_tick,
-                                  now if prior_at is None else prior_at):
+        if ('advanced_at' not in previous
+                or not _valid_advancement(stamp, old_progress, old_tick,
+                                          now if prior_at is None else prior_at)):
             raise _InvalidBaseline('invalid tracked research progress time')
         result['advanced_at'] = now if sample['progress'] > old_progress else stamp
     return result
@@ -257,6 +259,7 @@ def smelting_progress(sample, previous, now, *, prior_at=None):
                 or not progress_tick(row.get('products_finished'))
                 or type(row.get('crafting')) is not bool
                 or row['role'] in seen_old or row['unit_number'] in seen_old
+                or 'advanced_at' not in row
                 or not _valid_advancement(row.get('advanced_at'), row['products_finished'],
                                           old['observed_tick'], now if prior_at is None else prior_at)):
             raise _InvalidBaseline('invalid retained native smelting evidence')
@@ -368,22 +371,33 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
               'research_progress': None, 'smelting_progress': None}
     prior_status = prior.get('status')
     displayed_since = prior.get('blocked_since')
-    if prior_status in ('blocked', 'uncertain', 'crafting', 'researching', 'smelting'):
+    displayed_wait = prior_status in ('blocked', 'uncertain', 'crafting', 'researching', 'smelting')
+    if displayed_wait:
         valid_display = (valid_prior_at and number(displayed_since)
-                         and 0 <= displayed_since <= prior_at)
+                         and 0 <= displayed_since <= reference_at)
     else:
         valid_display = displayed_since is None and (
             'status' not in prior or prior_status in
             ('unknown', 'progressing', 'no_progress', 'stopped', 'completed'))
-    # Older states stored the episode only in the displayed classification.
-    since = prior.get('accepted_blocked_since', displayed_since)
-    if 'accepted_blocked_since' in prior:
-        valid_episode = since is None or (number(since) and reference_at is not None
-                                         and 0 <= since <= reference_at)
+    has_episode = 'accepted_blocked_since' in prior
+    if has_episode or valid_rollback:
+        since = prior.get('accepted_blocked_since')
+        valid_episode = has_episode and (since is None or (
+            number(since) and reference_at is not None and 0 <= since <= reference_at))
+        # A rejected poll can display a wait without accepting its start.
+        if (displayed_wait and valid_display and not prior.get('probe_error')
+                and (not valid_episode or since != displayed_since)):
+            since = displayed_since
+            valid_episode = False
+        elif not valid_episode:
+            since = None
     else:
-        valid_episode = valid_display and (since is None or since <= now or clock_regressed)
-    if not valid_episode:
-        since = None
+        # Older states stored the episode only in the displayed classification.
+        since = displayed_since
+        valid_episode = valid_display and (since is None or (
+            not prior.get('probe_error') and (since <= now or clock_regressed)))
+        if not valid_episode:
+            since = None
     result['accepted_blocked_since'] = since
     if prior and (not valid_prior_at or invalid_stamp or not valid_display or not valid_episode
                   or ('rollback_at' in prior and not valid_rollback)
@@ -493,11 +507,10 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
     elif sample.get('owner_alive') is not True or sample.get('child_alive') is not True:
         result.update(status='stopped', reason='controller process unavailable')
     elif status in ('blocked', 'uncertain'):
-        if since is None or since > now:
-            since = now
+        blocked_since = now if since is None else since
         result.update(status=status, reason=(reason or status)[:180] if valid_reason
                       else 'invalid controller reason',
-                      blocked_since=since, blocked_age_seconds=now - since)
+                      blocked_since=blocked_since, blocked_age_seconds=max(0, now - blocked_since))
         # A policy wait affects the next foreground choice. It does not stop an
         # already admitted native craft whose receipt-bound counter is moving.
         # Native uncertainty and unrelated holds keep their attention priority.
@@ -549,7 +562,9 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
         and all(type(sample.get(key)) is bool for key in ('owner_alive', 'child_alive')))
     valid_probe = valid_controller and not errors
     if valid_probe:
-        result.pop('rollback_at', None)
+        # A continuing wait can still need the earlier clock bound.
+        if since is None or result['blocked_since'] is None:
+            result.pop('rollback_at', None)
         result.pop('native_observed_at', None)
         if prior_tick is None or tick > prior_tick:
             result.pop('rejected_progress_time', None)

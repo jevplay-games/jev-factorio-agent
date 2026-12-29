@@ -141,7 +141,8 @@ def test_oversized_furnace_counter_warns_and_recovers(source, poll, tmp_path, ca
 def test_maximum_furnace_counter_is_valid():
     maximum = {**FURNACE, 'products_finished': 2**53 - 1}
     native = {'force_index': 1, 'observed_tick': 40, 'machines': [maximum]}
-    assert progress_watch.smelting_progress(native, native, NOW, prior_at=NOW)['machines'][0] == {
+    retained = progress_watch.smelting_progress(native, None, NOW)
+    assert progress_watch.smelting_progress(native, retained, NOW)['machines'][0] == {
         **maximum, 'advanced_at': None}
 
 
@@ -1006,13 +1007,115 @@ def test_block_episode_survives_rejected_polls(rejected_probe, expected, poll):
     assert (restarted['blocked_since'], restarted['blocked_age_seconds']) == (922, 0)
 
 
-def test_rejected_block_cannot_start_an_episode(poll):
+@pytest.mark.parametrize('missing_start', [False, True])
+def test_rejected_block_cannot_start_an_episode(missing_start, poll, tmp_path):
     blocked = sample(at=800, checkpoint_status='blocked', reason='low choice confidence')
     rejected = poll({**blocked, 'pending': []}, now=800)
     assert rejected['status'] == 'blocked' and rejected['probe_error']
+    if missing_start:
+        del rejected['accepted_blocked_since']
+        (tmp_path / 'status.json').write_text(json.dumps(rejected))
 
     accepted = poll({**blocked, 'at': 860}, now=860)
     assert (accepted['blocked_since'], accepted['blocked_age_seconds']) == (860, 0)
+    assert bool(accepted['state_error']) is missing_start
+
+
+@pytest.mark.parametrize('status', ['blocked', 'uncertain'])
+def test_wait_keeps_start_until_clock_catches_up(status, poll):
+    waiting = sample(checkpoint_status=status, reason='waiting')
+    assert poll(waiting)['blocked_since'] == NOW
+    poll({**waiting, 'at': NOW + 3}, now=NOW + 3)
+    assert poll(b'null', now=NOW - 10)['rollback_at'] == NOW + 3
+
+    for offset, age in ((-9, 0), (-8, 0), (1, 1), (3, 3), (5, 5)):
+        now = NOW + offset
+        state = poll({**waiting, 'at': now}, now=now)
+        assert not state['probe_error'] and not state['state_error']
+        assert state['status'] == status
+        assert state['blocked_since'] == state['accepted_blocked_since'] == NOW
+        assert state['blocked_age_seconds'] == age
+        assert state.get('rollback_at') == (NOW + 3 if offset < 3 else None)
+
+
+def test_wait_can_end_before_clock_catches_up(poll):
+    blocked = sample(checkpoint_status='blocked', reason='waiting')
+    poll(blocked)
+    poll(b'null', now=NOW - 10)
+    poll({**blocked, 'at': NOW - 9}, now=NOW - 9)
+
+    ended = poll(sample(at=NOW - 8), now=NOW - 8)
+    assert not ended['state_error'] and ended['status'] == 'no_progress'
+    assert ended['blocked_since'] is None and ended['accepted_blocked_since'] is None
+    assert 'rollback_at' not in ended
+    restarted = poll({**blocked, 'at': NOW - 7}, now=NOW - 7)
+    assert (restarted['blocked_since'], restarted['blocked_age_seconds']) == (NOW - 7, 0)
+
+
+@pytest.mark.parametrize('bad_start', [None, [RAW_MARKER], -1, NOW + 1, NOW - 1])
+def test_inconsistent_accepted_wait_warns_and_keeps_displayed_start(
+        bad_start, poll, tmp_path, capsys):
+    blocked = sample(checkpoint_status='blocked', reason='waiting')
+    previous = poll(blocked)
+    previous['accepted_blocked_since'] = bad_start
+    (tmp_path / 'status.json').write_text(json.dumps(previous))
+    capsys.readouterr()
+
+    state = poll({**blocked, 'at': NOW + 30}, now=NOW + 30)
+    assert state['state_error'] and 'stored state' in state['banner']
+    assert state['blocked_since'] == state['accepted_blocked_since'] == NOW
+    assert state['blocked_age_seconds'] == 30
+    assert_visible_warning(state, tmp_path, capsys)
+
+    resumed = poll({**blocked, 'at': NOW + 31}, now=NOW + 31)
+    assert not resumed['state_error'] and resumed['blocked_since'] == NOW
+
+
+@pytest.mark.parametrize('missing_start', [False, True])
+def test_inconsistent_accepted_wait_recovers_future_start_during_rollback(
+        missing_start, poll, tmp_path):
+    blocked = sample(checkpoint_status='blocked', reason='waiting')
+    poll(blocked)
+    poll(b'null', now=NOW - 10)
+    previous = poll({**blocked, 'at': NOW - 9}, now=NOW - 9)
+    if missing_start:
+        del previous['accepted_blocked_since']
+    else:
+        previous['accepted_blocked_since'] = None
+    (tmp_path / 'status.json').write_text(json.dumps(previous))
+
+    state = poll({**blocked, 'at': NOW - 8}, now=NOW - 8)
+    assert state['state_error'] and state['rollback_at'] == NOW
+    assert state['blocked_since'] == state['accepted_blocked_since'] == NOW
+    assert state['blocked_age_seconds'] == 0
+
+
+@native_cases
+def test_missing_native_advancement_time_warns_and_resets_baseline(
+        field, key, current, movement, poll, tmp_path, capsys):
+    blocked = sample(checkpoint_status='blocked', reason='low choice confidence')
+    baseline = poll({**blocked, field: current})
+    retained = baseline[key]
+    assert retained.get('machines', [retained])[0]['advanced_at'] is None
+    assert not poll({**blocked, field: current})['state_error']
+
+    advanced = {**current, **movement, 'observed_tick': 41}
+    previous = poll({**blocked, 'at': NOW + 1, field: advanced}, now=NOW + 1)
+    assert previous['status'] in ('crafting', 'researching', 'smelting')
+    retained = previous[key]
+    del retained.get('machines', [retained])[0]['advanced_at']
+    (tmp_path / 'status.json').write_text(json.dumps(previous))
+    capsys.readouterr()
+
+    state = poll({**blocked, 'at': NOW + 2, field: advanced}, now=NOW + 2)
+    assert state['status'] == 'blocked' and state['state_error']
+    assert not state['probe_error'] and state['last_progress_at'] == 700
+    retained = state[key]
+    assert retained.get('machines', [retained])[0]['advanced_at'] is None
+    assert_visible_warning(state, tmp_path, capsys)
+
+    resumed = poll({**blocked, 'at': NOW + 3, field: advanced}, now=NOW + 3)
+    assert not resumed['state_error'] and resumed['status'] == 'blocked'
 
 
 @native_cases
