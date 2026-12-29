@@ -185,7 +185,7 @@ def test_oversized_native_identity_warns_and_recovers(
     assert state['status'] == 'blocked'
     assert state['progress_tick'] == 80 and state['last_progress_at'] == 700
     if source == 'probe':
-        assert state['probe_error'] == 'invalid probe fields' and state[key] is None
+        assert state['probe_error'] == 'invalid probe fields' and state[key] == previous[key]
     else:
         assert state['state_error'] and not state['probe_error']
         baseline = state[key]
@@ -506,14 +506,14 @@ def test_poll_uses_time_after_probe(monkeypatch, tmp_path):
     ('running', 'unknown'), ('blocked', 'blocked'), ('completed', 'completed'),
 ])
 def test_invalid_owner_phase_cannot_replace_watermark(status, expected, poll):
-    poll(sample(background_craft=CRAFT))
+    previous = poll(sample(background_craft=CRAFT))
     state = poll(sample(owner_phase=[RAW_MARKER], checkpoint_status=status,
                         reason='low choice confidence', progress_tick=999, last_progress_at=NOW,
                         background_craft={**CRAFT, 'finished': 9, 'last_progress_tick': 31}))
     assert state['status'] == expected
     assert state['attention'] is True
     assert state['progress_tick'] == 80
-    assert state['craft_progress'] is None
+    assert state['craft_progress'] == previous['craft_progress']
     assert RAW_MARKER not in json.dumps(state)
     assert poll(sample(progress_tick=81, last_progress_at=NOW))['status'] == 'progressing'
 
@@ -850,11 +850,19 @@ def test_stale_corrupt_native_baseline_warns_and_resets(
 @pytest.mark.parametrize('bad', [
     {'reason': [RAW_MARKER]}, {'native_smelting': {'machines': [RAW_MARKER]}},
     {'pending': [RAW_MARKER]}, {'owner_alive': [RAW_MARKER]},
+    {'last_progress_at': [RAW_MARKER]}, {'progress_tick': [RAW_MARKER]},
+    {'progress_tick': 79}, None,
 ])
 def test_terminal_invalid_fields_warn_visibly_and_recover(terminal, expected, bad, poll, tmp_path, capsys):
     poll(sample())
     capsys.readouterr()
-    state = poll(sample(progress_tick=81, last_progress_at=NOW, **terminal, **bad))
+    probe = sample(progress_tick=81, last_progress_at=NOW, **terminal)
+    if bad is None:
+        probe['progress_tick'] = 80
+        del probe['last_progress_at']
+    else:
+        probe.update(bad)
+    state = poll(probe)
     assert state['status'] == expected
     assert state['progress_tick'] == 80 and state['last_progress_at'] == 700
     assert state['probe_error'] == 'invalid probe fields'
@@ -866,6 +874,19 @@ def test_terminal_invalid_fields_warn_visibly_and_recover(terminal, expected, ba
     assert not recovered['attention']
 
 
+@pytest.mark.parametrize('changes', [
+    {'session_id': 'other'}, {'at': NOW - 31}, {'at': NOW + 3},
+])
+def test_incomplete_terminal_probe_requires_matching_fresh_heartbeat(changes, poll):
+    poll(sample())
+    probe = sample(checkpoint_status='completed', owner_phase='stopped_by_service_owner',
+                   **changes)
+    del probe['last_progress_at']
+    state = poll(probe)
+    assert state['status'] == 'unknown' and state['attention']
+    assert state['progress_tick'] == 80 and state['last_progress_at'] == 700
+
+
 native_cases = pytest.mark.parametrize('field,key,current,movement', [
     ('background_craft', 'craft_progress', CRAFT, {'finished': 9, 'last_progress_tick': 41}),
     ('native_research', 'research_progress',
@@ -875,6 +896,86 @@ native_cases = pytest.mark.parametrize('field,key,current,movement', [
      {'force_index': 1, 'observed_tick': 40, 'machines': [FURNACE]},
      {'machines': [{**FURNACE, 'products_finished': 9}]}),
 ])
+
+
+@pytest.mark.parametrize('field,key,active,observation', [
+    ('background_craft', 'craft_progress', 'crafting',
+     lambda tick, count: {**CRAFT, 'observed_tick': tick, 'finished': count,
+                          'last_progress_tick': 30 + count}),
+    ('native_research', 'research_progress', 'researching',
+     lambda tick, count: {'technology': 'automation', 'force_index': 1,
+                          'observed_tick': tick, 'progress': count / 100}),
+    ('native_smelting', 'smelting_progress', 'smelting',
+     lambda tick, count: {'force_index': 1, 'observed_tick': tick,
+                          'machines': [{**FURNACE, 'products_finished': count}]}),
+])
+def test_rejected_native_probe_preserves_watermark_over_regressions(
+        field, key, active, observation, poll, tmp_path, capsys):
+    blocked = sample(checkpoint_status='blocked', reason='low choice confidence')
+    poll({**blocked, field: observation(40, 8)})
+    valid = poll({**blocked, 'at': NOW + 1, field: observation(43, 11)}, now=NOW + 1)
+    assert valid['status'] == active and not valid['attention']
+    capsys.readouterr()
+
+    # The rejected poll has a plausible higher counter, which must not be saved.
+    rejected = poll({**blocked, 'at': NOW + 2, 'pending': [RAW_MARKER],
+                     field: observation(51, 14)}, now=NOW + 2)
+    assert rejected['status'] == 'blocked' and rejected['probe_error']
+    assert rejected[key] == valid[key]
+    assert_visible_warning(rejected, tmp_path, capsys)
+    for offset, tick, count in ((3, 44, 9), (4, 45, 10)):
+        state = poll({**blocked, 'at': NOW + offset, field: observation(tick, count)},
+                     now=NOW + offset)
+        assert state['status'] == 'blocked' and state['attention'] and state['probe_error']
+        assert state[key] == valid[key]
+
+    recovered = poll({**blocked, 'at': NOW + 5, field: observation(46, 12)}, now=NOW + 5)
+    assert recovered['status'] == active and not recovered['attention']
+
+
+@pytest.mark.parametrize('rejected_probe', [
+    b'null', {'at': NOW}, {'session_id': 'other'}, {'progress_tick': 79},
+    {'last_progress_at': [RAW_MARKER]}, {'pending': [RAW_MARKER]},
+])
+def test_native_gap_uses_last_accepted_observation(rejected_probe, poll):
+    blocked = sample(checkpoint_status='blocked', reason='low choice confidence')
+    research = {'technology': 'automation', 'force_index': 1, 'observed_tick': 40, 'progress': 0.2}
+    original = poll({**blocked, 'native_research': research})
+    for offset in (60, 119):
+        now = NOW + offset
+        probe = rejected_probe if isinstance(rejected_probe, bytes) else {
+            **blocked, 'at': now, **rejected_probe}
+        rejected = poll(probe, now=now)
+        assert rejected['research_progress'] == original['research_progress']
+
+    probe = {**blocked, 'at': NOW + 120,
+             'native_research': {**research, 'observed_tick': 41, 'progress': 0.3}}
+    rebased = poll(probe, now=NOW + 120)
+    assert rebased['status'] == 'blocked' and rebased['attention']
+    assert not rebased['probe_error'] and rebased['research_progress']['advanced_at'] is None
+    assert rebased['research_progress']['observed_tick'] == 41
+    recovered = poll({**probe, 'at': NOW + 121, 'native_research': {
+        **research, 'observed_tick': 42, 'progress': 0.4}}, now=NOW + 121)
+    assert recovered['status'] == 'researching' and not recovered['attention']
+
+
+def test_invalid_saved_native_observation_time_cannot_credit_advancement(poll, tmp_path, capsys):
+    research = {'technology': 'automation', 'force_index': 1, 'observed_tick': 40, 'progress': 0.2}
+    poll(sample(native_research=research))
+    previous = poll(sample(at=NOW + 1, pending=[]), now=NOW + 1)
+    previous['native_observed_at'] = RAW_MARKER
+    (tmp_path / 'status.json').write_text(json.dumps(previous))
+    capsys.readouterr()
+
+    blocked = sample(checkpoint_status='blocked', reason='low choice confidence', at=NOW + 2,
+                     native_research={**research, 'observed_tick': 41, 'progress': 0.3})
+    state = poll(blocked, now=NOW + 2)
+    assert state['status'] == 'blocked' and state['state_error']
+    assert state['research_progress']['advanced_at'] is None
+    assert_visible_warning(state, tmp_path, capsys)
+    recovered = poll({**blocked, 'at': NOW + 3, 'native_research': {
+        **research, 'observed_tick': 42, 'progress': 0.4}}, now=NOW + 3)
+    assert recovered['status'] == 'researching' and not recovered['attention']
 
 
 @native_cases
@@ -898,7 +999,7 @@ def test_oversized_observation_tick_preserves_block_and_recovers(
     else:
         corrupt = {**advanced, 'observed_tick': 2**53}
         state = poll({**blocked, 'progress_tick': 999, field: corrupt})
-        assert state['probe_error'] and state[key] is None
+        assert state['probe_error'] and state[key] == previous[key]
         assert state['progress_tick'] == 80 and state['last_progress_at'] == 700
     assert state['status'] == 'blocked'
     assert_visible_warning(state, tmp_path, capsys)

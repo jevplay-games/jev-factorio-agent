@@ -58,9 +58,11 @@ It preserves the blocked episode and completed-action age. A frozen counter,
 missing observation or stopped research restores the ordinary warning. Native
 uncertainty, unrelated holds, process stops and completion still take priority.
 This evidence grants no gameplay retry or research-completion credit.
-An observer gap as long as the stall interval resets the craft/research baseline:
-a larger counter after that gap cannot prove that the work happened recently.
-The original foreground-wait and completed-action timestamps are retained.
+Rejected polls preserve the last valid native observations. A gap as long as the
+stall interval starts a new baseline for craft, research and smelting, measured
+from the last accepted observation. A larger counter after that gap cannot prove
+that the work happened recently. The original foreground-wait and completed-action
+timestamps are retained.
 
 By default, sample every 15 seconds, label heartbeats older than 30 seconds
 unknown, and flag 120 seconds without verified useful progress. Policy waits
@@ -92,7 +94,11 @@ The monitor writes atomic `status.json` and a transition journal capped at
 approximately four MiB with three rotated backups. It preserves progress age
 and the observed blocked episode across monitor restarts. Repeated historical
 ticks cannot become fresh because an owner rewrites their timestamp. Missing
-identity, stale heartbeat, regressed progress or a regressed clock is unknown.
+identity, stale heartbeat or a regressed clock is unknown. Invalid or regressed
+verified progress fields also yield unknown unless a fresh probe for the
+expected campaign explicitly reports completion or a service-owner stop. The
+monitor reports that status with a warning and retains the verified progress
+watermark.
 A separate monitor lock prevents two instances sharing the same state directory.
 
 The public `atomic_json()` and `run_once()` library APIs work on Windows and

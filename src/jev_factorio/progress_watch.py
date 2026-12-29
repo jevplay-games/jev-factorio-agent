@@ -386,15 +386,26 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
     native_fields = (('background_craft', 'craft_progress', craft_progress),
                      ('native_research', 'research_progress', research_progress),
                      ('native_smelting', 'smelting_progress', smelting_progress))
+    # Rejected polls keep the last accepted native observation time. Older
+    # states and accepted polls use the monitor poll time itself.
+    native_at = prior.get('native_observed_at', prior_at)
+    valid_native_at = number(native_at) and native_at >= 0
+    if 'native_observed_at' in prior and not valid_native_at:
+        result['state_error'] = 'Jev warning: invalid stored state'
     invalid_baselines = set()
     for _, key, project in native_fields:
         retained = prior.get(key)
-        if retained is not None:
-            try:
-                project(retained, retained, now, prior_at=prior_at)
-            except ValueError:
-                invalid_baselines.add(key)
-                result['state_error'] = 'Jev warning: invalid stored state'
+        if retained is None:
+            continue
+        try:
+            baseline = project(retained, retained, native_at)
+        except ValueError:
+            invalid_baselines.add(key)
+            result['state_error'] = 'Jev warning: invalid stored state'
+            continue
+        if valid_native_at:
+            result[key] = baseline
+            result['native_observed_at'] = native_at
     if valid_prior_at and now + 2 < prior_at:
         result['reason'] = clock_reason
         return result
@@ -404,13 +415,25 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
     if not number(at) or not 0 <= at <= now + 2 or now - at > heartbeat_seconds:
         result['reason'] = 'stale or invalid controller heartbeat'
         return result
+    status, phase = sample.get('checkpoint_status'), sample.get('owner_phase')
+    status = status if isinstance(status, str) else None
+    terminal = {}
+    if phase == 'stopped_by_service_owner':
+        terminal = {'status': 'stopped', 'reason': 'stopped by service owner'}
+    elif status == 'completed':
+        terminal = {'status': 'completed', 'reason': 'campaign completed'}
+
     tick, stamp = sample.get('progress_tick'), sample.get('last_progress_at')
+    progress_error = None
     if (not progress_tick(tick) or 'last_progress_at' not in sample
             or (stamp is not None and (not number(stamp) or not 0 <= stamp <= now + 2))):
-        result['reason'] = 'invalid progress evidence'
-        return result
-    if prior_tick is not None and tick < prior_tick:
-        result['reason'] = 'verified progress tick regressed'
+        progress_error = 'invalid progress evidence'
+    elif prior_tick is not None and tick < prior_tick:
+        progress_error = 'verified progress tick regressed'
+    if progress_error:
+        result['reason'] = progress_error
+        if terminal:
+            result.update(terminal, probe_error='invalid probe fields')
         return result
     # A repeated historical tick cannot be made fresh by a rewritten timestamp.
     if prior_tick == tick and (prior_stamp is not None or rejected_stamp):
@@ -420,43 +443,38 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
     result['pending'] = sample.get('pending') is True
     # After a long observer gap, a larger counter only proves work occurred
     # sometime during that gap. Establish a fresh baseline before crediting it.
-    continuous_sample = valid_prior_at and 0 <= now - prior_at < stall_seconds
+    continuous_sample = valid_native_at and 0 <= now - native_at < stall_seconds
     valid_pending = 'pending' not in sample or type(sample['pending']) is bool
     errors = [] if valid_pending else ['invalid pending flag']
     baseline_error = None
-    resets = {}
+    current_native = {}
     for field, key, project in native_fields:
         current = sample.get(field)
-        retained = prior.get(key)
         try:
             if key in invalid_baselines:
                 raise _InvalidBaseline('invalid retained native progress evidence')
-            result[key] = project(current, retained if continuous_sample else None,
-                                  now, prior_at=prior_at)
+            current_native[key] = project(current, result[key] if continuous_sample else None,
+                                          now, prior_at=native_at)
         except _InvalidBaseline as error:
             result['state_error'] = 'Jev warning: invalid stored state'
             baseline_error = str(error)
             try:
-                resets[key] = project(current, None, now)
+                current_native[key] = project(current, None, now)
             except ValueError as probe_error:
                 errors.append(str(probe_error))
         except ValueError as error:
             errors.append(str(error))
-    craft_stamp = (result['craft_progress'] or {}).get('advanced_at')
-    research_stamp = (result['research_progress'] or {}).get('advanced_at')
-    smelting = result['smelting_progress']
+    craft_stamp = (current_native.get('craft_progress') or {}).get('advanced_at')
+    research_stamp = (current_native.get('research_progress') or {}).get('advanced_at')
+    smelting = current_native.get('smelting_progress')
     advancing_furnaces = [row for row in (smelting or {}).get('machines', [])
         if row['crafting'] and number(row['advanced_at'])
         and now - row['advanced_at'] < stall_seconds]
-    status, phase = sample.get('checkpoint_status'), sample.get('owner_phase')
-    status = status if isinstance(status, str) else None
     reason = sample.get('reason')
     valid_phase = 'owner_phase' not in sample or isinstance(phase, str)
     valid_reason = reason is None or isinstance(reason, str)
-    if phase == 'stopped_by_service_owner':
-        result.update(status='stopped', reason='stopped by service owner', attention=False)
-    elif status == 'completed':
-        result.update(status='completed', reason='campaign completed', attention=False)
+    if terminal:
+        result.update(terminal, attention=False)
     elif sample.get('owner_alive') is not True or sample.get('child_alive') is not True:
         result.update(status='stopped', reason='controller process unavailable')
     elif status in ('blocked', 'uncertain'):
@@ -509,7 +527,7 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
     else:
         result.update(status='progressing', reason='verified useful progress', attention=False)
     # Newly learned receipts may be historical, so retain their supplied
-    # completion time. An invalid probe cannot replace the last usable watermark.
+    # completion time. An invalid probe cannot replace the last usable watermarks.
     valid_controller = (
         valid_phase and valid_pending and valid_reason
         and status in ('running', 'blocked', 'uncertain', 'completed')
@@ -517,16 +535,15 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
     valid_probe = valid_controller and not errors
     if valid_probe:
         result.pop('rollback_at', None)
+        result.pop('native_observed_at', None)
         if prior_tick is None or tick > prior_tick:
             result.pop('rejected_progress_time', None)
         result.update(progress_tick=tick, last_progress_at=stamp,
                       progress_age_seconds=max(0, now - stamp) if stamp is not None else None)
-    if not valid_probe:
+        result.update(current_native)
+    else:
         result['probe_error'] = 'invalid probe fields'
         result['attention'] = True
-        result.update(craft_progress=None, research_progress=None, smelting_progress=None)
-    else:
-        result.update(resets)
     return result
 
 
