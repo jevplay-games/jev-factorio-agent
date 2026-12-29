@@ -622,3 +622,46 @@ def test_rollback_reference_can_validate_saved_completion_without_poll_time(poll
     state = poll(sample(last_progress_at=NOW))
     assert state['status'] == 'no_progress' and state['last_progress_at'] == 799
     assert 'rejected_progress_time' not in state
+
+
+@pytest.mark.parametrize('watermark', [
+    {'last_progress_at': 700},
+    {'last_progress_at': None},
+    {'progress_tick': None, 'last_progress_at': 700},
+    {'progress_tick': None, 'last_progress_at': 0},
+])
+def test_missing_or_unpaired_stored_tick_warns_once(watermark, poll, tmp_path, capsys):
+    (tmp_path / 'status.json').write_text(json.dumps({
+        'session_id': 'campaign', 'at': NOW - 1, **watermark,
+    }))
+    recent = sample(last_progress_at=NOW)
+    state = poll(recent)
+    assert state['state_error'] and 'stored state' in state['banner']
+    assert_visible_warning(state, tmp_path, capsys)
+    assert state['progress_tick'] == 80 and state['last_progress_at'] == NOW
+    recovered = poll(recent)
+    assert recovered['status'] == 'progressing'
+    assert not recovered['state_error'] and not recovered['attention']
+
+
+def test_explicit_null_watermark_and_probe_time_are_valid(poll):
+    empty = poll(b'null')
+    assert empty['progress_tick'] is None and empty['last_progress_at'] is None
+    first = poll(sample(last_progress_at=None))
+    assert first['status'] == 'no_progress' and not first['state_error']
+    assert first['progress_tick'] == 80 and first['last_progress_at'] is None
+    assert poll(sample(last_progress_at=NOW))['status'] == 'progressing'
+
+
+def test_missing_probe_time_cannot_replace_watermark(poll, tmp_path, capsys):
+    poll(sample())
+    capsys.readouterr()
+    incomplete = sample(progress_tick=999)
+    del incomplete['last_progress_at']
+    state = poll(incomplete)
+    assert state['status'] == 'unknown' and state['reason'] == 'invalid progress evidence'
+    assert state['progress_tick'] == 80 and state['last_progress_at'] == 700
+    assert_visible_warning(state, tmp_path, capsys)
+    recovered = poll(sample(progress_tick=81, last_progress_at=NOW))
+    assert recovered['status'] == 'progressing' and not recovered['attention']
+    assert recovered['progress_tick'] == 81 and recovered['last_progress_at'] == NOW

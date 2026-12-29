@@ -317,6 +317,9 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
     prior_at = prior.get('at')
     valid_prior_at = number(prior_at) and prior_at >= 0
     prior_tick, prior_stamp = prior.get('progress_tick'), prior.get('last_progress_at')
+    # A poll before any verified work writes two explicit nulls.
+    empty_watermark = ('progress_tick' in prior and 'last_progress_at' in prior
+                       and prior_tick is None and prior_stamp is None)
     prior_tick = prior_tick if counter(prior_tick) else None
     clock_reason = 'monitor clock regressed'
     # The first rollback can leave a previously observed completion in the
@@ -348,7 +351,7 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
               'research_progress': None, 'smelting_progress': None}
     if prior and (not valid_prior_at or invalid_stamp
                   or ('rollback_at' in prior and not valid_rollback)
-                  or (prior.get('progress_tick') is not None and prior_tick is None)
+                  or (prior_tick is None and not empty_watermark)
                   or type(rejected) is not bool):
         result['state_error'] = 'Jev warning: invalid stored state'
     if future_prior_stamp:
@@ -365,8 +368,8 @@ def classify(sample, previous, now, session_id, *, heartbeat_seconds=30,
         result['reason'] = 'stale or invalid controller heartbeat'
         return result
     tick, stamp = sample.get('progress_tick'), sample.get('last_progress_at')
-    if not counter(tick) or (stamp is not None and (
-            not number(stamp) or stamp < 0 or stamp > now + 2)):
+    if (not counter(tick) or 'last_progress_at' not in sample
+            or (stamp is not None and (not number(stamp) or not 0 <= stamp <= now + 2))):
         result['reason'] = 'invalid progress evidence'
         return result
     if prior_tick is not None and tick < prior_tick:
