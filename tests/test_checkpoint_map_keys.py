@@ -1,11 +1,49 @@
 """Checkpoint snapshots reject nested mapping keys JSON would coerce."""
 
+import json
 import os
 from collections import OrderedDict
 
 import pytest
 
 from jev_factorio.memory import CampaignMemory
+
+
+class StringKey(str):
+    pass
+
+
+@pytest.mark.parametrize('location', ['history', 'reservations'])
+@pytest.mark.parametrize('cached', [False, True], ids=['initial', 'cached'])
+def test_string_subclass_keys_save_and_reuse(tmp_path, location, cached):
+    path = tmp_path / 'state.json'
+    memory = CampaignMemory('session', 'rocket_launch')
+    if location == 'history':
+        mapping = {'name': 'value'}
+        memory.history = [{'kind': 'checkpoint_test', 'details': mapping}]
+    else:
+        mapping = {'name': 1.0}
+        memory.reservations = {'owner': mapping}
+    if cached:
+        memory.save(path)
+        original = path.read_bytes()
+    mapping[StringKey('name')] = mapping.pop('name')
+
+    memory.save(path)
+    assert memory._checkpoint_metrics['status'] == ('unchanged' if cached else 'written')
+    payload = path.read_bytes()
+    if cached:
+        assert payload == original
+    data = json.loads(payload)
+    assert (data['history'][0]['details'] if location == 'history'
+            else data['reservations']['owner']) == mapping
+    restored = CampaignMemory.load(path, 'session', 'rocket_launch')
+    assert restored.history == memory.history
+    assert restored.reservations == memory.reservations
+
+    memory.save(path)
+    assert memory._checkpoint_metrics['status'] == 'unchanged'
+    assert path.read_bytes() == payload
 
 
 @pytest.mark.parametrize('key', [7, True, None], ids=['integer', 'boolean', 'null'])
