@@ -7,7 +7,13 @@ Catalog recipe energy and machine speed contribute to an explicitly conservative
 serial estimate. Travel, gathering, service time, and safety margin are declared
 policy heuristics in `planning/scheduling.py`, not measured engine constants.
 Unknown locations or unsupported production produce an unknown lead estimate,
-not a zero-time forecast. The existing low-stock trigger remains available.
+not a zero-time forecast. With a positive refill amount and no usable lead,
+the lab's stock coverage can still be known, but the refill deadline is unknown:
+coverage alone does not establish spare time for optional service or fuel reserve.
+Low-stock and early refill triggers still apply. Carried packs or a valid opted-in
+measured lead can provide a usable estimate; when no refill is needed the zero
+lead remains valid. Unknown deadlines sort conservatively and do not create a
+future polling deadline; the bounded research heartbeat still applies.
 
 Each pack row records available and remaining stock, estimated coverage and lead
 time, refill deadline, whether refill is due, and the estimate basis. The active

@@ -12,6 +12,7 @@ from importlib.resources import files
 
 from ..memory import load_checkpoint
 from .native_attachment import (
+    migration_base_assets,
     CALLBACKS_EXPR, EXPANDED_OBSERVATION_ASSET, EXPANDED_OBSERVATION_PROFILE,
     EXPANDED_OBSERVATION_SHA256, LEGACY_OBSERVATION_PROFILE,
     LEGACY_OBSERVATION_SHA256, NATIVE_SCHEMA, PINNED_ASSETS,
@@ -34,10 +35,7 @@ def _manifest(attachment: dict) -> dict:
             or modules.get('connector_ownership') is not False
             or modules.get('successors') is not False):
         raise RuntimeError('Expanded observer requires exact v2 installation')
-    expected = {name: (LEGACY_OBSERVATION_SHA256 if name == 'observation_v2'
-                       else PINNED_ASSETS[name])
-                for name, enabled in modules.items()
-                if enabled and name in PINNED_ASSETS}
+    expected = migration_base_assets(modules, native, LEGACY_OBSERVATION_SHA256)
     if native.get('assets') != expected:
         raise RuntimeError('Installed v2 assets require reconciliation')
     return {**native, 'profile': EXPANDED_OBSERVATION_PROFILE,

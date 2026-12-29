@@ -81,10 +81,12 @@ local function deterministic(e,item,kind)
         "Unsupported variable/productive recipe")
     local modules=e.get_module_inventory()
     assert(not modules or modules.is_empty(),"Module accounting unsupported")
-    local required=nil
+    local required,seen=nil,{}
     assert(#recipe.ingredients<=32,"Solid ingredient count exceeds bound")
     for _,entry in pairs(recipe.ingredients) do
-        assert(entry.type=="item" and int(entry.amount) and entry.amount>0,"Unsupported recipe ingredient")
+        assert(entry.type=="item" and type(entry.name)=="string" and int(entry.amount) and entry.amount>0
+            and not seen[entry.name],"Unsupported recipe ingredient")
+        seen[entry.name]=true
         if entry.name==item then required=entry.amount end
     end
     assert(kind~="output" or product.name==item,"Wrong source product")

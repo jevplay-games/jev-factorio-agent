@@ -57,8 +57,12 @@ Existing corruption, chain, replay and checkpoint failure coverage remains requi
 The benchmark executes actual synchronous writers on a temporary local filesystem
 with deterministic clocks/identities solely inside that offline fixture. Both arms
 produce identical manifest/event/seal bytes and retain the same sync barriers. It
-reports payload serialization counts, file/directory sync counts, bytes and CPU/wall
-distributions. It is not a Factorio/native filesystem latency or throughput claim.
+compares the ordered file and directory sync observations separately for setup,
+each event and completion. Independent verification and exact artifact equality are
+mandatory, including under optimized Python. Verification runs outside writer
+instrumentation. It reports those sequences, payload serialization counts,
+file/directory sync counts, bytes and CPU/wall distributions. It is not a
+Factorio/native filesystem latency or throughput claim.
 
 ## Remaining delivery/native evidence
 

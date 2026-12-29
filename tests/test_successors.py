@@ -285,3 +285,14 @@ def test_live_iron_claim_requires_direct_plate_debit(recipe, quantity, valid):
     else:
         with pytest.raises(ValueError, match='craft witness'):
             successors.sources(state)
+
+
+def test_successor_frontier_preserves_alias_blocker(tmp_path):
+    state = empty_state()
+    entities = state.factory['entities']
+    entities['alias'] = dict(entities[SOURCE], output={'iron-plate': 2})
+    loop = KIND(Backend(state), policy='deterministic', target='rocket_launch',
+                factory_scheduling='ready-work', checkpoint=str(tmp_path / 'state.json'))
+    loop.memory = loop.memory_type(state.session_id, loop.target, active_goal=loop.target)
+    plans, reason = loop._compile_candidates(state)
+    assert not plans and 'alias' in reason

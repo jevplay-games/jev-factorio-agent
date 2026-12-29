@@ -13,6 +13,7 @@ from uuid import uuid4
 from .iteration_timing import span
 from .preflight_codes import CONNECTION_PREFLIGHT_CODES
 
+MAX_PHASE_EVENTS = 64
 DISPATCH_STAGES = {"dispatch", "entity_lookup", "approach", "transfer_rpc"}
 STAGES = DISPATCH_STAGES | {"observe", "reconcile", "pre_dispatch_observe", "post_dispatch_observe",
                             "selection", "verification", "planning"}
@@ -94,6 +95,32 @@ def phase(stage: str, trace: Trace | None = None) -> Iterator[None]:
             raise
         else:
             trace({**event, "status": "returned", "seconds": time.perf_counter() - start})
+
+
+def trim_phases(events: list[dict]) -> None:
+    """Keep recent complete pairs and open starts in an overflowing step."""
+    starts = {}
+    oldest_pair = None
+    for index, event in enumerate(events):
+        key = event["stage"], event["at_utc"]
+        if event["status"] == "started":
+            starts.setdefault(key, []).append(index)
+        elif starts.get(key):
+            start = starts[key].pop()
+            if oldest_pair is None:
+                oldest_pair = start, index
+        else:
+            # More than 64 simultaneous starts can evict an open phase.
+            # Drop its eventual completion, even if space has since opened.
+            del events[index]
+            return
+    if len(events) > MAX_PHASE_EVENTS:
+        if oldest_pair is None:
+            del events[0]  # All starts are still open.
+        else:
+            start, end = oldest_pair
+            del events[end]
+            del events[start]
 
 
 def fingerprint(step: dict) -> str:
@@ -248,8 +275,14 @@ def make_attempt(session: str, target: str, plan: dict, index: int, pending: dic
 
 
 def _seconds(value: object) -> bool:
-    return (value is None or (type(value) in {int, float}
-                             and math.isfinite(value) and value >= 0))
+    if value is None:
+        return True
+    if type(value) not in {int, float}:
+        return False
+    try:
+        return math.isfinite(value) and value >= 0
+    except OverflowError:
+        return False
 
 
 def _utc(value: object) -> bool:
@@ -266,11 +299,12 @@ def validate_phase(event: dict) -> None:
     if (not isinstance(event, dict)
             or set(event) not in ({"stage", "status", "at_utc", "seconds", "error_code"},
                                   {"stage", "status", "at_utc", "seconds", "error_code", "proof"})
-            or event["stage"] not in STAGES
-            or event["status"] not in {"started", "returned", "failed"}
+            or not isinstance(event["stage"], str) or event["stage"] not in STAGES
+            or not isinstance(event["status"], str) or event["status"] not in {"started", "returned", "failed"}
             or not _utc(event["at_utc"]) or not _seconds(event["seconds"])
             or (event["status"] == "started") != (event["seconds"] is None)
-            or (event["status"] == "failed" and event["error_code"] not in ERROR_CODES)
+            or (event["status"] == "failed" and (not isinstance(event["error_code"], str)
+                                                 or event["error_code"] not in ERROR_CODES))
             or (event["status"] != "failed" and event["error_code"] is not None)):
         raise ValueError("Invalid diagnostic phase")
     has_proof = "proof" in event
@@ -291,7 +325,10 @@ def validate_attempt(attempt: dict, *, finished: bool = False) -> None:
               "receipt", "dispatch_phases", "observation_error"}
     if finished:
         fields |= {"outcome", "finished_tick", "finished_at_utc", "latency_seconds"}
-    if not isinstance(attempt, dict) or set(attempt) != fields:
+    if (not isinstance(attempt, dict)
+            or set(attempt) not in (fields, fields | {'cleared_capital_unpaid'})
+            or ('cleared_capital_unpaid' in attempt
+                and type(attempt['cleared_capital_unpaid']) is not bool)):
         raise ValueError("Invalid attempt fields")
     legacy = attempt["origin"] == "legacy"
     pattern = r"legacy:[0-9a-f]{64}" if legacy else r"[0-9a-f]{32}"

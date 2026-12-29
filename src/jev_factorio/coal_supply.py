@@ -79,7 +79,26 @@ def validate(parameters: dict) -> None:
 
 
 def _number(value, low=0, high=2**53 - 1) -> bool:
-    return type(value) in (int, float) and math.isfinite(value) and low <= value <= high
+    return type(value) in (int, float) and low <= value <= high and math.isfinite(value)
+
+
+def _energy_balance_matches(flow) -> bool:
+    """Reproduce q.sample's binary64 balance, allowing only rounding noise."""
+    initial = float(flow["initial_fuel_joules"])
+    target = float(flow["target_fuel_joules"])
+    delivered = float(flow["delivered_lower"]) + float(flow["manual_inserted"])
+    supplied = delivered * float(flow["fuel_value_joules"])
+    total = initial + supplied
+    balance = total - target
+    if not all(math.isfinite(v) for v in (delivered, supplied, total, balance)):
+        return False
+    expected = max(0.0, balance)
+    burned = flow["burned_lower_joules"]
+    # Never let a tolerance turn zero consumption into positive evidence.
+    if expected == 0 or burned == 0:
+        return expected == burned
+    tolerance = 4 * math.ulp(max(initial, supplied, total, target))
+    return abs(burned - expected) <= tolerance
 
 
 def _bounds(value, center=None, maximum=6):
@@ -195,7 +214,8 @@ def validate_row(row: dict, target: str) -> None:
             or flow["target_unit"] != row["target"]["unit_number"]
             or not flow["first_tick"] <= flow["last_positive_tick"] <= flow["last_tick"]
             or flow["delivered_lower"] > flow["mined"]
-            or flow["burned_lower_joules"] > flow["initial_fuel_joules"] + (flow["mined"] + flow["manual_inserted"])*flow["fuel_value_joules"] + 1):
+            or flow["burned_lower_joules"] > flow["initial_fuel_joules"] + (flow["mined"] + flow["manual_inserted"])*flow["fuel_value_joules"] + 1
+            or not _energy_balance_matches(flow)):
         raise ValueError("Invalid coal source/consumer lower-bound evidence")
 
 
@@ -222,7 +242,7 @@ def sources(snapshot) -> dict:
         raise ValueError("Missing or stale coal supply observation")
     if (set(data) != (base_fields if data["protocol"] == 1 else base_fields | {"admission"})
             or data["session_id"] != snapshot.session_id
-            or not solid.integer(data["tick"]) or data["tick"] != snapshot.tick
+            or not solid.integer(data["tick"]) or not solid.integer(snapshot.tick) or data["tick"] != snapshot.tick
             or any(not solid.integer(data[k], 1) for k in ("actor_index", "surface_index", "force_index"))
             or type(data["committed"]) is not bool or not isinstance(data["sources"], dict)
             or data["reason"] not in REASONS):
@@ -233,7 +253,9 @@ def sources(snapshot) -> dict:
         if (not isinstance(admission, dict)
                 or set(admission) != bound | {"protocol", "qualified", "reason"}
                 or type(admission["protocol"]) is not int or admission["protocol"] != 1
-                or any(admission[key] != data[key] for key in bound)
+                or admission["session_id"] != data["session_id"]
+                or any(type(admission[key]) is not int or admission[key] != data[key]
+                       for key in ("tick", "actor_index", "surface_index", "force_index"))
                 or admission["qualified"] is not False
                 or admission["reason"] != "electric_conversion_and_construction_cost_unknown"):
             raise ValueError("Coal admission evidence is incomplete or unbound")
@@ -241,8 +263,12 @@ def sources(snapshot) -> dict:
     rows = data["sources"]
     if (rows and set(rows) != set(targets)) or (data["committed"] and not rows):
         raise ValueError("Coal bundle lost a configured consumer")
-    epoch = snapshot.factory.get("solid_routes", {})
-    if any(epoch.get(k) != data[k] for k in ("actor_index", "surface_index", "force_index")):
+    epoch = snapshot.factory.get("solid_routes")
+    if (not isinstance(epoch, dict) or "session_id" not in epoch
+            or epoch["session_id"] != data["session_id"]
+            or not solid.integer(epoch.get("tick")) or epoch["tick"] != data["tick"]
+            or any(not solid.integer(epoch.get(k), 1) or epoch[k] != data[k]
+                   for k in ("actor_index", "surface_index", "force_index"))):
         raise ValueError("Coal and solid actor epochs disagree")
     units, receipts, layouts, areas = set(), set(), set(), []
     previous_rows = {}
@@ -308,7 +334,9 @@ def current(row, snapshot) -> bool:
     for name, unit in ((power["pole_role"], power["pole_unit"]), (power["witness_role"], power["witness_unit"])):
         actual = entities.get(name, {})
         if (not isinstance(actual, dict) or type(actual.get("unit_number")) is not int
-                or actual["unit_number"] != unit or actual.get("electric_network_id") != power["network_id"]
+                or actual["unit_number"] != unit
+                or not solid.integer(actual.get("electric_network_id"), 1)
+                or actual["electric_network_id"] != power["network_id"]
                 or any(other != name and isinstance(e, dict) and e.get("unit_number") == unit for other, e in entities.items())):
             return False
     witness = entities[power["witness_role"]]
@@ -458,7 +486,8 @@ def flow_complete(snapshot) -> bool:
             f = row["flow"]; route = route_for(row, snapshot)
             if (not current(row, snapshot) or not row["power"]["energized"] or row["reason"] == "no_power"
                     or row["state"] not in {"ready", "depleted"} or not f or not route
-                    or f["route_layout"] != route["layout"] or not route["topology"]
+                    or route["state"] != "ready" or not route["topology"]
+                    or not binds_solid_flow(route, snapshot)
                     or f["last_tick"] - f["first_tick"] < 120 or f["positive_samples"] < 3
                     or snapshot.tick - f["last_positive_tick"] > solid.MAX_FLOW_IDLE_TICKS
                     or f["delivered_lower"] < 3 or f["burned_lower_joules"] <= 0):

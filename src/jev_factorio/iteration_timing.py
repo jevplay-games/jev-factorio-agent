@@ -46,6 +46,7 @@ class Ledger:
         self.stack: list[dict] = []
         self.valid = self.thread_available
         self.start = self.end = None
+        self.last_sample = None
 
     def read(self):
         try:
@@ -54,6 +55,10 @@ class Ledger:
             value = tuple(clock() for clock in self.clocks)
             if any(type(v) is not int or v < 0 for v in value):
                 raise ValueError('invalid clock')
+            if self.last_sample is not None and any(a < b for a, b in zip(value, self.last_sample)):
+                # The final reading can still start a valid gap.
+                self.valid = False
+            self.last_sample = value
             return value
         except Exception:
             self.valid = False
@@ -145,8 +150,10 @@ def enabled(loop) -> bool:
 
 def _gap(pending: dict, current_start) -> dict:
     end = pending['end']
-    complete = (pending['sleep_valid'] and end is not None and current_start is not None
-                and pending['thread_id'] == threading.get_ident())
+    boundary = pending['sleep_boundary']
+    complete = (pending['sleep_valid'] and end is not None and boundary is not None
+                and current_start is not None and pending['thread_id'] == threading.get_ident()
+                and all(now >= previous for now, previous in zip(current_start, boundary)))
     totals = dict(zip(CLOCKS, (b - a for a, b in zip(end, current_start)))) if complete else None
     sleep = pending['sleep_ns']
     if complete:
@@ -187,7 +194,8 @@ def profiled_iteration(method):
             _CURRENT.reset(token)
             self._timing_pending = {'summary': ledger.snapshot(index, status), 'end': ledger.end,
                 'clocks': ledger.clocks, 'thread_id': ledger.thread_id, 'sleep_ns': dict.fromkeys(CLOCKS, 0),
-                'sleep_valid': True, 'sleep_calls': 0, 'sleep_failed': 0, 'requested_sleep_ns': 0}
+                'sleep_boundary': ledger.end, 'sleep_valid': True, 'sleep_calls': 0,
+                'sleep_failed': 0, 'requested_sleep_ns': 0}
     return wrapped
 
 
@@ -195,6 +203,21 @@ def previous_timing(loop) -> dict | None:
     """The current record carries a completed prior cycle, never a guessed tail."""
     value = getattr(loop, '_timing_previous', None)
     return deepcopy(value) if value is not None else None
+
+
+def record_requested_sleep(pending: dict, delay: float) -> None:
+    """Accumulate bounded nanoseconds, or retain None when the total is unknown."""
+    total = pending['requested_sleep_ns']
+    if total is None:
+        return
+    try:
+        requested = round(delay * 1e9)
+        if delay < 0 or requested < 0 or total + requested > 2**63 - 1:
+            raise ValueError('unrepresentable requested sleep')
+    except (ValueError, OverflowError, TypeError):
+        pending['requested_sleep_ns'] = None
+    else:
+        pending['requested_sleep_ns'] = total + requested
 
 
 def loop_sleep(loop, delay: float, operation: Callable[[], object]):
@@ -207,6 +230,10 @@ def loop_sleep(loop, delay: float, operation: Callable[[], object]):
                 raise ValueError('Timing crossed Python threads')
             value = tuple(clock() for clock in pending['clocks'])
             if any(type(v) is not int or v < 0 for v in value): raise ValueError('invalid clock')
+            boundary = pending['sleep_boundary']
+            if boundary is None or any(now < previous for now, previous in zip(value, boundary)):
+                pending['sleep_valid'] = False
+            pending['sleep_boundary'] = value
             return value
         except Exception:
             pending['sleep_valid'] = False
@@ -222,10 +249,7 @@ def loop_sleep(loop, delay: float, operation: Callable[[], object]):
         end = read()
         pending['sleep_calls'] += 1
         pending['sleep_failed'] += int(failed)
-        try:
-            pending['requested_sleep_ns'] += round(delay * 1e9)
-        except (ValueError, OverflowError, TypeError):
-            pending['sleep_valid'] = False
+        record_requested_sleep(pending, delay)
         if start is not None and end is not None:
             values = [b - a for a, b in zip(start, end)]
             if any(v < 0 for v in values) or pending['end'] is None or any(a < b for a, b in zip(start, pending['end'])):
@@ -235,7 +259,7 @@ def loop_sleep(loop, delay: float, operation: Callable[[], object]):
 
 
 def validate_timing(value: object) -> dict:
-    """Validate the fixed numeric report shape; never echo arbitrary values."""
+    """Validate the report; requested sleep may be unknown when unrepresentable."""
     fields = {'schema','iteration_index','status','clock','cpu_clock','thread_clock',
               'partition_complete','totals_ns','phases','native_io','scope','inclusive_values_are_not_additive','gap'}
     if not isinstance(value, dict) or set(value) != fields:
@@ -255,6 +279,8 @@ def validate_timing(value: object) -> dict:
     requests=value['native_io']['command_calls']+value['native_io']['batch_calls']
     if any(value['native_io'][k]>requests for k in ('failed_calls','unknown_request_size_calls','unknown_response_size_calls')):
         raise ValueError('Invalid native operation counts')
+    if not requests and any(value['native_io'][k] for k in ('request_bytes', 'response_bytes')):
+        raise ValueError('Native bytes without operations')
     if value['partition_complete']:
         if value['thread_clock'] != 'thread_time_ns':
             raise ValueError('Thread clock unavailable')
@@ -269,6 +295,14 @@ def validate_timing(value: object) -> dict:
                 raise ValueError('Invalid timing nesting')
         if 'iteration' not in phases or phases['iteration']['calls'] != 1:
             raise ValueError('Missing iteration root')
+        if phases['iteration']['failed'] != int(value['status'] == 'error'):
+            raise ValueError('Iteration root outcome does not match status')
+        native_rows = [phases.get(name, {'calls': 0, 'failed': 0})
+                       for name in ('native_command', 'native_batch')]
+        if (any(row['calls'] != value['native_io'][key]
+                for row, key in zip(native_rows, ('command_calls', 'batch_calls')))
+                or sum(row['failed'] for row in native_rows) != value['native_io']['failed_calls']):
+            raise ValueError('Native operations do not reconcile')
         for clock,total in value['totals_ns'].items():
             if phases['iteration'][clock+'_inclusive_ns'] != total:
                 raise ValueError('Invalid iteration root total')
@@ -281,10 +315,16 @@ def validate_timing(value: object) -> dict:
     if (not isinstance(gap,dict) or set(gap)!=gap_keys or type(gap['complete']) is not bool
             or gap['scope']!='previous_decorated_step_end_to_current_decorated_step_start'):
         raise ValueError('Invalid timing gap')
-    numeric({k:gap[k] for k in ('sleep_calls','sleep_failed','requested_sleep_ns')}, ('sleep_calls','sleep_failed','requested_sleep_ns'))
+    numeric({k:gap[k] for k in ('sleep_calls','sleep_failed')}, ('sleep_calls','sleep_failed'))
+    if gap['requested_sleep_ns'] is not None:
+        numeric({'requested_sleep_ns': gap['requested_sleep_ns']}, ('requested_sleep_ns',))
     if gap['sleep_failed']>gap['sleep_calls']:raise ValueError('Invalid sleep counters')
+    if gap['sleep_calls'] == 0 and gap['requested_sleep_ns'] != 0:
+        raise ValueError('Sleep requested without a call')
     if gap['complete']:
         for key in ('total_ns','intentional_sleep_ns','other_gap_ns'):numeric(gap[key],CLOCKS)
+        if gap['sleep_calls'] == 0 and any(gap['intentional_sleep_ns'][c] for c in CLOCKS):
+            raise ValueError('Measured sleep without a call')
         if any(gap['total_ns'][c] != gap['intentional_sleep_ns'][c]+gap['other_gap_ns'][c] for c in CLOCKS):
             raise ValueError('Timing gap does not reconcile')
     elif any(gap[key] is not None for key in ('total_ns','intentional_sleep_ns','other_gap_ns')):

@@ -12,7 +12,7 @@ import math
 from copy import deepcopy
 from dataclasses import replace
 
-from .economics import MAX_PRODUCT_HORIZON, RECURRING, remaining_products, solid_recipe
+from .economics import MAX_PRODUCT_HORIZON, RECURRING, solid_recipe
 
 MARKER = 'capital_investment'
 STAGES = {'kit', 'build', 'configure', 'supply', 'verify'}
@@ -132,7 +132,8 @@ def validate_spec(spec, catalog=None, researched=None):
 
 
 def validate_state(state, last_tick):
-    if not isinstance(state, dict) or set(state) != STATE_FIELDS:
+    if (not isinstance(state, dict) or set(state) not in (STATE_FIELDS, STATE_FIELDS | {'unpaid'})
+            or 'unpaid' in state and type(state['unpaid']) is not bool):
         raise ValueError('Invalid capital investment checkpoint')
     validate_spec(state['spec'])
     if (state['stage'] not in STAGES
@@ -276,9 +277,7 @@ def costs_allowed(plan, snapshot, state, catalog):
 def offers(planner):
     """Expose at most a bounded frontier of new recurring investments during research."""
     result = []
-    products = getattr(planner, '_economic_products', None)
-    if products is None:
-        products = remaining_products(planner.snapshot, planner.catalog)
+    products = planner._remaining_products()
     items = [item for item in sorted(products) if item in RECURRING or item.endswith('-science-pack')]
     for item in items[:MAX_PROBES]:
         if len(result) >= 4:

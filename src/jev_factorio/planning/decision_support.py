@@ -13,6 +13,7 @@ from dataclasses import asdict, replace
 
 from .scheduling import (RAW_TICKS_PER_ITEM, SAFETY_TICKS, SERVICE_TICKS,
                          TRAVEL_TICKS_PER_TILE, research_schedule)
+from ..factory_contract import matches_planned_gather
 from ..production_sites import sources as production_site_sources
 from ..input_routes import sources as input_route_sources
 from ..mining_outposts import (PARTS as OUTPOST_PARTS,
@@ -237,7 +238,7 @@ def _local_target_gather_completion_evidence(snapshot, plan, gather_start):
     if (not isinstance(item, str) or not item or type(target) is not int or target < 1
             or step.action != 'factory_gather' or step.effect != 'inventory'
             or step.item != item
-            or set(parameters) != {'resource', 'quantity'}
+            or not matches_planned_gather(parameters, snapshot.factory)
             or parameters.get('resource') != item
             or type(quantity) is not int or not 1 <= quantity <= 200
             or step.costs not in (None, {})
@@ -1154,7 +1155,7 @@ def _utility_power_prerequisite_start_evidence(
                 and gather_start['resource_inventory_now'] == snapshot.inventory.get(resource, 0)
                 and type(parameters.get('quantity')) is int
                 and 1 <= parameters['quantity'] <= 50
-                and set(parameters) == {'resource', 'quantity'}
+                and matches_planned_gather(parameters, factory)
                 and parameters.get('resource') == resource
                 and step.effect == 'inventory' and step.item == resource
                 and type(step.threshold) is int
@@ -2347,10 +2348,36 @@ def _direct_alternative_parent_demand_start_evidence(
             or local.get('ultimate_goal') != parent.goal):
         return None
 
+    # Equality alone accepts floats and booleans in place of copied integers.
+    # Validate each copy before using the matching values as current evidence.
+    for request in (parent_request, marked_request, purpose.get('proposed_outpost_request')):
+        if (not isinstance(request, dict)
+                or any(type(request.get(key)) is not int
+                       for key in ('schema', 'observed_tick', 'requested_amount'))):
+            return None
+    if (type(purpose.get('observed_tick')) is not int
+            or any(not isinstance(value, dict)
+                   or type(value.get('observed_tick')) is not int
+                   for value in (intent, purpose.get('work_intent')))
+            or any(not isinstance(value, dict)
+                   or type(value.get('inventory_target')) is not int
+                   for value in (local, direct_local, purpose.get('local_objective')))):
+        return None
+
     for key in ('utility_power_prerequisite', 'economics'):
         parent_value = parent_materials.get(key)
         if isinstance(parent_value, dict):
-            if purpose.get(key) != parent_value:
+            copied_value = purpose.get(key)
+            if not isinstance(copied_value, dict) or copied_value != parent_value:
+                return None
+            if key == 'utility_power_prerequisite':
+                # The native demand check validates the original utility annotation.
+                if (type(copied_value.get('consumer_unit')) is not int
+                        or type(copied_value.get('observed_tick')) is not int):
+                    return None
+            elif any(field in value and type(value[field]) is not int
+                     for value in (parent_value, copied_value)
+                     for field in ('observed_tick', 'investment_ticks', 'workload')):
                 return None
         elif key in purpose:
             return None
@@ -2371,6 +2398,7 @@ def _direct_alternative_parent_demand_start_evidence(
     if (not isinstance(local_item, str) or not local_item
             or type(local_target) is not int or local_target < 1
             or type(snapshot.inventory.get(local_item, 0)) is not int
+            or snapshot.inventory.get(local_item, 0) < 0
             or snapshot.inventory.get(local_item, 0) >= local_target
             or parent_request.get('schema') != 1
             or type(parent_request.get('schema')) is not int
@@ -2393,6 +2421,10 @@ def _direct_alternative_parent_demand_start_evidence(
             or type(step.threshold) is not int
             or step.threshold != current_inventory + quantity
             or not isinstance(compiled, dict)
+            or type(compiled.get('quantity')) is not int
+            or type(compiled.get('inventory_target')) is not int
+            or (compiled.get('ready_work_raw_target') is not None
+                and type(compiled.get('ready_work_raw_target')) is not int)
             or compiled.get('resource') != resource
             or compiled.get('quantity') != quantity
             or compiled.get('inventory_target') != step.threshold
@@ -2402,6 +2434,9 @@ def _direct_alternative_parent_demand_start_evidence(
             or raw_prerequisite.get('direct_product') != (raw_path[-2] if isinstance(raw_path, list) and len(raw_path) >= 2 else None)
             or raw_path != request_path
             or not isinstance(gather_start, dict)
+            or type(gather_start.get('observed_tick')) is not int
+            or type(gather_start.get('resource_inventory_now')) is not int
+            or type(gather_start.get('target_inventory_after_this_step')) is not int
             or gather_start.get('observed_tick') != snapshot.tick
             or gather_start.get('session_id') != snapshot.session_id
             or gather_start.get('resource_in_current_observation') is not True
@@ -3327,6 +3362,15 @@ def qualified_craft_demand(plan, facts, row):
         return False
 
 
+def _planned_gather_site(factory, parameters):
+    resource = parameters.get('resource')
+    if resource == 'wood' and not matches_planned_gather(parameters, factory):
+        return {}
+    targets = factory.get('fair_resource_targets')
+    site = targets.get(resource) if isinstance(targets, dict) else None
+    return site if isinstance(site, dict) else {}
+
+
 def candidate_evidence(snapshot, catalog, plans) -> dict:
     """Describe the admitted frontier without inventing downstream output."""
     entities = snapshot.factory.get('entities', {})
@@ -3385,7 +3429,7 @@ def candidate_evidence(snapshot, catalog, plans) -> dict:
             passive = step.action in {'factory_wait', 'idle'}
             target = None
             if step.action == 'factory_gather':
-                evidence = snapshot.factory.get('fair_resource_targets', {}).get(item, {})
+                evidence = _planned_gather_site(snapshot.factory, parameters)
                 target = _position(evidence.get('position'))
             elif step.action == 'factory_place' and placement_start is not None:
                 target = _position(placement_start['site_position'])
@@ -3524,7 +3568,7 @@ def candidate_evidence(snapshot, catalog, plans) -> dict:
         if len(plan.steps) == 1 and plan.steps[0].action == 'factory_gather':
             step = plan.steps[0]
             resource = (step.parameters or {}).get('resource')
-            site = snapshot.factory.get('fair_resource_targets', {}).get(resource, {})
+            site = _planned_gather_site(snapshot.factory, step.parameters or {})
             gather_start = {
                 'observed_tick': snapshot.tick,
                 'session_id': snapshot.session_id,
@@ -4262,6 +4306,7 @@ def add_current_raw_bill_evidence(snapshot, catalog, plans, rows):
             or type(snapshot.tick) is not int or snapshot.tick < 0
             or not snapshot.session_id or snapshot.factory.get('crafting_queue') != 0):
         return
+    ledger = None
     for plan in plans:
         row = rows.get(plan.id, {})
         local, start, raw = (row.get(key) for key in
@@ -4291,18 +4336,22 @@ def add_current_raw_bill_evidence(snapshot, catalog, plans, rows):
                 or not _current_item_dependency_path(snapshot, catalog,
                     raw.get('planner_item_path'), item, step.item)):
             continue
+        if ledger is None:
+            try:
+                ledger = SupplyLedger.capture(snapshot, catalog)
+                # Pending ownership and production forecasts need other proofs.
+                if (ledger.reserved or any(ledger.queued_output.values())
+                        or any(ledger.in_flight_output.values())):
+                    return
+            except (ArithmeticError, KeyError, TypeError, ValueError):
+                return
         try:
-            ledger = SupplyLedger.capture(snapshot, catalog)
-            # Keep this explanation limited to already observed item supply.
-            # Pending craft ownership and production forecasts need other proofs.
-            if (ledger.reserved or any(ledger.queued_output.values())
-                    or any(ledger.in_flight_output.values())):
-                continue
-            carried_bill = catalog.material_plan(item, target, ledger.carried, snapshot.researched or [])
+            carried_bill = catalog.material_plan(
+                item, target, dict(ledger.carried), list(snapshot.researched or []))
             stock = dict(ledger.carried)
             for name, count in ledger.collectible.items():
                 stock[name] = stock.get(name, 0) + count
-            collected_bill = catalog.material_plan(item, target, stock, snapshot.researched or [])
+            collected_bill = catalog.material_plan(item, target, stock, list(snapshot.researched or []))
             batches = collected_bill.batches
             if len(batches) > 32 or len(carried_bill.shortages) > 16:
                 continue
@@ -4339,7 +4388,8 @@ def add_current_raw_bill_evidence(snapshot, catalog, plans, rows):
 
 
 def candidate_target_objective(plan, row, tick, goal, *, allow_power_promotion=False,
-                               qualified_direct_parent=False, respect_power_intent=True):
+                               qualified_direct_parent=False, respect_power_intent=True,
+                               require_direct_parent=False):
     """Return a candidate's exact, current local target when its producer binds it."""
     materials = plan.materials if isinstance(plan.materials, dict) else {}
     target = materials.get('local_objective')
@@ -4352,6 +4402,10 @@ def candidate_target_objective(plan, row, tick, goal, *, allow_power_promotion=F
             or intent.get('scope') not in {'immediate', 'lookahead'}
             or not isinstance(row, dict)
             or row.get('local_target') != target):
+        return None
+    if (require_direct_parent and not qualified_direct_parent
+            and ('direct_alternative_to_proposed_outpost' in materials
+                 or isinstance(row.get('direct_alternative_parent_demand_start_evidence'), dict))):
         return None
     if set(target) == {'item', 'inventory_target', 'ultimate_goal'}:
         promoted_power = False
@@ -4476,7 +4530,9 @@ def scheduling_context(snapshot, catalog, plans, goal: str) -> dict:
             plan, evidence.get(plan.id), snapshot.tick, goal, allow_power_promotion=True,
             qualified_direct_parent=_qualified_direct_parent_objective(
                 plan, evidence.get(plan.id, {}), plans,
-                {'tick': snapshot.tick, 'session_id': snapshot.session_id}))
+                {'tick': snapshot.tick, 'session_id': snapshot.session_id,
+                 'inventory': snapshot.inventory}),
+            require_direct_parent=True)
         if target is not None:
             candidate_targets[plan.id] = target
     target_identities = {
@@ -4507,6 +4563,6 @@ def scheduling_context(snapshot, catalog, plans, goal: str) -> dict:
         'deterministic_ranking': sorted(evidence, key=lambda key: ranking_key(evidence[key])),
         'selection_contract': {'schema': 1, 'observed_tick': snapshot.tick,
                                'power_intent_scope': 1,
-                               **({'candidate_objective_binding': 4} if scoped_frontier else {}),
+                               **({'candidate_objective_binding': 5} if scoped_frontier else {}),
                                'heuristics_are_not_native_timing_measurements': True},
     }

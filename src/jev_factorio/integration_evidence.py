@@ -15,24 +15,23 @@ import math
 import hashlib
 from pathlib import Path
 import re
-import tempfile
 from types import SimpleNamespace
 
 from . import (input_routes, mining_outposts, solid_routes, coal_supply, treatment,
                downstream_recipe_witness, output_buffers)
-from .acceptance_io import MAX_JSON, MAX_LOG, canonical, load_json, records, sha256, stable_read, write_new
+from .acceptance_io import MAX_JSON, MAX_LOG, canonical, load_json, records, sha256, stable_read, write_new_report
 from .acceptance_boundaries import (final_successor_issues, project_history_issues,
                                     successor_history_issues)
 from .backends.solid_routes import validate_intents
 from .campaign_progress import SCIENCE
 from .iteration_timing import NAMES, validate_timing
 from .latency_report import distribution
-from .memory import load_checkpoint, load_checkpoint_data
+from .memory import load_checkpoint_data
 from .solid_funding_evidence import funding_history_issues
 from .planning import capital
 from .telemetry import validate_phase
 
-SCHEMA = 'jev-factorio.integration-evidence.v1'
+SCHEMA = 'jev-factorio.integration-evidence.v2'
 TRIAL_SCHEMA = 'jev-factorio.integration-trial.v1'
 TRIAL_SCHEMA_V2 = 'jev-factorio.integration-trial.v2'
 TRIAL_SCHEMA_V3 = 'jev-factorio.integration-trial.v3'
@@ -224,10 +223,7 @@ def _checkpoint(raw):
     value = load_json(raw)
     if not isinstance(value, dict):
         raise ValueError('Invalid checkpoint')
-    with tempfile.TemporaryDirectory(prefix='jev-evidence-check-') as directory:
-        path = Path(directory) / 'checkpoint.json'
-        write_new(path, canonical(value))
-        load_checkpoint(path, value.get('session_id'), 'rocket_launch')
+    load_checkpoint_data(value, value.get('session_id'), 'rocket_launch')
     return value
 
 
@@ -253,6 +249,11 @@ def _identity(row):
     return {key: row.get(key) for key in ('session_id', 'world_kind', 'process_id', 'execution_id',
              'run_id', 'segment_id', 'policy', 'target', 'requested_model', 'code_revision',
              'acceptance_configuration', 'campaign_treatment')}
+
+
+def _invocation_identifiers(row):
+    return {key: row.get(key) for key in
+            ('session_id', 'process_id', 'execution_id', 'run_id', 'segment_id')}
 
 
 def valid_input_validation_failure(value: object) -> bool:
@@ -358,7 +359,7 @@ def _final_output_ownership_issues(final: dict, session: str, last_tick: int,
     factory = snapshot_data.get('factory', {}) if isinstance(snapshot_data, dict) else {}
     try:
         snapshot = SimpleNamespace(session_id=session, tick=last_tick, factory=factory)
-        observed = output_buffers.sources(snapshot)
+        observed = output_buffers.source_envelope_rows(snapshot)
         typed_final = load_checkpoint_data(final, session, 'rocket_launch')
         retained = output_buffers.expected_commitments(typed_final)
     except (ValueError, KeyError, TypeError, AttributeError):
@@ -370,6 +371,13 @@ def _final_output_ownership_issues(final: dict, session: str, last_tick: int,
             issues.add('final_output_evidence_log_mismatch')
     except (TypeError, ValueError):
         issues.add('final_output_evidence_log_mismatch')
+
+    # A bad pickup identity can also contradict the checkpoint's paid owner.
+    # Keep comparing the captured rows even when they cannot authorize pickup.
+    try:
+        output_buffers.validate_source_rows(observed)
+    except ValueError:
+        issues.add('invalid_final_composed_observation')
 
     supported_sources = output_buffers.SOURCES | output_buffers.SUCCESSOR_SOURCES
     for source, row in observed.items():
@@ -903,7 +911,7 @@ def analyze_rows(rows: list[dict], trial: dict, initial: dict, final: dict) -> d
     evidence_hash = hashlib.sha256()
     previous_tick = previous_time = None
     first_time = first_tick = last_time = last_tick = None
-    received_receipts, receipt_values, window_receipts = set(), {}, {}
+    received_receipts, receipt_values, receipt_first_ticks, window_receipts = set(), {}, {}, {}
     deliveries, consumptions = Counter(), Counter()
     first_consumed = previous_consumed = observed_consumed = None
     observed_research = set()
@@ -1149,10 +1157,13 @@ def analyze_rows(rows: list[dict], trial: dict, initial: dict, final: dict) -> d
             observed_consumed = dict(consumed_now)
             completed_now = state.get('researched')
             if (not isinstance(completed_now, list) or len(completed_now) > 4096
-                    or any(not isinstance(v, str) or len(v) > 128 for v in completed_now)):
+                    or any(not isinstance(v, str) or len(v) > 128
+                           or not any(char.isalnum() for char in v) for v in completed_now)
+                    or len(set(completed_now)) != len(completed_now)):
                 raise ValueError('Invalid research completion evidence')
-            reject(not observed_research <= set(completed_now), 'research_completion_regressed')
-            observed_research = set(completed_now)
+            completed_now = set(completed_now)
+            reject(not observed_research <= completed_now, 'research_completion_regressed')
+            observed_research = completed_now
             research_now, progress_now = factory.get('research'), factory.get('research_progress')
             if isinstance(research_now, str) and research_now and _number(progress_now, 0, 1):
                 reject(progress_now < observed_progress.get(research_now, 0), 'research_progress_regressed')
@@ -1163,8 +1174,11 @@ def analyze_rows(rows: list[dict], trial: dict, initial: dict, final: dict) -> d
             for receipt_id, receipt in receipts_now.items():
                 if not isinstance(receipt_id, str) or len(receipt_id) > 128 or not isinstance(receipt, dict):
                     raise ValueError('Invalid receipt evidence')
-                reject(receipt_id in receipt_values and receipt != receipt_values[receipt_id], 'receipt_identity_rewritten')
-                receipt_values[receipt_id] = deepcopy(receipt)
+                receipt_value = canonical(receipt)
+                reject(receipt_id in receipt_values and receipt_value != receipt_values[receipt_id],
+                       'receipt_identity_rewritten')
+                receipt_values.setdefault(receipt_id, receipt_value)
+                receipt_first_ticks.setdefault(receipt_id, tick)
             lab = factory.get('entities', {}).get('utility:lab', {})
             unit = lab.get('unit_number') if isinstance(lab, dict) else None
             reject(not _integer(unit, 1) or lab.get('name') != 'lab', 'owned_lab_missing')
@@ -1187,21 +1201,20 @@ def analyze_rows(rows: list[dict], trial: dict, initial: dict, final: dict) -> d
             for receipt_id, receipt in receipts.items():
                 if not isinstance(receipt_id, str) or len(receipt_id) > 128 or not isinstance(receipt, dict):
                     raise ValueError('Invalid receipt evidence')
-                if receipt_id in receipt_values:
-                    reject(receipt != receipt_values[receipt_id], 'receipt_identity_rewritten')
-                receipt_values[receipt_id] = deepcopy(receipt)
                 if receipt_id not in received_receipts and index > 0 and receipt.get('role') == 'utility:lab':
                     if receipt.get('item') in trial['science_packs'] and receipt.get('extracting') is False:
                         if (not _integer(receipt.get('quantity'), 1, 200)
                                 or not _integer(receipt.get('unit_number'), 1) or receipt['unit_number'] != unit
                                 or not _integer(receipt.get('tick'))
                                 or not first_tick < receipt['tick'] <= tick
+                                or receipt['tick'] > receipt_first_ticks[receipt_id]
                                 or prior_after_tick is not None and receipt['tick'] <= prior_after_tick):
                             issues.add('unbound_science_delivery')
                         else:
                             deliveries[receipt['item']] += receipt['quantity']
                 if (receipt_id not in received_receipts and index > 0
-                        and _integer(receipt.get('tick')) and first_tick < receipt['tick'] <= tick):
+                        and _integer(receipt.get('tick')) and first_tick < receipt['tick'] <= tick
+                        and receipt['tick'] <= receipt_first_ticks[receipt_id]):
                     window_receipts[receipt_id] = deepcopy(receipt)
                 received_receipts.add(receipt_id)
             consumed = _counter(factory.get('consumed'))
@@ -1212,10 +1225,7 @@ def analyze_rows(rows: list[dict], trial: dict, initial: dict, final: dict) -> d
             increment = sum(max(0, consumed.get(p, 0) - (previous_consumed or consumed).get(p, 0)) for p in trial['science_packs'])
             consumptions = Counter({p: consumed.get(p, 0) - first_consumed.get(p, 0) for p in trial['science_packs']})
             previous_consumed = dict(consumed)
-            completed = state.get('researched')
-            if not isinstance(completed, list) or any(not isinstance(v, str) or len(v) > 128 for v in completed):
-                raise ValueError('Invalid research completion evidence')
-            completed = set(completed)
+            completed = completed_now
             reject(not researched_before <= completed, 'research_completion_regressed')
             research = factory.get('research')
             progress = factory.get('research_progress')
@@ -1380,7 +1390,7 @@ def analyze_rows(rows: list[dict], trial: dict, initial: dict, final: dict) -> d
     return {
         'schema': SCHEMA, 'trial_sha256': sha256(canonical(trial)),
         'evidence_sha256': evidence_hash.hexdigest(),
-        'invocation_sha256': sha256(canonical(_identity(rows[0]))),
+        'invocation_sha256': sha256(canonical(_invocation_identifiers(rows[0]))),
         'runtime_mods_sha256': sha256(canonical(runtime_identity['mods'])) if runtime_identity is not None
                                and _valid_mods(runtime_identity['mods']) else None,
         'checkpoint_sha256': {'initial': sha256(canonical(initial)), 'final': sha256(canonical(final))},
@@ -1563,7 +1573,7 @@ def main(argv: list[str] | None = None) -> None:
             result = compare_files(baseline, {name: getattr(args, name) for name in names})
         else:
             result = analyze(args.gameplay, args.trial, args.initial_checkpoint, args.final_checkpoint)
-        write_new(args.output, canonical(result))
+        write_new_report(args.output, result)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
         parser.exit(2, 'Integration evidence invalid; no native acceptance or deployment authorization.\n')
     passed = result.get('paired_measurement_checks_passed', result.get('measurement_checks_passed', False))

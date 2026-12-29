@@ -41,6 +41,10 @@ def state_fixture():
     return state, data
 
 
+def add_legacy_ore_chest(state):
+    state.factory['entities']['legacy:chest'] = machine('wooden-chest', unit_number=18, output={RESOURCE: 50})
+
+
 def row(state):
     return state.factory['mining_outposts']['sources'][RESOURCE]
 
@@ -815,13 +819,26 @@ def test_outpost_kit_independent_path_still_rejects_its_own_recipe_cycle():
         MiningOutpostPlanner(data, state, 'rocket_launch')._need(RESOURCE, 20)
 
 
+def test_existing_ore_is_collected_from_the_legacy_chest():
+    state, data = state_fixture()
+    add_legacy_ore_chest(state)
+
+    step = MiningOutpostPlanner(data, state, 'rocket_launch')._need(RESOURCE, 20).steps[0]
+
+    assert step.action == 'factory_extract'
+    assert step.parameters['role'] == 'legacy:chest'
+    assert step.parameters['item'] == RESOURCE
+    assert step.parameters['quantity'] == 20
+    assert step.allowed(state)
+
+
 @pytest.mark.parametrize('mode', ['small', 'bootstrap', 'other_goal', 'existing_ore', 'no_offer'])
 def test_manual_fallback_and_existing_paid_supply_remain_available(mode):
     state, data = state_fixture(); amount, goal = 20, 'rocket_launch'
     if mode == 'small': amount = 2
     if mode == 'bootstrap': state.factory['entities']['recipe:iron-plate']['products_finished'] = 0
     if mode == 'other_goal': goal = 'iron_smelting'
-    if mode == 'existing_ore': state.factory['entities']['legacy:chest'] = machine('wooden-chest', output={RESOURCE: 50})
+    if mode == 'existing_ore': add_legacy_ore_chest(state)
     if mode == 'no_offer': state.factory['mining_outposts']['sources'] = {}
     step = MiningOutpostPlanner(data, state, goal)._need(RESOURCE, amount).steps[0]
     assert step.action in {'factory_gather', 'factory_extract'}
@@ -1670,7 +1687,7 @@ def test_direct_primary_is_not_given_a_second_alternative(mode):
     if mode == 'bootstrap':
         state.factory['entities']['recipe:iron-plate']['products_finished'] = 0
     if mode == 'existing_ore':
-        state.factory['entities']['legacy:chest'] = machine('wooden-chest', output={RESOURCE: 50})
+        add_legacy_ore_chest(state)
     planner = MiningOutpostPlanner(data, state, 'rocket_launch')
     primary = planner._need(RESOURCE, amount)
     assert primary.steps[0].action in {'factory_gather', 'factory_extract'}

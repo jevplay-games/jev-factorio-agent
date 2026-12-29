@@ -8,6 +8,7 @@ import json
 from . import successors as contract
 from .planning.successors import SuccessorPlanner, marked
 from .planning.decision_support import candidate_evidence
+from .planning.demand import SupplyAliasConflict
 from .production_sites import sources as site_sources
 
 
@@ -183,6 +184,8 @@ class SuccessorMixin:
 
     def _compile_candidates(self, snapshot):
         original, blocker = super()._compile_candidates(snapshot)
+        if blocker == SupplyAliasConflict.reason:
+            return original, blocker
         if (self.memory.active_goal != 'rocket_launch' or self.memory.capital_investment
                 or getattr(self.memory, 'coal_funding', None)
                 or getattr(self.memory, 'background_job', None) or snapshot.factory.get('crafting_queue', 0)):

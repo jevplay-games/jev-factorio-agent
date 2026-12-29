@@ -47,7 +47,11 @@ jev-factorio --backend mock --controller hierarchical --target bootstrap_mining 
 
 The CLI creates the async provider and controller, runs the async loop, and
 closes the provider on the same event loop. Setup failures use a fallback close
-when the async lifecycle coroutine has not started. The async loop preserves
+when the async lifecycle coroutine has not started. Once shutdown begins, the
+CLI waits for that single close operation even through repeated cancellation.
+An earlier run failure remains the reported exception if closing also fails;
+the close failure is retained as its cause. A close failure is reported when
+the run otherwise succeeds. The async loop preserves
 the step limit, duration deadline, terminal checks, transient request retry
 rules, and owner step gate of the synchronous loop. Its wait between steps is
 cancellable and does not block the caller's event loop. The synchronous
@@ -63,6 +67,13 @@ or native Factorio acceptance.
 The CLI prints a small `async_decisions` status object and includes the same
 non-secret mode/provider/deadline/queue information in the controller
 initialization event. It does not print credentials or request contents.
+When research logging is enabled, the allowlisted manifest records
+`async_decisions` and `async_decision_timeout_seconds`: the latter is the
+effective decision deadline, including the 30-second default, even for the
+offline mock. Synchronous runs record `false` and `null`. Historical manifests
+may omit both fields; their deadline remains unknown and is not inferred or
+rewritten. These settings do not record checkpoint paths, credentials, or
+provider endpoints. Async mode cannot be combined with two-stage decisions.
 When `--dashboard-events` observes an async run, its backend adapter preserves
 the existing identity only for a recognized `MockBackend`; async admission then
 uses the same mock session and process-local transport lock as the unobserved

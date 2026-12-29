@@ -9,7 +9,7 @@ from ..craft_jobs import CraftJob
 from ..skills import Plan, Step
 from ..factory_contract import connected
 from .ready_work import ReadyWorkPlanner
-from .demand import SupplyLedger
+from .demand import SupplyAliasConflict, SupplyLedger
 from .scheduling import research_schedule, future_research_demands, future_research_plan
 
 RESEARCH_PREFETCH_BINDING = "background_research_prefetch"
@@ -34,10 +34,25 @@ def independent_candidates(goal, snapshot, catalog, job: CraftJob | None = None,
         view.factory["crafting_queue"] = 0  # Permit planning, never dispatch permission.
         for item, amount in job.outputs.items():
             view.inventory[item] = max(view.inventory.get(item, 0), job.baseline[item] + amount)
-    ledger = SupplyLedger.capture(snapshot, catalog, job=job)
+    try:
+        ledger = SupplyLedger.capture(snapshot, catalog, job=job)
+    except SupplyAliasConflict:
+        return []  # Keep the tracked job and wait for a consistent observation.
+    # Only these built-in constructors are known to forward the private keyword.
+    # Unknown/custom constructors retain their original calling convention.
+    from .output_buffers import OutputBufferPlanner
+    from .input_routes import InputRoutePlanner
+    from .mining_outposts import MiningOutpostPlanner
+    from .successors import SuccessorPlanner
+    compatible = planner_type in (ReadyWorkPlanner, OutputBufferPlanner,
+                                  InputRoutePlanner, MiningOutpostPlanner, SuccessorPlanner)
+
     def new_planner():
-        worker = planner_type(catalog, view, goal)
-        worker.ledger = ledger
+        if compatible:
+            worker = planner_type(catalog, view, goal, _decision_ledger=ledger)
+        else:
+            worker = planner_type(catalog, view, goal)
+            worker.ledger = ledger
         worker.allow_service_visits = False
         return worker
     candidates = []
@@ -60,10 +75,11 @@ def independent_candidates(goal, snapshot, catalog, job: CraftJob | None = None,
             pass
     probes = 0
     if goal == "rocket_launch":
-        due_rows = {row["item"]: row for row in
-                    research_schedule(snapshot, catalog, early=job is not None)
-                    if row["due"]}
-        for item, amount in research_demands(snapshot, catalog, early=job is not None):
+        schedule = research_schedule(snapshot, catalog, early=job is not None)
+        for row in schedule:
+            if not row["due"]:
+                continue
+            item, amount = row["item"], row["amount"]
             if job and item in job.outputs:
                 continue
             try:
@@ -71,13 +87,12 @@ def independent_candidates(goal, snapshot, catalog, job: CraftJob | None = None,
                 if snapshot.inventory.get(item, 0) >= amount:
                     plan = worker._transfer("utility:lab", item, amount)
                 else:
-                    plan = worker._need(item, amount)
+                    plan = worker._research_need(row)
                 if plan:
                     step = plan.steps[0]
                     parameters = step.parameters or {}
-                    row = due_rows.get(item)
                     materials = dict(plan.materials or {})
-                    if (row is not None and step.action == "factory_insert"
+                    if (step.action == "factory_insert"
                             and step.effect == "transfer"
                             and parameters.get("role") == "utility:lab"
                             and parameters.get("item") == item
