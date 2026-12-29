@@ -1,5 +1,7 @@
 """Durable strict selection; synthetic tests never establish native acceptance."""
 from copy import deepcopy
+import json
+from pathlib import Path
 
 import pytest
 import requests
@@ -8,6 +10,7 @@ from jev_factorio import two_stage_decision as protocol
 from jev_factorio.backends.mock import MockBackend
 from jev_factorio.jev_client import MockJevClient
 from jev_factorio.judgments import question_batch
+from jev_factorio.memory import CampaignMemory
 from jev_factorio.skills import Plan, Step
 
 
@@ -89,6 +92,36 @@ def test_individual_rejection_is_excluded_from_choice_but_retained_as_evidence()
     assert set(questions["candidate"]["criteria"]) == {"coal", "observe"}
     assert state["validated_assessments"]["walk"]["rejections"] == ["missing_start_evidence"]
     assert "walk" not in state["candidate_plans"]
+
+
+def test_settled_shared_materials_reload_uses_exact_saved_schema():
+    # Saved by main (5dcbe924) with the same 300-character proof on both plans.
+    path = Path(__file__).parent / "fixtures" / "two_stage_v1_settled.json"
+    saved = json.loads(path.read_bytes())
+    session, target = saved["session_id"], saved["target"]
+    record = CampaignMemory.load(path, session, target).two_stage_decision
+    assert record == saved["two_stage_decision"]
+    assert record["schema"] == 1 and record["phase"] == "settled"
+    state = record["choice_request"]["state"]
+    assert set(state["candidate_plans"]) == {"coal"}
+    assert state["shared_plan_materials"] == state["candidate_plans"]["coal"]["materials"]
+    assert not state["validated_assessments"]["walk"]["qualified"]
+
+    binding, packet = record["binding"], record["prepared"]
+    current = protocol.prepare(
+        binding=binding, context=packet["context"], questions=packet["questions"],
+        offered=[Plan.from_dict(plan) for plan in packet["plans"]],
+        input_candidate_ids=packet["input_candidate_ids"])
+    current.update(phase="assessment_received", assessment=record["assessment"])
+    _, rows = run(current, Client())
+    latest = rows[-1]
+    assert latest["schema"] == 2
+    assert "shared_plan_materials" not in latest["choice_request"]["state"]
+    record["choice_request"], latest["choice_request"] = (
+        latest["choice_request"], record["choice_request"])
+    for mismatched in (record, latest):
+        with pytest.raises(ValueError, match="not derived"):
+            protocol.validate(mismatched, session, target)
 
 
 @pytest.mark.parametrize("confidence", [0.24, 0.30, 0.37, 0.40, 0.44])
