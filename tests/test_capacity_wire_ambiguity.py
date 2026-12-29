@@ -23,7 +23,7 @@ def duplicate(text, member, replacement=None):
 def actor_bad_wires():
     line = wire(actor.MARKER, actor_payload())
     return [duplicate(line, '"schema":1'),
-            duplicate(line, '"coal":100', '"coal":999'),
+            duplicate(line, '"stone":100', '"stone":999'),
             duplicate(line, '"wood":100', '"\\u0077ood":0'),
             line.replace('"complete":true', '"complete":' + '[' * 1100 + '0' + ']' * 1100)]
 
@@ -51,10 +51,15 @@ def test_receiver_wire_rejects_duplicates_and_recursion(bad):
         receiver.decode(bad, sample(), catalog())
 
 
-def test_valid_and_missing_sidecars_still_work():
-    assert actor.decode(wire(actor.MARKER, actor_payload()), actor_payload(), primary())['items'] == actor_payload()['items']
+@pytest.mark.parametrize('coal', [0, 100])
+def test_valid_and_missing_sidecars_still_work(coal):
+    ap = actor_payload()
+    capacity = primary()
+    capacity['items']['coal'] = coal
+    result = actor.decode(wire(actor.MARKER, ap), ap, capacity)
+    assert result['items'] == ap['items'] | {'coal': coal}
     assert receiver.decode(wire(receiver.MARKER, receiver_payload()), sample(), catalog())['receivers']['recipe:iron-plate']['items']['coal'] == 48
-    assert actor.decode('', actor_payload(), primary()) is None
+    assert actor.decode('', ap, capacity) is None
     assert receiver.decode('', sample(), catalog()) is None
 
 
@@ -82,6 +87,7 @@ def test_atomic_bad_wire_discards_capacity_and_next_observation_recovers(monkeyp
     row['items'] = {'coal': {'inventory': 'fuel', 'actor_count': 8,
                              'insertable_count': 48, 'method': 'get_insertable_count'}}
     ap = actor_payload()
+    merged_items = ap['items'] | snapshot['inventory_capacity']['items']
     valid_actor = wire(actor.MARKER, ap)
     valid_receiver = wire(receiver.MARKER, rp)
     client = backend._instance.rcon_client
@@ -100,15 +106,15 @@ def test_atomic_bad_wire_discards_capacity_and_next_observation_recovers(monkeyp
         assert (evidence is not None) == expected_receiver
         return state
 
-    observe(ap['items'], True)
+    observe(merged_items, True)
     for bad in actor_bad_wires():
         sidecars[:] = [bad, valid_receiver]
         observe({'coal': 100}, True)
     for bad in receiver_bad_wires(rp):
         sidecars[:] = [valid_actor, bad]
-        observe(ap['items'], False)
+        observe(merged_items, False)
     sidecars[:] = [valid_actor, valid_receiver]
-    observe(ap['items'], True)
+    observe(merged_items, True)
 
 
 @pytest.mark.parametrize('module', [actor, receiver])
